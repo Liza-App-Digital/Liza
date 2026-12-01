@@ -8,6 +8,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/forced_list_artifact.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/message_link.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 /// Карточка-превью ссылки на сообщение (аналог Liza message-link preview).
 /// Резолвит комнату и событие локально и показывает имя чата + фрагмент текста.
@@ -59,8 +60,7 @@ class _MessageLinkPreviewState extends State<MessageLinkPreview> {
     final fontSize =
         AppConfig.messageFontSize * AppSettings.fontSizeFactor.value;
     final color = theme.colorScheme.primary;
-    final title = _room?.getLocalizedDisplayname() ??
-        L10n.of(context).chat;
+    final title = _room?.getLocalizedDisplayname() ?? L10n.of(context).chat;
 
     final card = Material(
       color: Colors.transparent,
@@ -96,7 +96,8 @@ class _MessageLinkPreviewState extends State<MessageLinkPreview> {
                   builder: (context, snapshot) {
                     final event = snapshot.data;
                     final snippet = event != null
-                        ? event.calcLocalizedBodyFallback(
+                        ? lizaBodyWithSender(
+                            event,
                             MatrixLocals(L10n.of(context)),
                             withSenderNamePrefix: true,
                             hideReply: true,

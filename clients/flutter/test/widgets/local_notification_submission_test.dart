@@ -140,6 +140,18 @@ void main() {
     )..backgroundPush = push;
   }
 
+  /// С matrix 10 `calcLocalizedBody` до `plugin.show` идёт в настоящую БД
+  /// теста — фейковые часы `pumpAndSettle` этот I/O не двигают. Ждём реальным
+  /// временем, пока show не дойдёт до канала (или 2 с, если его быть не должно).
+  Future<void> untilShowSettled(WidgetTester tester) async {
+    await tester.runAsync(() async {
+      for (var i = 0; i < 200 && calls.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pumpAndSettle();
+  }
+
   Event event(String id) => Event(
     eventId: id,
     senderId: '@bob:example.invalid',
@@ -189,7 +201,7 @@ void main() {
       final matrix = await state(tester);
       final voice = event(r'$submission-success');
       matrix.showLocalNotification(voice);
-      await tester.pumpAndSettle();
+      await untilShowSettled(tester);
       expect(calls.map((c) => c.method), ['show']);
       expect(push.isLocallyShown(voice.eventId), isTrue);
       expect(
@@ -245,7 +257,7 @@ void main() {
       final matrix = await state(tester);
       final voice = event(r'$submission-pending');
       matrix.showLocalNotification(voice);
-      await tester.pumpAndSettle();
+      await untilShowSettled(tester);
       expect(calls.map((c) => c.method), ['show']);
       expect(push.isLocallyShown(voice.eventId), isTrue);
       // AC:RL-macos-push-collision-observability/3
@@ -264,7 +276,7 @@ void main() {
       final matrix = await state(tester);
       final voice = event(r'$submission-failed');
       matrix.showLocalNotification(voice);
-      await tester.pumpAndSettle();
+      await untilShowSettled(tester);
       expect(calls.map((c) => c.method), ['show']);
       submitted.completeError(PlatformException(code: 'os-show-failed'));
       await tester.pumpAndSettle();
@@ -285,7 +297,7 @@ void main() {
       matrix.backgroundPush = null;
       final voice = event(r'$submission-no-plugin');
       matrix.showLocalNotification(voice);
-      await tester.pumpAndSettle();
+      await untilShowSettled(tester);
       expect(calls, isEmpty);
       expect(localEntries(voice), isEmpty);
       expect(push.isLocallyShown(voice.eventId), isFalse);

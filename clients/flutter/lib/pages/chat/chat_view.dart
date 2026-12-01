@@ -194,7 +194,7 @@ class ChatView extends StatelessWidget {
         // Публикация истории канала — только админ (PL>=99), как и
         // остальное управление каналом (см. chat_details_view.dart).
         if (controller.room.isChannel &&
-            controller.room.ownPowerLevel >= adminPowerLevel)
+            controller.room.ownPowerLevel.level >= adminPowerLevel)
           IconButton(
             icon: const Icon(Icons.add_circle_outline),
             tooltip: L10n.of(context).addChannelStory,

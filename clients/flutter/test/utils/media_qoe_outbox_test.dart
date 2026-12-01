@@ -1,4 +1,5 @@
 // ledger:RL-media-qoe-beacon
+// ledger:RL-etalon-client-points
 import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -117,6 +118,37 @@ void main() {
     },
   );
 
+  test(
+    'AC:RL-etalon-client-points/11 — очередь сборок 3816/3818 читается новой',
+    () async {
+      // Документы в том виде, в каком их пишут выпущенные сборки: маяк видео
+      // (3816) и журнал «Эталона» (3818) — формат version 1, записи {s, e}.
+      final v3816 =
+          '{"version":1,"records":['
+          '{"s":"done","e":{"attempt_id":"${'a' * 32}","kind":"view",'
+          '"outcome":"success","ts_ms":1,"net":"wifi","ttff_ms":420}},'
+          '{"s":"open","e":{"attempt_id":"${'b' * 32}","kind":"send",'
+          '"outcome":"abandoned_unknown","ts_ms":2,"net":"mobile"}}]}';
+      final v3818 =
+          '{"version":1,"records":['
+          '{"s":"done","e":{"attempt_id":"${'c' * 32}","kind":"census",'
+          '"outcome":"reported","ts_ms":3,"net":"wifi"}},'
+          '{"s":"open","e":{"attempt_id":"${'d' * 32}","kind":"voice_record",'
+          '"outcome":"abandoned_unknown","ts_ms":4,"net":"wifi",'
+          '"last_stage":"encode"}}]}';
+      for (final doc in [v3816, v3818]) {
+        final old = MediaQoeOutbox(store: MemoryMediaQoeStore()..value = doc);
+        await old.load();
+        expect(old.pending, 2, reason: doc);
+        expect(
+          old.records.map((r) => (r['e'] as Map)['outcome']),
+          contains('abandoned_unknown'),
+        );
+        expect(old.records.every((r) => r['s'] == 'done'), isTrue);
+      }
+    },
+  );
+
   group('AC:RL-media-qoe-beacon/6 — отправка и ответы сервера', () {
     test('батч ≤ 50 событий и ≤ 32 КБ; 200 — удаляет', () async {
       for (var i = 0; i < 120; i++) {
@@ -152,7 +184,8 @@ void main() {
     }
 
     for (final code in [401, 403, 404]) {
-      test('$code — выброшено и до рестарта не шлём', () async {
+      test('$code — пауза 6 ч, потом сбор возобновляется', () async {
+        // AC:RL-etalon-client-points/9
         outbox.finished(_event('a'));
         var calls = 0;
         await outbox.drain(_client, (_, _) async {
@@ -165,7 +198,15 @@ void main() {
           calls++;
           return 200;
         });
-        expect(calls, 1);
+        expect(calls, 1, reason: 'внутри паузы не шлём');
+        now += MediaQoeOutbox.disabledForMs;
+        expect(outbox.disabled, isFalse);
+        final accepted = await outbox.drain(_client, (_, _) async {
+          calls++;
+          return 200;
+        });
+        expect(calls, 2);
+        expect(accepted, 2, reason: 'записи паузы не потеряны');
       });
     }
 

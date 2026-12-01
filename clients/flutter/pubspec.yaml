@@ -4,9 +4,11 @@ publish_to: none
 # On version bump please also increase:
 # 1. The build number (for F-Droid)
 # 2. The version in /snap/snapcraft.yaml
-version: 2.4.0+3817
+version: 2.4.0+3821
 environment:
-  sdk: ">=3.10.0 <4.0.0"
+  # matrix ≥7.5 требует Dart 3.11 (Flutter 3.41) — нижняя граница не ниже SDK.
+  sdk: ">=3.11.0 <4.0.0"
+  flutter: ">=3.47.0"
 
 dependencies:
   animations: ^2.1.1
@@ -44,9 +46,13 @@ dependencies:
   flutter_map: ^8.2.2
   flutter_native_video_trimmer: ^1.1.9
   flutter_new_badger: ^1.1.1
-  flutter_secure_storage: ^9.2.4
+  flutter_secure_storage: 10.3.4
   flutter_shortcuts_new: ^2.0.0
-  flutter_vodozemac: ^0.4.1
+  # Точно 0.10.0 (С4, спека 2026-11-27-matrix-18-vodozemac-010): matrix 18.0.0
+  # требует vodozemac ^0.10.0. Нативная библиотека собирается из rust/ этого
+  # пакета (CocoaPods/cargokit), фикс GHSA-pqp6-f7wc-6498/GHSA-v27v-f96q-qhjq
+  # внутри (Rust vodozemac 0.11.2). Версию держать равной vodozemac.
+  flutter_vodozemac: 0.10.0
   flutter_web_auth_2: ^4.1.0
   flutter_webrtc: ^1.2.1
   geolocator: ^14.0.2
@@ -63,7 +69,7 @@ dependencies:
   just_audio_media_kit: ^2.0.0
   latlong2: ^0.9.1
   linkify: ^5.0.0
-  matrix: ^4.1.0
+  matrix: 18.0.0
   media_kit: ^1.2.0
   media_kit_libs_video: ^1.0.5
   media_kit_video: ^1.3.0
@@ -89,9 +95,10 @@ dependencies:
   shared_preferences: ^2.5.4 # Pinned because https://github.com/flutter/flutter/issues/118401
   slugify: ^2.0.0
   smart_auth: ^3.2.0
-  sqflite_common_ffi: ^2.3.7+1
-  sqlcipher_flutter_libs: ^0.6.8
-  sqlite3: ^2.7.5
+  # 2.4.1+ требует Dart 3.12.
+  sqflite_common_ffi: ^2.4.0+3
+  # SQLCipher собирается самим sqlite3 (hooks ниже); в 3.0.0–3.3.2 его нет.
+  sqlite3: ^3.3.3
   swipe_to_action: ^0.3.0
   unifiedpush: ^6.2.0
   unifiedpush_ui: ^0.2.0
@@ -99,6 +106,9 @@ dependencies:
   url_launcher: ^6.3.2
   video_compress: ^3.1.4
   video_player: ^2.10.1
+  # Dart-привязки к нативной библиотеке flutter_vodozemac — та же версия;
+  # прямой импорт в xl_credentials/e2ee_media_proxy/tg_widget_trust.
+  vodozemac: 0.10.0
   wakelock_plus: ^1.3.3
   web: ^1.1.1
   webrtc_interface: ^1.3.0
@@ -121,6 +131,14 @@ import_sorter:
   ignored_files: # Optional, defaults to []
     - \/lib\/l10n
 
+# sqlite3 3.x: нативная библиотека — SQLCipher из build hook пакета (вместо
+# снятого с поддержки sqlcipher_flutter_libs). Одна библиотека с символами
+# sqlite3 на всех платформах — без Podfile-подмены и dlopen-обходов.
+hooks:
+  user_defines:
+    sqlite3:
+      source: sqlcipher
+
 flutter_native_splash:
   color: "#ffffff"
   color_dark: "#000000"
@@ -137,6 +155,11 @@ flutter_launcher_icons:
   remove_alpha_ios: true
 
 flutter:
+  # Flutter 3.47 включил Swift Package Manager по умолчанию и при первой iOS/macOS-сборке
+  # мигрирует проект с CocoaPods (падает на скачивании sentry-cocoa). Переход на SwiftPM —
+  # отдельный шаг D3 (блокер flutter_inappwebview), в D2 остаёмся на CocoaPods, как в 3.41.9.
+  config:
+    enable-swift-package-manager: false
   generate: true
   uses-material-design: true
   assets:

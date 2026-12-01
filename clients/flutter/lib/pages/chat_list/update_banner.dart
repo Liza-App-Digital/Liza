@@ -21,6 +21,38 @@ class UpdateBanner extends StatefulWidget {
 }
 
 class _UpdateBannerState extends State<UpdateBanner> {
+  bool _journeyShown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    UpdatePolicyController.current.addListener(_journeyCheck);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _journeyCheck());
+  }
+
+  @override
+  void dispose() {
+    UpdatePolicyController.current.removeListener(_journeyCheck);
+    super.dispose();
+  }
+
+  /// «Эталон»: плашка этапа стала видима. Вне build — иначе каждый rebuild
+  /// был бы новым показом. Простая плашка `/version` не пишется: номера
+  /// целевой сборки у неё нет.
+  void _journeyCheck() {
+    if (!mounted) return;
+    try {
+      final controller = Matrix.of(context).updatePolicyController;
+      final policy = UpdatePolicyController.current.value;
+      final shown =
+          policy.stage.index >= UpdateStage.announce.index &&
+          policy.deadlineAt != null &&
+          controller.bannerVisible;
+      if (shown && !_journeyShown) controller.journeyBannerPrompted();
+      _journeyShown = shown;
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
     final matrix = Matrix.of(context);
@@ -38,8 +70,12 @@ class _UpdateBannerState extends State<UpdateBanner> {
             policy: policy,
             onDismiss: policy.stage == UpdateStage.announce
                 ? () async {
+                    matrix.updatePolicyController.journeyDeferred(
+                      mandatory: false,
+                    );
                     await matrix.updatePolicyController.dismissBanner();
                     if (mounted) setState(() {});
+                    _journeyCheck();
                   }
                 : null,
           );

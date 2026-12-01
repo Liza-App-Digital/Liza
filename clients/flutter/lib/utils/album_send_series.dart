@@ -10,7 +10,7 @@ enum SeriesItemOutcome {
   sent,
 
   /// Заливка не удалась: событие в `EventStatus.error`, байты у SDK
-  /// (`sendingFilePlaceholders`) — повтор ↻ законен.
+  /// (`pendingSendFiles`) — повтор ↻ законен.
   failedUpload,
 
   /// Подготовка не удалась (постер, транскод, размер) — пузырь снят, байтов

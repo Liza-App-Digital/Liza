@@ -38,7 +38,7 @@ class _ReadReceiptsListState extends State<ReadReceiptsList> {
   Future<User?> _resolveUser(User fallback) {
     final room = fallback.room;
     return _users.putIfAbsent(room, () => {}).putIfAbsent(fallback.id, () {
-      if (!fallback.id.isValidMatrixId ||
+      if (!fallback.id.isValidMatrixIdStrict() ||
           fallback.id.sigil != '@' ||
           fallback.id.localpart!.isEmpty) {
         return Future.value();

@@ -8,6 +8,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/utils/custom_http_client.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 
 enum TranscriptionErrorKind {
@@ -67,19 +68,19 @@ class TranscriptionService {
   Future<String> Function(Event event)? debugFetch;
 
   TranscriptionService(this.client)
-      : _httpClient = CustomHttpClient.createHTTPClient();
+    : _httpClient = CustomHttpClient.createHTTPClient();
 
   /// 422 `audio_empty`/`bad_audio` от transcribe — брак самого файла, не сбой
   /// сервера (RL-voice-empty-recording-guard).
   @visibleForTesting
   static TranscriptionException? rejectedInput(http.Response response) =>
       response.statusCode == 422
-          ? TranscriptionException(
-              TranscriptionErrorKind.emptyAudio,
-              'Аудио пустое или повреждено',
-              statusCode: 422,
-            )
-          : null;
+      ? TranscriptionException(
+          TranscriptionErrorKind.emptyAudio,
+          'Аудио пустое или повреждено',
+          statusCode: 422,
+        )
+      : null;
 
   static String _keyOf(Event event) => '${event.room.id}:${event.eventId}';
 
@@ -135,22 +136,85 @@ class TranscriptionService {
     final pending = _pending[cacheKey];
     if (pending != null) return pending;
 
+    // Попытка «Эталона» — только после промаха кэша и без дублей для
+    // присоединившихся к уже идущему запросу.
+    final attempt = Journey.start('transcribe', stage: 'download');
     final fetch = debugFetch;
     final future = fetch == null
-        ? _doTranscribe(event, cacheKey)
+        ? _doTranscribe(event, cacheKey, attempt)
         : fetch(event).then((text) {
             _addToCache(cacheKey, text);
             return text;
           });
     _pending[cacheKey] = future;
     try {
-      return await future;
+      final text = await future;
+      _finishJourney(attempt, event, text: text);
+      return text;
+    } catch (e) {
+      _finishJourney(attempt, event, error: e);
+      rethrow;
     } finally {
       _pending.remove(cacheKey);
     }
   }
 
-  Future<String> _doTranscribe(Event event, String cacheKey) async {
+  static void _finishJourney(
+    JourneyAttempt attempt,
+    Event event, {
+    String? text,
+    Object? error,
+  }) {
+    try {
+      final (outcome, fields) = transcribeJourneyOutcome(
+        text: text,
+        error: error,
+      );
+      final audioMs = event.content
+          .tryGetMap<String, Object?>('info')
+          ?.tryGet<int>('duration');
+      attempt.finish(outcome, {
+        ...fields,
+        'latency_ms': attempt.elapsedMs,
+        if (audioMs != null && audioMs >= 0) 'audio_ms': audioMs,
+      });
+    } catch (_) {}
+  }
+
+  /// Итог расшифровки → исход и поля `transcribe` (без latency/audio).
+  /// 413 `audio_too_long` клиент сейчас кладёт в общий `server` — здесь его
+  /// отличаем по статусу; 422 — брак файла, а не сбой сервиса.
+  @visibleForTesting
+  static (String, Map<String, Object>) transcribeJourneyOutcome({
+    String? text,
+    Object? error,
+  }) {
+    if (error == null) {
+      return (
+        (text ?? '').trim().isEmpty ? 'empty' : 'ok',
+        {'http_status': 200},
+      );
+    }
+    final status = error is TranscriptionException ? error.statusCode : null;
+    final fields = <String, Object>{'http_status': ?status};
+    if (status == 413) return ('too_long', fields);
+    if (error is! TranscriptionException) {
+      return ('failed', {...fields, 'error_kind': 'other'});
+    }
+    final kind = switch (error.kind) {
+      TranscriptionErrorKind.emptyAudio => 'empty_audio',
+      TranscriptionErrorKind.serviceBusy => 'service_busy',
+      TranscriptionErrorKind.server when status == 429 => 'rate_limited',
+      final k => k.name,
+    };
+    return ('failed', {...fields, 'error_kind': kind});
+  }
+
+  Future<String> _doTranscribe(
+    Event event,
+    String cacheKey,
+    JourneyAttempt attempt,
+  ) async {
     // Стадия 1: скачать и расшифровать вложение
     MatrixFile matrixFile;
     try {
@@ -162,10 +226,7 @@ class TranscriptionService {
       // алёрт врал `reason=transcription-decrypt`, а пользователь читал «Не
       // удалось расшифровать» при живом файле и моргнувшей сети (инцидент
       // 2026-09-09, issue GlitchTip #111). Классифицируем по ТИПУ ошибки.
-      throw TranscriptionException(
-        stageOneKindFor(e),
-        e.toString(),
-      );
+      throw TranscriptionException(stageOneKindFor(e), e.toString());
     }
 
     final uri = Uri(
@@ -193,18 +254,21 @@ class TranscriptionService {
     );
 
     // Стадия 2: отправить на сервер
+    attempt.stage('http');
     http.Response response;
     try {
-      final streamed = await _httpClient.send(request).timeout(
-        _requestTimeout,
-        onTimeout: () {
-          Logs().w('[Transcribe] Таймаут при отправке на $uri');
-          throw TranscriptionException(
-            TranscriptionErrorKind.timeout,
-            'Превышено время ожидания ответа от сервера транскрибации',
+      final streamed = await _httpClient
+          .send(request)
+          .timeout(
+            _requestTimeout,
+            onTimeout: () {
+              Logs().w('[Transcribe] Таймаут при отправке на $uri');
+              throw TranscriptionException(
+                TranscriptionErrorKind.timeout,
+                'Превышено время ожидания ответа от сервера транскрибации',
+              );
+            },
           );
-        },
-      );
       response = await http.Response.fromStream(streamed);
     } on TranscriptionException {
       rethrow;
@@ -276,11 +340,10 @@ class TranscriptionService {
     } on TranscriptionException {
       rethrow;
     } catch (e) {
-      Logs().w('[Transcribe] Ошибка разбора ответа: $e — тело: ${response.body.substring(0, response.body.length.clamp(0, 500))}');
-      throw TranscriptionException(
-        TranscriptionErrorKind.parse,
-        e.toString(),
+      Logs().w(
+        '[Transcribe] Ошибка разбора ответа: $e — тело: ${response.body.substring(0, response.body.length.clamp(0, 500))}',
       );
+      throw TranscriptionException(TranscriptionErrorKind.parse, e.toString());
     }
   }
 

@@ -85,10 +85,12 @@ void main() {
 
   group('handleSoleOwnerLeave на реальном виджете', () {
     late Client client;
+    late FakeMatrixApi api;
     OwnerLeaveOutcome? lastOutcome;
 
     setUp(() async {
-      client = await prepareTestClient(loggedIn: true);
+      api = FakeMatrixApi();
+      client = await prepareTestClient(loggedIn: true, httpClient: api);
       client.backgroundSync = false;
       FakeMatrixApi.calledEndpoints.clear();
     });
@@ -333,8 +335,14 @@ void main() {
     ) async {
       FakeMatrixApi.calledEndpoints.clear();
       client.rooms.clear();
-      // Счётчик в summary больше известных участников → SDK идёт за /members,
-      // а для этой комнаты FakeMatrixApi отвечает ошибкой.
+      // Счётчик в summary больше известных участников → SDK идёт за /members.
+      // FakeMatrixApi с matrix 10 отвечает на /members любой комнаты списком
+      // известных участников — ошибку задаём явно.
+      api.api['GET']!['/client/v3/rooms/'
+          '!fail%3AfakeServer.notExisting/members'] = (_) => {
+        'errcode': 'M_FORBIDDEN',
+        'error': 'members unavailable',
+      };
       final room = buildRoom(
         entity: _Entity.group,
         id: _failRoom,

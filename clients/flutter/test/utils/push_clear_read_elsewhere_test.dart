@@ -297,14 +297,11 @@ void main() {
     () async {
       final event = '\$m-$_unread';
       final room = a.getRoomById(_unread)!;
-      room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-        type: LatestReceiptState.eventType,
-        content: {
-          'global': {
-            'latest': {'e': event, 'ts': 1},
-          },
+      room.receiptState = LatestReceiptState.fromJson({
+        'global': {
+          'latest': {'e': event, 'ts': 1},
         },
-      );
+      });
       final observed = <ReadPush>[];
       await BackgroundPush.forTest([a]).cancelDeliveredOfReadRooms(
         delivered: () async => [
@@ -366,15 +363,10 @@ void main() {
       Map<String, dynamic> state(String id) => {
         'latest': {'e': id, 'ts': 2000},
       };
-      a
-          .getRoomById(_unread)!
-          .roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-        type: LatestReceiptState.eventType,
-        content: {
-          'global': state(e2),
-          if (thread) 'thread': {root: state(t2)},
-        },
-      );
+      a.getRoomById(_unread)!.receiptState = LatestReceiptState.fromJson({
+        'global': state(e2),
+        if (thread) 'thread': {root: state(t2)},
+      });
     }
 
     Future<List<String>> removed(List<String> ids) async {

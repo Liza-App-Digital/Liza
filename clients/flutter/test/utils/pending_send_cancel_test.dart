@@ -14,6 +14,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/album_send_series.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 import 'test_client.dart';
 
@@ -26,6 +27,7 @@ class _SpyRoom extends Room {
   Future<String?> redactEvent(
     String eventId, {
     String? reason,
+    bool redactAllEdits = false,
     String? txid,
   }) async {
     redacted.add(eventId);
@@ -172,19 +174,19 @@ void main() {
   test('AC:RL-pending-send-cancel/5 — после отмены байты файла и превью '
       'по txid освобождены', () async {
     final txid = txids[0];
-    room.sendingFilePlaceholders[txid] = MatrixImageFile(
+    room.pendingSendFiles[txid] = MatrixImageFile(
       bytes: Uint8List(1024),
       name: 'photo.jpg',
     );
-    room.sendingFileThumbnails[txid] = MatrixImageFile(
+    room.pendingSendThumbnails[txid] = MatrixImageFile(
       bytes: Uint8List(64),
       name: 'thumb.jpg',
     );
 
     await cancelPendingSend(pending(txid, status: EventStatus.error));
 
-    expect(room.sendingFilePlaceholders.containsKey(txid), isFalse);
-    expect(room.sendingFileThumbnails.containsKey(txid), isFalse);
+    expect(room.pendingSendFiles.containsKey(txid), isFalse);
+    expect(room.pendingSendThumbnails.containsKey(txid), isFalse);
     expect(tracker.isCancelled(txid), isTrue);
     expect(tracker.errorFor(txid), isNull, reason: 'не ошибка (LABA-2239)');
   });
@@ -197,7 +199,7 @@ void main() {
   });
 
   test('AC:RL-pending-send-cancel/5 — отменённому при eventId == null байты '
-      'в sendingFilePlaceholders НЕ возвращаются', () {
+      'в pendingSendFiles НЕ возвращаются', () {
     final code = File(
       'lib/pages/chat/send_file_dialog.dart',
     ).readAsStringSync();
@@ -207,7 +209,7 @@ void main() {
       nullBranch,
     );
     final restore = code.indexOf(
-      'room.sendingFilePlaceholders[txid] = p.file;',
+      'room.pendingSendFiles[txid] = p.file;',
       nullBranch,
     );
     expect(nullBranch, greaterThan(0));

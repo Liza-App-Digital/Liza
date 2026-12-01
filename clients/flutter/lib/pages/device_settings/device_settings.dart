@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/device_settings/device_settings_view.dart';
 import 'package:liza/pages/key_verification/key_verification_dialog.dart';
+import 'package:liza/utils/account_manage_url.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -55,9 +56,8 @@ class DevicesSettingsController extends State<DevicesSettings> {
   void removeDevicesAction(List<Device> devices) async {
     final client = Matrix.of(context).client;
 
-    final accountManageUrl = client.wellKnown?.additionalProperties
-        .tryGetMap<String, Object?>('org.matrix.msc2965.authentication')
-        ?.tryGet<String>('account');
+    final accountManageUrl = await accountManageUrlOf(client);
+    if (!mounted) return;
     if (accountManageUrl != null) {
       launchUrlString(accountManageUrl, mode: LaunchMode.inAppBrowserView);
       return;

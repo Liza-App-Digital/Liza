@@ -82,7 +82,7 @@ void main() {
         'formatted_body': _bulletHtml,
       });
       final gate = !e.isForcedListArtifactBody;
-      final preview = e.calcLocalizedBodyFallback(
+      final preview = e.calcLocalizedBody(
         _i18n,
         hideReply: true,
         hideEdit: true,
@@ -101,7 +101,7 @@ void main() {
         'format': 'org.matrix.custom.html',
         'formatted_body': _bulletHtml,
       });
-      final buggy = e.calcLocalizedBodyFallback(
+      final buggy = e.calcLocalizedBody(
         _i18n,
         plaintextBody: true,
         removeMarkdown: true,
@@ -118,7 +118,7 @@ void main() {
         'formatted_body': '<ul><li>один</li><li>два</li></ul>',
       });
       final gate = !e.isForcedListArtifactBody;
-      final preview = e.calcLocalizedBodyFallback(
+      final preview = e.calcLocalizedBody(
         _i18n,
         plaintextBody: gate,
         removeMarkdown: gate,
@@ -135,7 +135,7 @@ void main() {
         'formatted_body': '<ul><li>один</li><li>два</li></ul>',
       });
       final gate = !e.isForcedListArtifactBody;
-      final preview = e.calcLocalizedBodyFallback(
+      final preview = e.calcLocalizedBody(
         _i18n,
         plaintextBody: gate,
         removeMarkdown: gate,

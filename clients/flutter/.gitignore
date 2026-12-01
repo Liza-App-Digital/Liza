@@ -78,6 +78,11 @@ ios/Flutter/Flutter.framework
 ios/Flutter/Flutter.podspec
 macos/Pods/
 macos/Flutter/ephemeral/
+# Flutter 3.47 генерирует SwiftPM-обвязку плагинов при pub get (flutter_lldb* в iOS — отслеживаются)
+ios/Flutter/ephemeral/Packages/
+ios/Flutter/ephemeral/.swift_pm.lock
+# Flutter 3.47 пишет при каждом прогоне: пути SDK машины, номер сборки, dart-defines прогона
+ios/Flutter/ephemeral/flutter_native_integration.env
 
 # Web build artifacts (compiled Dart→JS)
 web/native_executor.js

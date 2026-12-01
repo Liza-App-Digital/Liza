@@ -56,7 +56,6 @@ import 'package:liza/pages/settings_emotes/settings_emotes.dart';
 import 'package:liza/pages/settings_handle/settings_handle.dart';
 import 'package:liza/pages/settings_homeserver/settings_homeserver.dart';
 import 'package:liza/pages/settings_ignore_list/settings_ignore_list.dart';
-import 'package:liza/pages/settings_integrations/settings_integrations.dart';
 import 'package:liza/pages/settings_notifications/settings_notifications.dart';
 import 'package:liza/pages/settings_password/settings_password.dart';
 import 'package:liza/pages/settings_security/settings_security.dart';
@@ -81,7 +80,6 @@ abstract class AppRoutes {
   /// вот это одно окно … чтобы не было видно, что это в настройках»): в
   /// колоночном режиме слева список чатов, колонки настроек нет. Маршрут —
   /// в общем `ShellRoute` списка чатов рядом с `apps`, до `:roomid`.
-  static const String mcp = '/rooms/mcp';
 
   /// Окно ввода нового запроса к Лизе на узком экране (на компьютере то же
   /// окно — пустая правая панель `/rooms`). Раньше «Новый запрос» сразу
@@ -374,15 +372,6 @@ abstract class AppRoutes {
                 context,
                 state,
                 const NewRequestEmptyPage(showBackButton: true),
-              ),
-              redirect: loggedOutRedirect,
-            ),
-            GoRoute(
-              path: 'mcp',
-              pageBuilder: (context, state) => defaultPageBuilder(
-                context,
-                state,
-                const SettingsIntegrationsPage(),
               ),
               redirect: loggedOutRedirect,
             ),

@@ -1,5 +1,4 @@
 import 'package:matrix/matrix.dart';
-// ignore: depend_on_referenced_packages
 import 'package:vodozemac/vodozemac.dart' as vod;
 
 import 'package:liza/pages/chat/tg_widget/tg_widget_model.dart';

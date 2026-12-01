@@ -16,6 +16,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/object_url.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/voice_file_probe.dart';
 import 'package:liza/utils/voice_recording_codec.dart';
 import 'package:liza/utils/voice_recording_guard.dart';
@@ -75,6 +76,9 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
   Future<void> Function(String, int, List<int>, String?)? _onAutoStopSend;
 
+  // «Эталон» VOICE-RECORD: одна попытка = от старта записи до итога.
+  JourneyAttempt? _journey;
+
   Future<void> startRecording(
     Room room, {
     Future<void> Function(String, int, List<int>, String?)?
@@ -103,6 +107,9 @@ class RecordingViewModelState extends State<RecordingViewModel> {
     // пользователь успевает уйти из чата, и State уже размонтирован.
     if (!mounted) return;
     if (hasPermission != true) {
+      Journey.record('voice_record', 'canceled', {
+        'error_kind': 'no_permission',
+      });
       // isRecording = «рекордер есть»: без сброса композер при следующей
       // перерисовке показал бы панель записи, которая ничего не пишет.
       setState(_reset);
@@ -116,6 +123,8 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
     setState(() {});
 
+    _journey?.finish('canceled');
+    _journey = Journey.start('voice_record');
     try {
       // Параллельно определяем кодек и путь для записи
       final codecFuture = resolveVoiceCodec(
@@ -166,12 +175,14 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       // выполняет вызовы по очереди, он дождётся конца start. Guard не
       // регистрируем: протухший дескриптор держал бы canPop=false во всех чатах.
       if (!mounted) return;
+      _journey?.stage('recording');
       setState(() => duration = Duration.zero);
       _subscribe();
       _guard = ActiveVoiceRecording(durationOf: () => duration, cancel: cancel);
       VoiceRecordingGuard.register(_guard!);
     } catch (e, s) {
       Logs().w('Unable to start voice message recording', e, s);
+      _journey?.finish('start_failed', {'error_kind': 'start'});
       if (!mounted) return;
       // На Windows `hasPermission` всегда true: микрофон, запрещённый в
       // параметрах конфиденциальности, всплывает только здесь — HRESULT
@@ -228,6 +239,10 @@ class RecordingViewModelState extends State<RecordingViewModel> {
   }
 
   void _reset() {
+    // Итог уже записан (отправлено/битое) — finish идемпотентен; иначе это
+    // отмена человеком или уход с экрана посреди записи.
+    _journey?.finish('canceled');
+    _journey = null;
     _unregisterGuard();
     WakelockPlus.disable();
     _recorderSubscription?.cancel();
@@ -296,6 +311,10 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       // На Web MediaRecorder глотает ошибку старта (record_web), и провал
       // всплывает только здесь. Раньше тут был throw — панель записи зависала.
       Logs().w('Voice message recording produced no file');
+      _journey?.finish('broken_probe', {
+        'timer_ms': duration.inMilliseconds,
+        'error_kind': 'no_file',
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(L10n.of(context).voiceRecordingFailed)),
       );
@@ -307,9 +326,19 @@ class RecordingViewModelState extends State<RecordingViewModel> {
     // дважды, пока читаются заголовки файла.
     final timer = duration;
     setState(() => isSending = true);
+    _journey?.stage('probe');
     final info = await (widget.probeFile ?? probeVoiceFile)(path);
+    final measured = <String, Object>{
+      'timer_ms': timer.inMilliseconds,
+      if (info != null) ...{
+        'file_ms': info.duration.inMilliseconds,
+        'size_bytes': info.sizeBytes,
+        'codec': journeyVoiceCodec(info.codec),
+      },
+    };
     if (!mounted) return;
     if (info != null && isBrokenVoiceRecording(info, timer)) {
+      _journey?.finish('broken_probe', measured);
       // Рекордер ОС отдал путь к пустому файлу (macOS 24.11: сырой PCM 0,044 с
       // при таймере 48,9 с) — отправить значит отдать собеседнику «пшик».
       Logs().w(
@@ -343,10 +372,14 @@ class RecordingViewModelState extends State<RecordingViewModel> {
     // Отправка началась — отменять уже нечего, снимаем guard, чтобы навигация
     // во время досыла не показывала диалог «сбросить запись?».
     _unregisterGuard();
+    _journey?.stage('send');
     try {
       await onSend(path, duration.inMilliseconds, waveform, fileName);
+      _journey?.finish('sent', measured);
     } catch (e, s) {
       Logs().e('Unable to send voice message', e, s);
+      // Запись целая, не ушла отправка — это MSG-SEND, а не VOICE-RECORD.
+      _journey?.finish('abandoned_unknown', measured);
       if (!mounted) return;
       setState(() {
         isSending = false;

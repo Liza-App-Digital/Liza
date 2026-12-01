@@ -82,7 +82,9 @@ Room _dm(
   );
   if (acceptedDirectInvite) {
     // Join поверх личного приглашения: is_direct остаётся только в prev_content.
-    own.prevContent = {'membership': 'invite', 'is_direct': true};
+    own.unsigned = {
+      'prev_content': {'membership': 'invite', 'is_direct': true},
+    };
   }
   room.setState(own);
   if (partnerMembership != null) {

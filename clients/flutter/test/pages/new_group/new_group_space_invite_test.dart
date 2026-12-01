@@ -111,8 +111,19 @@ void main() {
       expect(pl['invite'], expectInvite);
       expect(pl.containsKey('invite'), expectInvite != null);
 
+      // Снять дерево и дать фоновым задачам Matrix-виджета закончить ВНУТРИ
+      // теста (как unmount в preview_sender_oracle_test, b6cc71b4). Чистка
+      // призраков стартует с джиттером 0–30 с; если её joined_rooms успел
+      // ответить, она зовёт client.clearCache() из фейковой зоны. Не
+      // доработавший до конца тела clearCache повисает в tearDown на
+      // client.dispose() на 10 минут (красный /e2e-full 26.11, ~1 из 25).
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(minutes: 1));
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pump(const Duration(minutes: 1));
+      }
     });
   }
 }

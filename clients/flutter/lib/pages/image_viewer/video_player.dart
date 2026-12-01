@@ -1106,6 +1106,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         sizeBytes: size is int ? size : null,
         e2ee: widget.event.isAttachmentEncrypted,
         host: _mediaOriginHost,
+        roomId: widget.event.roomId,
+        eventId: widget.event.eventId,
       );
       if (_foreground?.suspended ?? false) _qoe!.backgroundChanged(true);
     } catch (_) {}

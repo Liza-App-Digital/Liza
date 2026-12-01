@@ -60,7 +60,7 @@ void main() {
       // кнопки при этом окажется снят (найдено ревью, деградация ловится
       // только проверкой соседства, а не поиском подстроки по всему файлу).
       final gate =
-          'controller.room.isChannel && controller.room.ownPowerLevel >= adminPowerLevel';
+          'controller.room.isChannel && controller.room.ownPowerLevel.level >= adminPowerLevel';
       final gateIndex = view.indexOf(gate);
       expect(
         gateIndex,

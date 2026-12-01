@@ -77,6 +77,10 @@ class VideoPrefetchManager {
       while (_queue.isNotEmpty &&
           _activeDownloads.length < _maxConcurrentPrefetch) {
         final event = _queue.removeFirst();
+        // Неотправленное (уже с `url`, но PUT /send ещё не прошёл) matrix 8.1
+        // читает из файлового кэша по txid и при промахе (Web — всегда)
+        // удаляет событие через `cancelSend()`. Предзагружать его нечего.
+        if (!event.status.isSent) continue;
         final mxc = event.attachmentOrThumbnailMxcUrl()?.toString();
         if (mxc == null) continue;
         if (_activeDownloads.contains(mxc)) continue;

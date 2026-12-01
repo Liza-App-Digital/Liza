@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:alchemist/alchemist.dart';
 import 'package:matrix/matrix.dart';
@@ -270,7 +271,7 @@ void main() {
           height: 400,
           child: ListView(
             controller: scroll,
-            cacheExtent: 2000,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(2000),
             children: [
               media('one'),
               media('two'),
@@ -574,7 +575,7 @@ void main() {
           height: 250,
           child: ListView(
             controller: scroll,
-            cacheExtent: 2000,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(2000),
             children: [
               ViewportAnimation(
                 child: Builder(
@@ -648,7 +649,7 @@ void main() {
       'notification',
     ]) {
       expect(
-        await e.calcLocalizedBody(MatrixLocals(L10nRu()), plaintextBody: true),
+        e.calcLocalizedBody(MatrixLocals(L10nRu()), plaintextBody: true),
         '🎲 5',
         reason: surface,
       );

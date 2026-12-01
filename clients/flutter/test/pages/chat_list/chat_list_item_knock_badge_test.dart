@@ -115,8 +115,16 @@ void main() {
     // Matrix отдаёт child не сразу (async init), а бейдж ещё и async-refresh'ит
     // участников — несколько pump'ов, чтобы дерево и счётчик устоялись.
     await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pump(const Duration(seconds: 1));
+    // matrix 8.1: без summary participantListComplete = false, и
+    // requestParticipants идёт в БД (реальный I/O), затем в /members
+    // (фейковое время). Чередуем настоящий тик и pump, пока цепочка не
+    // дойдёт до setState бейджа.
+    for (var i = 0; i < 3; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(seconds: 1));
+    }
   }
 
   Future<void> teardownTree(WidgetTester tester) async {

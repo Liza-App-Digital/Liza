@@ -217,7 +217,7 @@ class ChatMembersController extends State<ChatMembersPage> {
     final room = Matrix.of(context).client.getRoomById(widget.roomId);
     if (room == null || !room.isSpace) return false;
     if (Matrix.of(context).userRoleService.isCurrentUserAdmin) return true;
-    return room.ownPowerLevel >= adminPowerLevel;
+    return room.ownPowerLevel.level >= adminPowerLevel;
   }
 
   AccessDossier? dossierFor(String userId) => _dossiers[userId];
@@ -322,11 +322,11 @@ class ChatMembersController extends State<ChatMembersPage> {
   /// который у него всегда 0), при равенстве — по id по возрастанию.
   int _compareByEffectivePowerLevel(User a, User b) {
     final powerA = effectiveMemberPowerLevel(
-      roomPowerLevel: a.powerLevel,
+      roomPowerLevel: a.powerLevel.level,
       spaceMember: spaceMembers[a.id],
     );
     final powerB = effectiveMemberPowerLevel(
-      roomPowerLevel: b.powerLevel,
+      roomPowerLevel: b.powerLevel.level,
       spaceMember: spaceMembers[b.id],
     );
     final byPower = powerB.compareTo(powerA);
@@ -344,7 +344,7 @@ class ChatMembersController extends State<ChatMembersPage> {
               member.membership == membershipFilter &&
               matchesCompanyFilters(
                 userId: member.id,
-                roomPowerLevel: member.powerLevel,
+                roomPowerLevel: member.powerLevel.level,
                 joinedRoom: member.membership == Membership.join,
                 spaceMember: spaceMembers[member.id],
               ),

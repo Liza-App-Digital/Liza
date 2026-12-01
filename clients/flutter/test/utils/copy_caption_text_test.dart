@@ -115,7 +115,7 @@ void main() {
       expect(copyTextForEvent(e, i18n), 'привет мир');
       expect(
         copyTextForEvent(e, i18n),
-        e.calcLocalizedBodyFallback(i18n),
+        e.calcLocalizedBody(i18n),
       );
     });
 

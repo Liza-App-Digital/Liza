@@ -36,6 +36,7 @@ import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/utils/strip_matrix_mentions.dart';
 import 'package:liza/utils/update_policy.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 const notificationAvatarDimension = 128;
 
@@ -68,8 +69,9 @@ bool isTransientServerOrNetworkError(Object e) {
 }
 
 /// Ключ адресата в сыром payload пуша (Sygnal мержит `pusher.data.default_payload`
-/// в top-level FCM data / APNs userInfo; `PushNotification.fromJson` — whitelist и
-/// этот ключ теряет, поэтому читаем его из сырой карты ДО парсинга).
+/// в top-level FCM data / APNs userInfo). Читаем из сырой карты: до matrix 14.1
+/// `PushNotification.fromJson` его терял, с 14.1 держит лишь в
+/// `additionalProperties` — типизированного поля нет и не будет.
 const pushClientNameKey = 'client_name';
 
 /// Ключ capability в `default_payload` pusher-а: клиент умеет тихий
@@ -97,6 +99,20 @@ bool isClearingPush(Map<dynamic, dynamic> raw) {
 String? pushClientNameFromRaw(Map<dynamic, dynamic>? raw) {
   final v = raw?[pushClientNameKey];
   return v is String && v.isNotEmpty ? v : null;
+}
+
+/// В базе клиента нет токена: сессия потеряна (выход, сброс базы), а пуш
+/// пришёл раньше, чем сервер снял pusher. Это ожидаемый исход, а не падение
+/// кода: общий баннер остаётся — он единственный сигнал человеку, что надо
+/// открыть Лизу и войти, — но в GlitchTip как error не уходит
+/// (FluffyChat 3c033db5 глушил такой пуш молча; у нас молчание спрятало бы
+/// сообщения от того, кто потерял сессию).
+class PushNoSessionException implements Exception {
+  const PushNoSessionException(this.clientName);
+  final String clientName;
+
+  @override
+  String toString() => 'PushNoSessionException($clientName)';
 }
 
 /// [client] — явный адресат (одноклиентный вызов, тесты); [clients] — все
@@ -130,8 +146,11 @@ Future<void> pushHelper(
     // Событие не достали из-за сети/сервера (фоновый пуш на спящем Маке,
     // рестарт Synapse) — пользователь всё равно получит общий баннер ниже, а
     // исключение без rethrow не долетит до root zone. Ошибки кода — как раньше.
-    final transient = isTransientServerOrNetworkError(e);
-    if (transient) {
+    final transient =
+        e is PushNoSessionException || isTransientServerOrNetworkError(e);
+    if (e is PushNoSessionException) {
+      Logs().w('[push-fail] no_session client=${e.clientName}');
+    } else if (transient) {
       Logs().w('[Push] Push event unavailable (network/server)', e, s);
     } else {
       Logs().e('Push Helper has crashed! Writing into temporary file', e, s);
@@ -252,6 +271,11 @@ Future<void> _tryPushHelper(
     return;
   }
 
+  if (!client.isLogged() &&
+      (await client.database.getClient(client.clientName))?['token'] == null) {
+    throw PushNoSessionException(client.clientName);
+  }
+
   final event = await client.getEventByPushNotification(
     notification,
     storeInDatabase: false,
@@ -268,9 +292,7 @@ Future<void> _tryPushHelper(
         client: client,
         plugin: flutterLocalNotificationsPlugin,
         clientCount: allClients.length,
-        otherClients: allClients
-            .where((c) => c.clientName != ownName)
-            .toList(),
+        otherClients: allClients.where((c) => c.clientName != ownName).toList(),
         currentRoomId: notification.eventId == null
             ? null
             : notification.roomId,
@@ -396,9 +418,8 @@ Future<void> _tryPushHelper(
   // view analytics.push_summary_drift. См. RL-badge-drift-telemetry.
   final serverUnread = notification.counts?.unread;
   if (serverUnread != null && client.prevBatch != null) {
-    final rawServerCount = client.rooms
-            .where((r) => r.membership == Membership.invite)
-            .length +
+    final rawServerCount =
+        client.rooms.where((r) => r.membership == Membership.invite).length +
         client.rooms.where((r) => r.notificationCount > 0).length;
     Monitoring.reportBadgeDrift(
       pushUnread: serverUnread,
@@ -446,9 +467,11 @@ Future<void> _tryPushHelper(
   // блокировки — ДРУГОЕ окно, `FLAG_SECURE` чата на них не распространяется, и
   // текст защищённого сообщения оказался бы скриншотабелен в обход всех гейтов
   // (LABA-2541). Тот же плейсхолдер, что и для нерасшифрованного события.
-  final rawBody = event.type == EventTypes.Encrypted || event.room.isContentProtected
+  final rawBody =
+      event.type == EventTypes.Encrypted || event.room.isContentProtected
       ? l10n.newMessageInLiza
-      : await event.calcLocalizedBody(
+      : await lizaBodyWithSenderFetched(
+          event,
           matrixLocals,
           plaintextBody: !event.isForcedListArtifactBody,
           withSenderNamePrefix: false,
@@ -608,7 +631,8 @@ Future<void> _tryPushHelper(
           messages: [newMessage],
         ),
     ticker: stripMatrixMentions(
-      event.calcLocalizedBodyFallback(
+      lizaBodyWithSender(
+        event,
         matrixLocals,
         plaintextBody: !event.isForcedListArtifactBody,
         withSenderNamePrefix: !event.room.isDirectChat,
@@ -701,7 +725,9 @@ Future<void> _tryPushHelper(
     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       HapticFeedback.mediumImpact();
     }
-    Logs().v('Push helper: macOS notification handled by native layer, haptic only.');
+    Logs().v(
+      'Push helper: macOS notification handled by native layer, haptic only.',
+    );
     return;
   }
 

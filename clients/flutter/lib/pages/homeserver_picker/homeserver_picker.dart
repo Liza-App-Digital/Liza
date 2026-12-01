@@ -26,6 +26,7 @@ import 'package:liza/utils/auth_proxy_login_helper.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/deep_link_target.dart';
 import 'package:liza/utils/invite_link_parser.dart';
+import 'package:liza/utils/journey_login.dart';
 import 'package:liza/utils/bot_deep_link.dart';
 import 'package:liza/utils/pending_deep_link.dart';
 import 'package:liza/utils/phone_country_resolver.dart';
@@ -412,6 +413,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
       webAuthRedirectUrl(html.window.location.href);
 
   void ssoLoginAction() async {
+    LoginAttempt.begin('sso');
     final redirectUrl = kIsWeb
         ? _webRedirectUrl
         : isDefaultPlatform
@@ -432,7 +434,10 @@ class HomeserverPickerController extends State<HomeserverPicker> {
       options: FlutterWebAuth2Options(useWebview: PlatformInfos.isMobile),
     );
     final token = Uri.parse(result).queryParameters['loginToken'];
-    if (token?.isEmpty ?? false) return;
+    if (token?.isEmpty ?? false) {
+      LoginAttempt.canceled();
+      return;
+    }
 
     setState(() {
       error = null;
@@ -445,6 +450,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
         initialDeviceDisplayName: PlatformInfos.clientName,
       );
     } catch (e) {
+      LoginAttempt.failedWith(e);
       setState(() {
         error = e.toLocalizedString(context);
       });
@@ -616,6 +622,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
   }
 
   void authProxyLoginAction() async {
+    LoginAttempt.begin('sso');
     setState(() {
       error = null;
       isLoading = true;
@@ -710,6 +717,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
       }
     } catch (e, s) {
       Logs().e('[AuthProxy] Auth flow failed', e, s);
+      LoginAttempt.failedWith(e);
       setState(() {
         error = e.toLocalizedString(context);
       });

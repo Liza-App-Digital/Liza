@@ -23,6 +23,7 @@ import 'package:liza/pages/chat/tg_widget/tg_widget_model.dart';
 import 'package:liza/utils/copy_media_eligibility.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/fluid_page.dart';
+import 'package:liza/utils/matrix_sdk_extensions/late_decryption.dart';
 import 'package:liza/utils/message_link.dart';
 import 'package:liza/utils/stories/story_model.dart';
 import 'package:liza/widgets/developer_mark.dart';
@@ -764,7 +765,7 @@ class SelectableTextOverlay extends StatelessWidget {
   /// чтобы высота совпала и до подгрузки настоящего reply-события.
   Widget _replyOffsetStub() {
     return FutureBuilder<Event?>(
-      future: event.getReplyEvent(timeline),
+      future: replyEventHealed(event, timeline),
       builder: (context, snapshot) {
         final replyEvent = snapshot.hasData
             ? snapshot.data!

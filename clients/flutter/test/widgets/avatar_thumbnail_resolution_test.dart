@@ -76,9 +76,10 @@ class _Server {
     );
     client.homeserver = Uri.parse('https://hs.example');
     client.accessToken = 'test-token';
-    // SDK держит versions в AsyncCache на час. Загружаем внутри runAsync,
-    // чтобы его служебный TTL не оставался pending timer в fake clock теста.
-    await client.versionsResponse;
+    // Прогреваем /versions заранее (внутри runAsync), чтобы запрос не
+    // попадал в fake clock теста. matrix 8.x кэширует его в БД, а не в
+    // AsyncCache с таймером.
+    await client.getVersions();
     addTearDown(client.dispose);
   }
 }

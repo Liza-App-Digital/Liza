@@ -1793,15 +1793,12 @@ void main() {
       await flush(tester);
       api.answer(0);
       await flush(tester);
-      room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-        type: LatestReceiptState.eventType,
-        content: {
-          'global': {
-            'latest': {'e': r'$a', 'ts': 2000},
-            'others': <String, dynamic>{},
-          },
+      room.receiptState = LatestReceiptState.fromJson({
+        'global': {
+          'latest': {'e': r'$a', 'ts': 2000},
+          'others': <String, dynamic>{},
         },
-      );
+      });
       await tester.runAsync(
         () => client.handleSync(
           SyncUpdate(
@@ -2230,15 +2227,12 @@ void main() {
       await flush(tester);
       api.answer(0);
       await flush(tester);
-      room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-        type: LatestReceiptState.eventType,
-        content: {
-          'global': {
-            'latest': {'e': r'$a', 'ts': 2000},
-            'others': <String, dynamic>{},
-          },
+      room.receiptState = LatestReceiptState.fromJson({
+        'global': {
+          'latest': {'e': r'$a', 'ts': 2000},
+          'others': <String, dynamic>{},
         },
-      );
+      });
       await tester.runAsync(
         () => client.handleSync(
           SyncUpdate(

@@ -20,6 +20,10 @@ import 'package:universal_html/html.dart' as html;
 import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:liza/utils/emoji_history_store.dart';
+import 'package:liza/utils/journey_census.dart';
+import 'package:liza/utils/journey_login.dart';
+import 'package:liza/utils/journey_points.dart';
+import 'package:liza/utils/log_pull.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
 import 'package:liza/utils/push_contract.dart';
 import 'package:liza/config/app_config.dart';
@@ -66,6 +70,7 @@ import 'package:liza/widgets/future_loading_dialog.dart';
 import '../config/setting_keys.dart';
 import '../pages/key_verification/key_verification_dialog.dart';
 import '../utils/account_bundles.dart';
+import '../utils/dm_hero_hydrator.dart';
 import '../utils/stream_extension.dart';
 import '../utils/stories/frequent_contacts.dart';
 import '../utils/stories/stories_extension.dart';
@@ -547,6 +552,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   final onRoleToDeviceSub = <String, StreamSubscription>{};
   final onRolesRefreshSub = <String, StreamSubscription>{};
   final onStoryAutoJoinSub = <String, StreamSubscription>{};
+  final onDmHydrateSub = <String, StreamSubscription>{};
+  final _dmHeroHydrators = <String, DmHeroHydrator>{};
   NetworkRecoveryTrigger? _networkRecoveryTrigger;
   FailedSendRetryService? _failedSendRetryService;
 
@@ -668,6 +675,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
           );
         });
     SessionHealthMetrics.attach(c);
+    JourneyClientPoints.attach(c);
     Future<void> handleLoginStateChange(LoginState state) async {
       SessionHealthMetrics.noteLoginState(
         c,
@@ -677,6 +685,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       final loggedInWithMultipleClients = widget.clients.length > 1;
       if (state == LoginState.softLoggedOut) _pushContract?.detach(c, logout: true);
       if (state == LoginState.loggedIn && c.userID != null) {
+        LoginAttempt.succeeded();
         _syncMonitoringIdentity();
         _pushContract?.attach(c, renewed: true);
         unawaited(_reportDeviceCapability(c));
@@ -890,6 +899,18 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     // sync-ребилд ChatListItem отрисует имя.
     unawaited(_prefetchDmHeroes(c));
 
+    // Стартовый прогрев не покрывает комнаты, пришедшие позже: после очистки
+    // кэша SDK (миграция схемы БД в сборке 3818) их на старте ноль, а
+    // initial sync кладёт участников только в БД — у партнёров DM буква
+    // вместо фото до перезапуска. Добираем по sync, включая initial.
+    final hydrator = _dmHeroHydrators.putIfAbsent(
+      name,
+      () => DmHeroHydrator(c, hydrateRoom: (room) => prefetchDmHeroes([room])),
+    );
+    onDmHydrateSub[name] ??= c.onSync.stream
+        .rateLimit(const Duration(seconds: 2))
+        .listen((_) => unawaited(hydrator.run()));
+
     // Функциональная гидратация для всех аккаунтов и платформ, включая web.
     _unseenProjections[name] ??= UnseenProjectionSubscription(c);
 
@@ -934,6 +955,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   }
 
   void _cancelSubs(String name) {
+    JourneyClientPoints.detach(name);
     _unseenProjections.remove(name)?.dispose();
     onRoomKeyRequestSub[name]?.cancel();
     onRoomKeyRequestSub.remove(name);
@@ -957,6 +979,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     onRolesRefreshSub.remove(name);
     onStoryAutoJoinSub[name]?.cancel();
     onStoryAutoJoinSub.remove(name);
+    onDmHydrateSub[name]?.cancel();
+    onDmHydrateSub.remove(name);
+    _dmHeroHydrators.remove(name)?.dispose();
   }
 
   /// Re-run [ClientManager.getClients] and replace the current client list.
@@ -1003,6 +1028,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       lifecycle: () => WidgetsBinding.instance.lifecycleState?.name ?? 'detached',
     );
     MediaQoeReporter.instance.start(clients: () => widget.clients);
+    MediaQoeReporter.journey
+      ..census = (() async => journeyCensus(widget.clients))
+      ..start(clients: () => widget.clients);
+    LogPull.instance.start(clients: () => widget.clients);
     // reinitializeClients() зовёт initMatrix() повторно поверх живого состояния
     // (восстановление после Keychain-сбоя). Без dispose старые сервисы держат
     // StreamSubscription/Timer на onSyncStatus прежнего клиента → две живые
@@ -1029,6 +1058,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _pushReportTimer?.cancel();
     _pushReportTimer = Timer.periodic(const Duration(minutes: 1), (_) {
       unawaited(_maybeReportPushHealth());
+      // Десктоп не проходит resume: заявку на журнал ловим и по таймеру
+      // (LogPull сам ограничивает опрос раз в 15 минут).
+      unawaited(LogPull.instance.poll());
       // Смена статуса разрешения, пока окно не выходит на передний план
       // (resume её не увидит) — проверяем при активном lifecycle.
       if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
@@ -1153,6 +1185,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _loggedLifecycle = state;
     _pushContract?.lifecycleChanged();
     MediaQoeReporter.instance.lifecycleChanged(state);
+    MediaQoeReporter.journey.lifecycleChanged(state);
+    LogPull.instance.lifecycleChanged(state);
+    if (state == AppLifecycleState.resumed) {
+      unawaited(JourneyPushAcks.forward());
+    }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -1501,6 +1538,12 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     }
     for (final s in onStoryAutoJoinSub.values) {
       s.cancel();
+    }
+    for (final s in onDmHydrateSub.values) {
+      s.cancel();
+    }
+    for (final h in _dmHeroHydrators.values) {
+      h.dispose();
     }
     _pushReportTimer?.cancel();
     _pushIncidentExporter?.dispose();

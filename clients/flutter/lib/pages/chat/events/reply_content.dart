@@ -7,6 +7,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/forced_list_artifact.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import '../../../config/app_config.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 class ReplyContent extends StatelessWidget {
   final Event replyEvent;
@@ -78,7 +79,8 @@ class ReplyContent extends StatelessWidget {
                   },
                 ),
                 Text(
-                  displayEvent.calcLocalizedBodyFallback(
+                  lizaBodyWithSender(
+                    displayEvent,
                     MatrixLocals(L10n.of(context)),
                     withSenderNamePrefix: false,
                     hideReply: true,

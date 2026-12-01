@@ -186,9 +186,9 @@ void main() {
         EventUpdateType.state,
         client,
       );
-      // storeEventUpdate мог положить состояние и в память — сбрасываем, как
-      // после холодного старта (в памяти только importantStateEvents).
-      room.states.remove(EventTypes.RoomPowerLevels);
+      // storeEventUpdate пишет только в БД: в памяти power_levels нет, как
+      // после холодного старта (там лишь importantStateEvents).
+      expect(room.getState(EventTypes.RoomPowerLevels), isNull);
       room.partial = true;
       return room;
     }

@@ -396,7 +396,7 @@ class ChatDetailsController extends State<ChatDetails> {
     final admins = participants
         .where(
           (u) =>
-              channel.getPowerLevelByUserId(u.id) >= adminPowerLevel &&
+              channel.getPowerLevelByUserId(u.id).level >= adminPowerLevel &&
               u.id != client.userID,
         )
         .map((u) => u.id)

@@ -272,21 +272,9 @@ fi
 # Маркер прохождения e2e для гейта на push/MR (см. .githooks/pre-push). Пишем
 # ТОЛЬКО при отсутствии FAIL и с реальными списками фаз — «маркер валиден» и
 # «e2e зелёный» атомарно связаны, echo-подделка не проходит гейт (нужны фазы).
-write_marker() {
-  local sha ts
-  sha=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-  ts=$(date +%s)
-  mkdir -p test-results
-  {
-    printf '{\n'
-    printf '  "sha": "%s",\n' "$sha"
-    printf '  "ts": %s,\n' "$ts"
-    printf '  "pass": [%s],\n' "$(printf '"%s",' "${PASS[@]}" | sed 's/,$//')"
-    printf '  "skip": [%s]\n'  "$(printf '"%s",' "${SKIP[@]:-}" | sed 's/,$//;s/""//')"
-    printf '}\n'
-  } > test-results/e2e-pass.json
-  echo "Маркер e2e записан: test-results/e2e-pass.json (sha=${sha:0:8})"
-}
+# write_marker / drop_marker_keep_device_flow — переносят device-flow того же sha.
+# shellcheck source=marker-lib.sh
+. clients/flutter/scripts/e2e/marker-lib.sh
 
 if [ ${#FAIL[@]} -eq 0 ]; then
   write_marker
@@ -298,7 +286,8 @@ if [ ${#FAIL[@]} -eq 0 ]; then
   fi
   exit 0
 else
-  # Красный прогон не должен оставлять валидный маркер от прошлого раза.
-  rm -f test-results/e2e-pass.json 2>/dev/null || true
+  # Красный прогон не должен оставлять валидный маркер от прошлого раза
+  # (кроме device-flow того же sha — это отдельный зелёный прогон prove-ui).
+  drop_marker_keep_device_flow
   exit 1
 fi

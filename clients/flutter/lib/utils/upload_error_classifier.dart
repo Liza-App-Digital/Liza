@@ -34,10 +34,11 @@ class EmptyMediaBytesException implements Exception {
       'EmptyMediaBytesException(declaredSize=$declaredSize, read 0 bytes)';
 }
 
-/// Заливка прошла, но само событие не ушло: `Room.sendEvent` (matrix 4.1.0)
+/// Заливка прошла, но само событие не ушло: `Room.sendEvent` (matrix 4.1–8.1)
 /// при таймауте сети и при большинстве `MatrixException` НЕ бросает, а
-/// возвращает `null`, переводит событие в `error` и попутно чистит
-/// `sendingFilePlaceholders` — `sendFileEvent` возвращает `null` «успешно».
+/// возвращает `null`, переводит событие в `error`, а
+/// `sendFileEventWithPendingBytes` снимает байты из `pendingSendFiles` —
+/// `sendFileEvent` возвращает `null` «успешно».
 /// Раньше такой файл считался отправленным, хотя в ленте висел неотправленным
 /// и без байтов для повтора (LABA-2239). Причину SDK не отдаёт — считаем
 /// transient: повтор тем же txid идемпотентен (`PUT /send/{txnId}`).

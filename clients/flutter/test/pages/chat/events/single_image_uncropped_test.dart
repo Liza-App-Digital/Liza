@@ -61,6 +61,7 @@ class _ImageEvent extends Event {
     bool getThumbnail = false,
     Future<Uint8List> Function(Uri)? downloadCallback,
     bool fromLocalStoreOnly = false,
+    bool skipScanner = false,
     void Function(int)? onDownloadProgress,
   }) async {
     thumbnailRequests.add(getThumbnail);

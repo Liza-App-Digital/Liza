@@ -14,6 +14,7 @@ import 'package:liza/widgets/interactive_bot_permissions.dart';
 import 'package:liza/utils/user_handle_service.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 import '../../utils/localized_exception_extension.dart';
 
 class InvitationSelection extends StatefulWidget {
@@ -115,7 +116,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     final success = await showFutureLoadingDialog(
       context: context,
       future: () => bot == null
-          ? room.invite(id)
+          ? room.inviteWithTimeout(id)
           : inviteBotWithPermissions(room, id, selectedLevel!),
     );
     if (!mounted || !context.mounted) return;
@@ -188,7 +189,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     // Полный MXID ДОБАВЛЯЕМ к результатам, а не заменяем ими список: прежняя
     // версия схлопывала выдачу до одного стаб-профиля и теряла реальные
     // совпадения (в chat_list и new_private_chat тот же случай — через .add).
-    if (text.isValidMatrixId &&
+    if (text.isValidMatrixIdStrict() &&
         merged.indexWhere((profile) => text == profile.userId) == -1) {
       merged.add(Profile.fromJson({'user_id': text}));
     }

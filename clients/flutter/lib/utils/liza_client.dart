@@ -1,16 +1,14 @@
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
-/// [Client] Лизы: чинит локальный [PushruleEvaluator] SDK под намеренные упоминания.
+/// [Client] Лизы: архив ушедших комнат в памяти, HTTP-статус в
+/// [MatrixException], soft logout без refresh-токена.
 ///
-/// Правила `.m.rule.is_user_mention`/`.is_room_mention`/`.suppress_edits` адресуют
-/// поле ключом с экранированной точкой (`content.m\.mentions.user_ids`, MSC3873), а
-/// SDK matrix-4.1.0 склеивает путь события через `.` без экранирования
-/// (`_flattenJson`) — такие правила локально НЕ матчат никогда. Десктоп/веб-баннер
-/// об упоминании в чате «только упоминания» держался на легаси-правиле по имени,
-/// которое Synapse ≥1.164 (MSC4210) удаляет. Раскрываем `\.` → `.` в ключах условий
-/// перед сборкой эвалюатора: путь совпадает с тем, что строит `_flattenJson`.
-///
-/// Спека: docs/superpowers/specs/2026-11-24-c-protocol-matrix-mentions-design.md.
+/// Обёртка локального [PushruleEvaluator] под `content.m\.mentions.*` (MSC3873)
+/// снята на С3: SDK сам раскрывает `\.` в ключах условий (`_PatternCondition`,
+/// `_EventPropertyCondition`). Страж — `test/utils/outgoing_mentions_test.dart`.
 class LizaClient extends Client {
   LizaClient(
     super.clientName, {
@@ -30,61 +28,110 @@ class LizaClient extends Client {
     super.convertLinebreaksInFormatting,
   });
 
-  Object? _rulesSource;
-  PushruleEvaluator? _evaluator;
+  // -- Архив ушедших комнат ---------------------------------------------------
+  //
+  // matrix 12.0 убрал из Client кэш архива: `loadArchive()` больше его не
+  // заполняет, `getRoomById` не видит ушедших, а уход по синку просто
+  // выбрасывает комнату из `rooms`. У нас на старом поведении держатся
+  // `/rooms/archive/:roomid` (ChatPage берёт комнату через `getRoomById`,
+  // иначе уходит в ChannelPeekPage), matrix.to-ссылка на архивный чат и
+  // открытый чат, из которого пользователь вышел или был исключён. Возвращаем
+  // кэш здесь — так, как он работал в SDK до 12.0 (включить `includeLeave` в
+  // фильтр синка нельзя: ушедшие поедут в каждый синк и в список чатов).
+
+  final Map<String, Room> _archivedRooms = {};
+
+  Iterable<String> get archivedRoomIds => _archivedRooms.keys;
+
+  void forgetArchivedRoom(String roomId) => _archivedRooms.remove(roomId);
+
+  void clearArchivesFromCache() => _archivedRooms.clear();
 
   @override
-  PushruleEvaluator get pushruleEvaluator {
-    final source = accountData[EventTypes.PushRules]?.content;
-    final cached = _evaluator;
-    // Кеш по идентичности content: SDK кладёт новый объект на каждое обновление
-    // account data m.push_rules, а сам геттер зовётся на каждое входящее событие.
-    if (cached != null && identical(source, _rulesSource)) return cached;
-    _rulesSource = source;
-    return _evaluator = PushruleEvaluator.fromRuleset(
-      intentionalMentionsRuleset(source),
+  Room? getRoomById(String id) => super.getRoomById(id) ?? _archivedRooms[id];
+
+  @override
+  Future<List<ArchivedRoom>> loadArchiveWithTimeline() async {
+    final archive = await super.loadArchiveWithTimeline();
+    _archivedRooms
+      ..clear()
+      ..addEntries(archive.map((a) => MapEntry(a.room.id, a.room)));
+    return archive;
+  }
+
+  /// `Room.forget()` до 12.0 сам вычищал комнату из архива.
+  @override
+  Future<void> forgetRoom(String roomId) async {
+    await super.forgetRoom(roomId);
+    _archivedRooms.remove(roomId);
+  }
+
+  @override
+  Future<void> handleSync(SyncUpdate sync, {Direction? direction}) async {
+    final update = sync.rooms;
+    final leaving = <Room>[
+      if (syncFilter.room?.includeLeave != true)
+        for (final id in update?.leave?.keys ?? const <String>[])
+          ?super.getRoomById(id),
+    ];
+    await super.handleSync(sync, direction: direction);
+    for (final id in [...?update?.join?.keys, ...?update?.invite?.keys]) {
+      _archivedRooms.remove(id);
+    }
+    for (final room in leaving) {
+      if (super.getRoomById(room.id) != null) continue;
+      // SDK выкинул комнату из `rooms`, не сменив ей membership.
+      room.membership = Membership.leave;
+      _archivedRooms[room.id] = room;
+    }
+  }
+
+  /// HTTP-статус на [MatrixException].
+  ///
+  /// matrix 4.1 превращал в `MatrixException` только 4xx, а 5xx — в
+  /// безликое `Exception('http error response')`, и код считал её временной.
+  /// С 8.x любой ответ с `errcode` (Synapse отдаёт JSON и на 500) становится
+  /// `MatrixException.fromJson` без `response`: статуса нет, 500 неотличим от
+  /// 403, и повтор квитанции (`chat.dart`, `e.response?.statusCode`) решал, что
+  /// ошибка постоянная. Возвращаем статус в исключение, тип не меняем.
+  @override
+  Never unexpectedResponse(http.BaseResponse response, Uint8List body) {
+    try {
+      super.unexpectedResponse(response, body);
+    } on MatrixException catch (e) {
+      e.response ??= http.Response.bytes(
+        body,
+        response.statusCode,
+        headers: response.headers,
+        request: response.request,
+      );
+      rethrow;
+    }
+  }
+
+  /// Soft logout без refresh-токена (вход Лизы через auth-proxy их не просит).
+  ///
+  /// matrix 4.1 на `M_UNKNOWN_TOKEN` + `soft_logout: true` без `onSoftLogout`
+  /// звал `logout()` → экран входа. С 6.2 SDK вместо этого зовёт
+  /// `refreshAccessToken()`, а тот без refresh-токена бросает обычный
+  /// `Exception` — ветка «Try again»: клиент молча висит в `softLoggedOut`, синк
+  /// крутится с мёртвым токеном. `MatrixException` переводит SDK в его же ветку
+  /// `clear()` — итог как на 4.1. Страж: `test/utils/soft_logout_test.dart`.
+  @override
+  Future<void> refreshAccessToken({
+    Duration? customRefreshTokenLifetime,
+  }) async {
+    final stored = await database.getClient(clientName);
+    if (stored?.tryGet<String>('refresh_token') == null) {
+      throw MatrixException.fromJson({
+        'errcode': 'M_UNKNOWN_TOKEN',
+        'error': 'Soft logout without refresh token',
+        'soft_logout': true,
+      });
+    }
+    return super.refreshAccessToken(
+      // ignore: deprecated_member_use
+      customRefreshTokenLifetime: customRefreshTokenLifetime,
     );
   }
-}
-
-/// `m.push_rules.global` с раскрытыми `\.` в ключах условий (см. [LizaClient]).
-PushRuleSet intentionalMentionsRuleset(Map<String, Object?>? pushRulesContent) {
-  final global = pushRulesContent?['global'];
-  if (global is! Map) return PushRuleSet();
-  final copy = <String, Object?>{};
-  for (final entry in global.entries) {
-    final rules = entry.value;
-    copy['${entry.key}'] = rules is List
-        ? [for (final rule in rules) _unescapeRule(rule)]
-        : rules;
-  }
-  try {
-    return PushRuleSet.fromJson(copy);
-  } catch (e, s) {
-    Logs().v('Malformed PushRuleSet', e, s);
-    return PushRuleSet();
-  }
-}
-
-Object? _unescapeRule(Object? rule) {
-  if (rule is! Map) return rule;
-  final out = <String, Object?>{
-    for (final e in rule.entries) '${e.key}': e.value,
-  };
-  final conditions = out['conditions'];
-  if (conditions is List) {
-    out['conditions'] = [
-      for (final c in conditions)
-        if (c is Map)
-          <String, Object?>{
-            for (final e in c.entries)
-              '${e.key}': e.key == 'key' && e.value is String
-                  ? (e.value as String).replaceAll(r'\.', '.')
-                  : e.value,
-          }
-        else
-          c,
-    ];
-  }
-  return out;
 }

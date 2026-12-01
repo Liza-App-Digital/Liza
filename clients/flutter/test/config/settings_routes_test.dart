@@ -59,13 +59,10 @@ void main() {
     }
   });
 
-  // ledger:RL-mcp-showcase-entry-points
-  // AC:RL-mcp-showcase-entry-points/5
-  // Витрина MCP — отдельное окно вне ветки настроек (Надежда, В5 18.10): все
-  // три входа («+», настройки, «⋮» в чате с Лизой) ходят по AppRoutes.mcp.
-  test('витрина MCP: AppRoutes.mcp есть в дереве и не под /rooms/settings', () {
-    expect(paths, contains(AppRoutes.mcp));
-    expect(AppRoutes.mcp.startsWith('/rooms/settings'), isFalse);
+  // Витрина MCP удалена (change liza-skills-registry): отдельного экрана нет,
+  // ключи запрашиваются карточкой в чате.
+  test('витрины MCP в дереве маршрутов нет', () {
+    expect(paths, isNot(contains('/rooms/mcp')));
     expect(paths, isNot(contains('/rooms/settings/integrations')));
   });
 

@@ -8,6 +8,7 @@ import 'package:liza/utils/miniapp_member_block.dart';
 import 'package:liza/utils/stories/active_stories_provider.dart';
 import 'package:liza/utils/stories/stories_seen_store.dart';
 import 'package:liza/widgets/permission_slider_dialog.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 import 'adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'adaptive_dialogs/show_text_input_dialog.dart';
 import 'adaptive_dialogs/user_dialog.dart';
@@ -42,10 +43,10 @@ void showMemberActionsPopupMenu({
 
   // «Передать владение» — только владельцу (PL 100), по механике ВК.
   final canTransferOwnership = canTransferOwnershipTo(
-    ownPowerLevel: user.room.ownPowerLevel,
+    ownPowerLevel: user.room.ownPowerLevel.level,
     callerId: user.room.client.userID ?? '',
     targetId: user.id,
-    targetPowerLevel: user.powerLevel,
+    targetPowerLevel: user.powerLevel.level,
     targetJoined: user.membership == Membership.join,
     isDirectChat: user.room.isDirectChat,
   );
@@ -191,11 +192,11 @@ void showMemberActionsPopupMenu({
                 Text(
                   // Численный уровень пользователю ничего не говорит —
                   // оставляем только роль (спек 2026-07-30 §1.4).
-                  user.powerLevel < moderatorPowerLevel
+                  user.powerLevel.level < moderatorPowerLevel
                       ? L10n.of(context).userLevel
-                      : user.powerLevel < adminPowerLevel
+                      : user.powerLevel.level < adminPowerLevel
                       ? L10n.of(context).moderatorLevel
-                      : isOwnerLevel(user.powerLevel)
+                      : isOwnerLevel(user.powerLevel.level)
                       ? L10n.of(context).roomOwner
                       : L10n.of(context).adminLevel,
                   style: const TextStyle(fontSize: 10),
@@ -348,9 +349,9 @@ void showMemberActionsPopupMenu({
     case _MemberActions.setRole:
       final power = await showPermissionChooser(
         context,
-        currentLevel: user.powerLevel,
+        currentLevel: user.powerLevel.level,
         // Админа назначает только владелец, админ — не выше модератора.
-        maxLevel: assignableRoleMaxLevel(user.room.ownPowerLevel),
+        maxLevel: assignableRoleMaxLevel(user.room.ownPowerLevel.level),
         isChannel: user.room.isChannel,
       );
       if (power == null) return;
@@ -393,7 +394,7 @@ void showMemberActionsPopupMenu({
     case _MemberActions.approve:
       await showFutureLoadingDialog(
         context: context,
-        future: () => user.room.invite(user.id),
+        future: () => user.room.inviteWithTimeout(user.id),
       );
       return;
     case _MemberActions.kick:

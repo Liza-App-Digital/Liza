@@ -1,6 +1,7 @@
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 /// Чистая логика гейтов «Скопировать изображение» и «Скопировать текст» на медиа
 /// — вынесена ради тестируемости без живого Matrix Client (testWidgets с Client
@@ -73,7 +74,8 @@ String copyTextForEvent(
 }) {
   final caption = event.fileEditBody;
   if (caption == null) {
-    return event.calcLocalizedBodyFallback(
+    return lizaBodyWithSender(
+      event,
       i18n,
       withSenderNamePrefix: withSenderNamePrefix,
       hideReply: true,

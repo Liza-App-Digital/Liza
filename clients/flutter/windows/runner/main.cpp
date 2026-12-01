@@ -94,6 +94,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::SetCurrentProcessExplicitAppUserModelID(kAppUserModelId);
 
   flutter::DartProject project(L"data");
+  // Flutter 3.47 включил Impeller на Windows по умолчанию. Остаёмся на Skia, как в
+  // сборках на 3.41.9: смена рендерера — отдельный шаг со своей проверкой видео
+  // (media_kit) и окна mini App.
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();

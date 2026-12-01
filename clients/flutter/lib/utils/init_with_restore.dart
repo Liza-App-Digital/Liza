@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/setting_keys.dart';
+import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/secure_mirror.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/secure_storage.dart';
 
@@ -63,6 +64,15 @@ extension InitWithRestoreExtension on Client {
     // auto-filled in the Bootstrap dialog after the user logs in again.
     if (userId != null) {
       await storage?.delete(key: 'ssss_recovery_key_$userId');
+    }
+    // SDK чистит зеркало сам в `clear()`, но только если база открылась;
+    // явный выход не должен оставлять токен в хранилище ключей ни при каком
+    // исходе.
+    if (storage != null) {
+      final mirror = SecureSessionMirror.platform();
+      for (final key in SecureSessionMirror.keysFor(clientName)) {
+        await mirror.delete(key);
+      }
     }
   }
 

@@ -130,7 +130,7 @@ void main() {
             },
           );
           for (var i = 0; i < 100; i++) {
-            final status = await api.request(
+            final status = await api!.request(
               'GET',
               '/liza/interactive/query/${query['query_id']}',
               query: {'session_id': sid},

@@ -29,9 +29,16 @@ class CallLink {
   @visibleForTesting
   static void resetChecksForTest() => _checkedAt.clear();
 
-  static String? urlOf(Room room) {
-    final url = room.getState(eventType)?.content['url'];
-    return url is String && url.isNotEmpty ? url : null;
+  /// Только http(s): state может записать чужой клиент или бот, а тап по
+  /// строке отдаёт ссылку в `UrlLauncher` (не-http схемы — без подтверждения).
+  static String? urlOf(Room room) =>
+      _normalize(room.getState(eventType)?.content['url']);
+
+  static String? _normalize(Object? url) {
+    if (url is! String) return null;
+    final trimmed = url.trim();
+    final scheme = Uri.tryParse(trimmed)?.scheme.toLowerCase();
+    return scheme == 'http' || scheme == 'https' ? trimmed : null;
   }
 
   /// Сверяет локальное состояние с сервером. `true` — локальное изменилось и
@@ -65,8 +72,9 @@ class CallLink {
   }
 
   static bool _apply(Room room, Map<String, Object?> content) {
-    final newUrl = content['url'];
-    final next = newUrl is String && newUrl.isNotEmpty ? newUrl : null;
+    // Сравниваем в одной нормализации с urlOf, иначе ссылка с пробелами или
+    // не-http «расходилась» бы с сервером на каждой сверке.
+    final next = _normalize(content['url']);
     if (next == urlOf(room)) return false;
     Logs().w(
       'CallLink: локальное состояние расходилось с сервером '

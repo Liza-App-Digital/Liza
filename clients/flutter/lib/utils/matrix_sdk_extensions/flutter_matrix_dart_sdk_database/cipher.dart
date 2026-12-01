@@ -8,12 +8,15 @@ import 'package:flutter/services.dart';
 import 'package:matrix/matrix.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/secure_storage.dart';
+import 'db_file_guard.dart';
+import 'password_witness.dart';
 
 const _passwordStorageKey = 'database_password';
 const _maxRetries = 5;
@@ -32,6 +35,7 @@ const _maxRetries = 5;
 /// -> uncaught -> AppRestart -> repeat).
 const _maxKeychainLockedBoots = 3;
 const _keychainLockedBootCountKey = 'keychain_locked_boot_count';
+const _keychainLockedLastBootKey = 'keychain_locked_last_boot_ms';
 
 /// What to do after attempting to read the database password.
 enum KeychainReadOutcome {
@@ -66,7 +70,14 @@ KeychainReadOutcome decideKeychainOutcome({
   return KeychainReadOutcome.regenerate;
 }
 
-Future<String?> getDatabaseCipher() async {
+/// [allowCreate] = false в фоновых изолятах (пуш, тап по уведомлению): пароль
+/// создаёт и регенерирует только основной изолят. Иначе два движка при первом
+/// запуске после апгрейда плагина могли бы записать разные пароли, а фоновый
+/// null-чтение приближало бы регенерацию, на которую у него нет права.
+Future<String?> getDatabaseCipher({
+  bool allowCreate = true,
+  void Function(DbStorageEvent event)? onEvent,
+}) async {
   String? password;
 
   try {
@@ -75,14 +86,25 @@ Future<String?> getDatabaseCipher() async {
     if (password != null) {
       // Successful read — clear any prior transient-lock streak.
       await _resetKeychainLockedBootCount();
+      await _recordWitness(password);
       return password;
+    }
+
+    if (!allowCreate) {
+      throw PlatformException(
+        code: 'KeychainLocked',
+        message:
+            'Keychain returned null for the database password in a background '
+            'isolate; only the main isolate may create or regenerate it.',
+      );
     }
 
     // Null read. Decide whether to preserve the existing DB (transient lock)
     // or regenerate the password (first run / permanently inaccessible item).
     final databaseExists = !kIsWeb && await _databaseFileExists();
-    final consecutiveNullBoots =
-        databaseExists ? await _incrementKeychainLockedBootCount() : 0;
+    final consecutiveNullBoots = databaseExists
+        ? await _incrementKeychainLockedBootCount()
+        : 0;
 
     final outcome = decideKeychainOutcome(
       passwordPresent: false,
@@ -102,7 +124,8 @@ Future<String?> getDatabaseCipher() async {
       );
       throw PlatformException(
         code: 'KeychainLocked',
-        message: 'Keychain returned null for existing database password. '
+        message:
+            'Keychain returned null for existing database password. '
             'Device may not be fully unlocked yet.',
       );
     }
@@ -116,6 +139,19 @@ Future<String?> getDatabaseCipher() async {
         'Keychain still null after $consecutiveNullBoots boots — treating the '
         'item as permanently inaccessible; regenerating password and letting '
         'the undecryptable DB be recreated from a fresh sync.',
+      );
+    }
+
+    if (databaseExists) {
+      // Регенерация пароля при существующей БД необратима для локальных
+      // E2EE-ключей: сообщаем в телеметрию до записи, а свидетель говорит,
+      // был ли пароль на самом деле (сбой хранилища) или нет (первый запуск
+      // после переноса данных).
+      final witnessed = await _hasWitness();
+      onEvent?.call(
+        witnessed
+            ? DbStorageEvent.passwordRegeneratedWitnessed
+            : DbStorageEvent.passwordRegenerated,
       );
     }
 
@@ -133,12 +169,11 @@ Future<String?> getDatabaseCipher() async {
 
     // New password persisted — clear the streak so the next launch starts fresh.
     await _resetKeychainLockedBootCount();
+    await _recordWitness(password);
   } on MissingPluginException catch (e) {
     // Platform doesn't support secure storage — unrecoverable, delete orphaned
     // password and proceed without encryption
-    flutterSecureStorage
-        .delete(key: _passwordStorageKey)
-        .catchError((_) {});
+    flutterSecureStorage.delete(key: _passwordStorageKey).catchError((_) {});
     Logs().w('Database encryption is not supported on this platform', e);
     _sendNoEncryptionWarning(e);
   } on PlatformException catch (e, s) {
@@ -173,7 +208,9 @@ Future<String?> _readWithRetry() async {
       );
       if (attempt < _maxRetries) {
         // Exponential backoff: 500ms, 1s, 2s, 4s, 8s (~15.5s total)
-        await Future.delayed(Duration(milliseconds: 500 * (1 << (attempt - 1))));
+        await Future.delayed(
+          Duration(milliseconds: 500 * (1 << (attempt - 1))),
+        );
       } else {
         rethrow;
       }
@@ -186,10 +223,7 @@ Future<String?> _readWithRetry() async {
 Future<void> _writeWithRetry(String value) async {
   for (var attempt = 1; attempt <= _maxRetries; attempt++) {
     try {
-      await flutterSecureStorage.write(
-        key: _passwordStorageKey,
-        value: value,
-      );
+      await flutterSecureStorage.write(key: _passwordStorageKey, value: value);
       return;
     } on PlatformException catch (e, s) {
       Logs().w(
@@ -198,7 +232,9 @@ Future<void> _writeWithRetry(String value) async {
         s,
       );
       if (attempt < _maxRetries) {
-        await Future.delayed(Duration(milliseconds: 500 * (1 << (attempt - 1))));
+        await Future.delayed(
+          Duration(milliseconds: 500 * (1 << (attempt - 1))),
+        );
       } else {
         rethrow;
       }
@@ -212,9 +248,18 @@ Future<void> _writeWithRetry(String value) async {
 Future<int> _incrementKeychainLockedBootCount() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final next = (prefs.getInt(_keychainLockedBootCountKey) ?? 0) + 1;
-    await prefs.setInt(_keychainLockedBootCountKey, next);
-    return next;
+    final current = prefs.getInt(_keychainLockedBootCountKey) ?? 0;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final next = nextLaunchCount(
+      current: current,
+      lastMs: prefs.getInt(_keychainLockedLastBootKey),
+      nowMs: nowMs,
+    );
+    if (next != current) {
+      await prefs.setInt(_keychainLockedBootCountKey, next);
+      await prefs.setInt(_keychainLockedLastBootKey, nowMs);
+    }
+    return next < 1 ? 1 : next;
   } catch (_) {
     // Cannot persist the counter — fail safe toward preserving the DB.
     return 1;
@@ -225,22 +270,73 @@ Future<void> _resetKeychainLockedBootCount() async {
   try {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keychainLockedBootCountKey);
+    await prefs.remove(_keychainLockedLastBootKey);
   } catch (_) {}
+}
+
+/// Куда пишется свидетель — тот же каталог, что и у файлов БД.
+Future<String> _databaseDirectoryPath() async =>
+    (PlatformInfos.isIOS || PlatformInfos.isMacOS
+            ? await getLibraryDirectory()
+            : await getApplicationSupportDirectory())
+        .path;
+
+Future<void> _recordWitness(String password) async {
+  if (kIsWeb) return;
+  try {
+    await recordPasswordWitness(await _databaseDirectoryPath(), password);
+  } catch (_) {}
+}
+
+Future<bool> _hasWitness() async {
+  if (kIsWeb) return false;
+  try {
+    return await passwordWitnessExists(await _databaseDirectoryPath());
+  } catch (_) {
+    return false;
+  }
 }
 
 /// Check if any .sqlite database file exists on disk (returning user).
 Future<bool> _databaseFileExists() async {
   try {
-    final databaseDirectory = PlatformInfos.isIOS || PlatformInfos.isMacOS
-        ? await getLibraryDirectory()
-        : await getApplicationSupportDirectory();
-    final dir = Directory(databaseDirectory.path);
+    final databaseDirectory = await _databaseDirectoryPath();
+    final dir = Directory(databaseDirectory);
     if (!await dir.exists()) return false;
-    return await dir
-        .list()
-        .any((entity) => entity.path.endsWith('.sqlite'));
+    return await dir.list().any((entity) => entity.path.endsWith('.sqlite'));
   } catch (_) {
     return false;
+  }
+}
+
+/// Формат страниц SQLCipher, которым записаны базы всех сборок Liza.
+const sqlCipherCompatibility = 4;
+
+/// Ключ SQLCipher со страховками (С2: SQLCipher собирает sqlite3 3.x).
+///
+/// Формат закреплён на 4.x: будущий SQLCipher с другими умолчаниями не должен
+/// молча открывать базу иначе. По документации SQLCipher `cipher_compatibility`
+/// ставится после ключа и до первого чтения; `cipher_default_compatibility`
+/// до ключа — то же умолчание для соединения, которое создаёт ключ (и для
+/// `ATTACH … KEY` при шифровании старой открытой базы). `cipher_version`
+/// пуст — загружен обычный sqlite: SDK бросает до ключа, мы перепроверяем
+/// после — база не открывается (fail-closed, файл не трогается).
+Future<void> applyLizaPragmaKey(
+  SQfLiteEncryptionHelper helper,
+  Database db,
+) async {
+  await db.rawQuery(
+    'PRAGMA cipher_default_compatibility = $sqlCipherCompatibility',
+  );
+  await helper.applyPragmaKey(db);
+  await db.rawQuery('PRAGMA cipher_compatibility = $sqlCipherCompatibility');
+  final version = await db.rawQuery('PRAGMA cipher_version');
+  final value = version.isEmpty ? null : version.first.values.first;
+  if (value == null || '$value'.isEmpty) {
+    throw StateError(
+      'SQLCipher library is not available after PRAGMA key, '
+      'refusing to open the database',
+    );
   }
 }
 

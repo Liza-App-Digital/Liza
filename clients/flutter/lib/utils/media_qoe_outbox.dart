@@ -19,17 +19,19 @@ class MemoryMediaQoeStore implements PushReportStore {
 
 /// Нативные платформы: свой файл рядом с push-outbox, атомарная запись
 /// (tmp + rename) — та же реализация [FilePushReportStore].
-PushReportStore mediaQoeDefaultStore() {
+PushReportStore mediaQoeDefaultStore({
+  String fileName = 'media_qoe_outbox.json',
+}) {
   if (kIsWeb) return MemoryMediaQoeStore();
-  return _LazyFileStore();
+  return _LazyFileStore(fileName);
 }
 
 class _LazyFileStore implements PushReportStore {
+  _LazyFileStore(this.fileName);
+  final String fileName;
   FilePushReportStore? _inner;
   Future<FilePushReportStore> _store() async => _inner ??= FilePushReportStore(
-    file: File(
-      '${(await getApplicationSupportDirectory()).path}/media_qoe_outbox.json',
-    ),
+    file: File('${(await getApplicationSupportDirectory()).path}/$fileName'),
   );
   @override
   Future<String?> read() async => (await _store()).read();
@@ -64,9 +66,12 @@ class MediaQoeOutbox implements MediaQoeSink {
   Future<void> _tail = Future.value();
   bool _loaded = false;
 
-  /// 401/403/404 — флаг на сервере выключен или чужой эмитент: до рестарта
-  /// приложения не шлём.
-  bool disabled = false;
+  /// 401/403/404 — флаг на сервере выключен или чужой эмитент: [disabledForMs]
+  /// не шлём. Не «до рестарта»: приложение на Маке живёт неделями, и
+  /// выключенный на час флаг глушил бы устройство до перезапуска.
+  static const disabledForMs = 6 * 60 * 60 * 1000;
+  int _disabledUntil = 0;
+  bool get disabled => _now() < _disabledUntil;
   int _backoffMs = 0;
   int _notBefore = 0;
 
@@ -179,7 +184,7 @@ class MediaQoeOutbox implements MediaQoeSink {
         continue;
       }
       if (status == 401 || status == 403 || status == 404) {
-        disabled = true;
+        _disabledUntil = _now() + disabledForMs;
         break;
       }
       _backoffMs = _backoffMs == 0

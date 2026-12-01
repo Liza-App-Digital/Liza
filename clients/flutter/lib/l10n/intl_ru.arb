@@ -1438,6 +1438,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "inviteResultUnknown": "Сервер не ответил вовремя. Приглашение могло всё же уйти — проверьте список участников, прежде чем повторять.",
+  "@inviteResultUnknown": {
+    "type": "String",
+    "placeholders": {}
+  },
   "dnsResolutionFailed": "Ошибка DNS — попробуйте другую сеть.",
   "@dnsResolutionFailed": {
     "type": "String",
@@ -2069,6 +2074,15 @@
   },
   "startedACall": "{senderName} начал звонок",
   "@startedACall": {
+    "type": "String",
+    "placeholders": {
+      "senderName": {
+        "type": "String"
+      }
+    }
+  },
+  "incomingCallFrom": "Входящий звонок от {senderName}",
+  "@incomingCallFrom": {
     "type": "String",
     "placeholders": {
       "senderName": {
@@ -3165,6 +3179,10 @@
   },
   "sendReadReceiptsDescription": "Другие участники чата могут видеть, когда вы прочитали сообщение.",
   "@sendReadReceiptsDescription": {},
+  "sendLogsOnRequest": "Отправлять журнал по запросу поддержки",
+  "@sendLogsOnRequest": {},
+  "sendLogsOnRequestDescription": "Если поддержка Лизы запросит, приложение отправит последнюю часть технического журнала с этого устройства. Пароли, ключи, тексты сообщений, телефоны и почта вычищаются перед отправкой.",
+  "@sendLogsOnRequestDescription": {},
   "transparent": "Прозрачный",
   "@transparent": {},
   "verifyOtherUserDescription": "Если вы подтвердите другого пользователя, то вы можете быть уверены зная, кому вы действительно пишете. 💪\n\nКогда вы начинаете подтверждение, вы и другой пользователь увидите всплывающее окно в приложении. Там вы увидите ряд чисел или эмодзи, которые вы должны сравнить друг с другом.\n\nЛучший способ сделать это - встретиться в реальной жизни или по видео звонку. 👭",
@@ -3659,6 +3677,22 @@
   "@settingsIntegrationsDisconnect": {},
   "settingsMcpTitle": "MCP-подключения",
   "@settingsMcpTitle": {},
+  "skillKeyTitle": "Ключ доступа",
+  "@skillKeyTitle": {},
+  "skillKeyHint": "Вставьте ключ",
+  "@skillKeyHint": {},
+  "skillKeySave": "Сохранить",
+  "@skillKeySave": {},
+  "skillKeyFailed": "Не получилось отправить ключ. Попробуй ещё раз.",
+  "@skillKeyFailed": {},
+  "skillKeyHelp": "Где взять ключ",
+  "@skillKeyHelp": {},
+  "skillKeySent": "Ключ отправлен. Повторите запрос.",
+  "@skillKeySent": {},
+  "skillKeyPrivacy": "Ключ уйдёт Лизе и исчезнет из истории.",
+  "@skillKeyPrivacy": {},
+  "taskOpenChat": "Открыть чат",
+  "@taskOpenChat": {},
   "settingsMcpAddShort": "Добавить МСР",
   "@settingsMcpAddShort": {},
   "settingsMcpIntro": "Расширьте возможности Лизы — подключайте к своему ИИ-ассистенту внешние сервисы.",

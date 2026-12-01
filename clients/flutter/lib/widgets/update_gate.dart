@@ -78,6 +78,10 @@ class _UpdateGateState extends State<UpdateGate> {
   bool _showHelp = false;
   Timer? _busyTimer;
 
+  /// Экран, для которого уже записан `prompted`: скрытие на время набора и
+  /// повторный показ того же экрана — не новый запрос обновления.
+  _Screen _prompted = _Screen.none;
+
   UpdatePolicyController get _controller =>
       widget.controller ?? Matrix.of(context).updatePolicyController;
 
@@ -106,6 +110,7 @@ class _UpdateGateState extends State<UpdateGate> {
       wanted = _Screen.soft;
     }
     if (wanted != _Screen.soft) _softMarked = false;
+    if (wanted == _Screen.none) _prompted = _Screen.none;
     _wanted = wanted;
     _reevaluate();
   }
@@ -130,6 +135,10 @@ class _UpdateGateState extends State<UpdateGate> {
       _softMarked = true;
       unawaited(_controller.markSoftShown());
     }
+    if (visible && _prompted != _wanted) {
+      _prompted = _wanted;
+      _controller.journeyPrompted(mandatory: _wanted == _Screen.hard);
+    }
     if (visible != _visible) setState(() => _visible = visible);
   }
 
@@ -137,6 +146,7 @@ class _UpdateGateState extends State<UpdateGate> {
     setState(() {
       if (_wanted == _Screen.hard) _hardDismissed = true;
       _wanted = _Screen.none;
+      _prompted = _Screen.none;
       _visible = false;
       _showHelp = false;
     });
@@ -145,8 +155,15 @@ class _UpdateGateState extends State<UpdateGate> {
   }
 
   Future<void> _postpone() async {
+    _controller.journeyDeferred(mandatory: false);
     await _controller.postpone();
     if (!mounted) return;
+    _close();
+  }
+
+  /// «Посмотреть чаты» на жёстком экране — тоже отказ обновиться сейчас.
+  void _viewChats() {
+    _controller.journeyDeferred(mandatory: true);
     _close();
   }
 
@@ -172,7 +189,7 @@ class _UpdateGateState extends State<UpdateGate> {
               onUpdate: () =>
                   openUpdateUrl(UpdatePolicyController.current.value.updateUrl),
               onPostpone: _postpone,
-              onViewChats: _close,
+              onViewChats: _viewChats,
               onHelp: () => setState(() => _showHelp = !_showHelp),
             ),
           ),

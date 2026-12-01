@@ -18,6 +18,7 @@ import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/widgets/mxc_image.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import 'test_client.dart';
 
 ({bool isError, bool isSending, bool ownedBySeries}) _m({
@@ -104,7 +105,7 @@ void main() {
     test('AC:RL-album-send-partial-failure/7 — двойной тап по ↻: второй '
         'отсечён, повтор в полёте один', () {
       final e = _video(room, 'txn-double');
-      room.sendingFilePlaceholders[e.eventId] = _bytes();
+      room.pendingSendFiles[e.eventId] = _bytes();
       FailedMediaResender.markInFlightForTest(e.eventId);
       expect(FailedMediaResender.resend(e), ResendOutcome.alreadyInFlight);
     });
@@ -112,7 +113,7 @@ void main() {
     test('AC:RL-album-send-partial-failure/6 — txid во владении серии: ни '
         'ручной ↻, ни авто-досыл его не трогают', () {
       final e = _video(room, 'txn-owned');
-      room.sendingFilePlaceholders[e.eventId] = _bytes();
+      room.pendingSendFiles[e.eventId] = _bytes();
       final tracker = UploadProgressTracker.instance;
       tracker.claimForSeries([e.eventId]);
       addTearDown(() => tracker.releaseFromSeries([e.eventId]));
@@ -126,7 +127,7 @@ void main() {
 
     test('авто-досыл не дублирует ручной повтор в полёте', () {
       final e = _video(room, 'txn-manual-inflight');
-      room.sendingFilePlaceholders[e.eventId] = _bytes();
+      room.pendingSendFiles[e.eventId] = _bytes();
       FailedMediaResender.markInFlightForTest(e.eventId);
       expect(canAutoResend(e), isFalse);
     });

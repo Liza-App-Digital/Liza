@@ -1,8 +1,7 @@
 // LABA-2239: голосовое «сначала не отправлялось, потом расплодилось, нажал
 // отправить повторно — пропало». Корень «пропало»: у медиа в ошибке байты для
-// повтора лежат в in-memory room.sendingFilePlaceholders[eventId]; SDK
-// (matrix/room.dart:sendFileEvent) удаляет их ДАЖЕ после неудачной отправки, а
-// перезапуск приложения очищает память. Тогда Event.sendAgain() вместо повтора
+// повтора лежат в in-memory room.pendingSendFiles[eventId]
+// (pending_send_echo.dart), а перезапуск приложения очищает память. Тогда Event.sendAgain() вместо повтора
 // зовёт cancelSend() и УДАЛЯЕТ сообщение. Клиент обязан это распознавать
 // (isUnresendableMissingMedia) и блокировать «отправить повторно», а не терять
 // данные молча.
@@ -14,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import '../../utils/test_client.dart';
 
 Event _pendingEvent(
@@ -24,7 +24,9 @@ Event _pendingEvent(
 }) =>
     Event.fromMatrixEvent(
       MatrixEvent(
-        content: {'msgtype': msgtype, 'body': 'voice.ogg'},
+        // `filename` есть у любого плейсхолдера `sendFileEvent` (matrix 8.1
+    // `_getCachedFile` разыменовывает его через `!`).
+    content: {'msgtype': msgtype, 'body': 'voice.ogg', 'filename': 'voice.ogg'},
         type: EventTypes.Message,
         eventId: eventId,
         senderId: '@alice:example.invalid',
@@ -56,7 +58,7 @@ void main() {
         msgtype: MessageTypes.Audio,
         status: EventStatus.error,
       );
-      expect(room.sendingFilePlaceholders[event.eventId], isNull);
+      expect(room.pendingSendFiles[event.eventId], isNull);
       expect(event.isUnresendableMissingMedia, isTrue);
     });
 
@@ -85,7 +87,7 @@ void main() {
         msgtype: MessageTypes.Audio,
         status: EventStatus.error,
       );
-      room.sendingFilePlaceholders[event.eventId] = MatrixAudioFile(
+      room.pendingSendFiles[event.eventId] = MatrixAudioFile(
         bytes: Uint8List.fromList([1, 2, 3]),
         name: 'voice.ogg',
       );

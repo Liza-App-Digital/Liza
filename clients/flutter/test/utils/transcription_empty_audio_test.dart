@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/audio_player.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/transcription_service.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -110,6 +111,9 @@ void main() {
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
+    // Журнал «Эталона» здесь не предмет проверки: его отложенная отправка
+    // оставила бы живой таймер после теста.
+    Journey.sink = null;
     matrix.transcriptionService.debugFetch = (_) async =>
         throw TranscriptionService.rejectedInput(
           http.Response('{"error":"audio_empty"}', 422),

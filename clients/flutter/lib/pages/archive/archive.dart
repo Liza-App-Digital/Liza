@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/archive/archive_view.dart';
+import 'package:liza/utils/liza_client.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -31,7 +32,7 @@ class ArchiveController extends State<Archive> {
     await showFutureLoadingDialog(
       context: context,
       future: () async {
-        Logs().v('Forget room ${room.getLocalizedDisplayname()}');
+        Logs().v('Forget room ${room.id}');
         await room.forget();
         archive.remove(room);
       },
@@ -68,7 +69,7 @@ class ArchiveController extends State<Archive> {
         }
       },
     );
-    client.clearArchivesFromCache();
+    if (client is LizaClient) client.clearArchivesFromCache();
     setState(() {});
   }
 

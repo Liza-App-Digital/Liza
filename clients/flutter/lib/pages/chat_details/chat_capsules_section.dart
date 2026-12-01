@@ -22,6 +22,17 @@ class ChatCapsule {
   final DateTime? startedAt;
   final int? durationSec;
 
+  /// Статус сборки: ready | queued | processing | error. Пусто — старый сервер,
+  /// считаем готовой.
+  final String status;
+
+  /// Капсула видна через публикацию, а не привязку к чату: только просмотр.
+  final bool mirror;
+
+  /// Источник зеркала (`folder`/`room`) и его название — для подписи в списке.
+  final String? originType;
+  final String? originName;
+
   /// Опубликована ли капсула хотя бы в одну папку — то есть видна ли она
   /// участникам других чатов этой папки. Старый сервер поля не шлёт:
   /// считаем капсулу неопубликованной.
@@ -36,9 +47,15 @@ class ChatCapsule {
     required this.title,
     this.startedAt,
     this.durationSec,
+    this.status = '',
+    this.mirror = false,
+    this.originType,
+    this.originName,
     this.published = false,
     this.actions = const {},
   });
+
+  bool get ready => status.isEmpty || status == 'ready';
 }
 
 class ChatCapsules {
@@ -64,12 +81,22 @@ ChatCapsules? parseChatCapsules(Map<String, dynamic> data) {
     final started = r['started_at'];
     final duration = r['duration_sec'];
     final rawActions = r['actions'];
+    final origin = r['origin'];
+    final originMap = origin is Map ? origin : null;
     items.add(
       ChatCapsule(
         id: id,
         title: title is String && title.isNotEmpty ? title : id,
         startedAt: started is String ? DateTime.tryParse(started) : null,
         durationSec: duration is num ? duration.toInt() : null,
+        status: r['status'] is String ? r['status'] as String : '',
+        mirror: r['mirror'] == true,
+        originType: originMap?['type'] is String
+            ? originMap!['type'] as String
+            : null,
+        originName: originMap?['name'] is String
+            ? originMap!['name'] as String
+            : null,
         published: r['published'] == true,
         actions: {
           if (rawActions is Map)
@@ -296,10 +323,8 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
       color: theme.colorScheme.error,
       icon: Icons.visibility_off_outlined,
     ),
-    ChatCapsuleAction.archive || ChatCapsuleAction.restore => (
-      color: null,
-      icon: null,
-    ),
+    ChatCapsuleAction.archive ||
+    ChatCapsuleAction.restore => (color: null, icon: null),
   };
 
   PopupMenuItem<ChatCapsuleAction> _menuItem(
@@ -328,7 +353,12 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     );
   }
 
-  Widget? _actionsMenu(BuildContext context, L10n l10n, ChatCapsule c) {
+  Widget? _actionsMenu(
+    BuildContext context,
+    L10n l10n,
+    ChatCapsule c,
+    ChatCapsules data,
+  ) {
     if (c.actions.isEmpty) return null;
     if (_busy.contains(c.id)) {
       return const SizedBox.square(
@@ -343,7 +373,18 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     return PopupMenuButton<ChatCapsuleAction>(
       icon: const Icon(Icons.more_horiz),
       tooltip: l10n.more,
-      onSelected: (a) => _runAction(c, a),
+      onSelected: (a) {
+        if (a == ChatCapsuleAction.publish ||
+            a == ChatCapsuleAction.unpublish) {
+          _open(
+            data,
+            '?capsule=${Uri.encodeQueryComponent(c.id)}'
+            '&publish=1&room=${Uri.encodeQueryComponent(widget.room.id)}',
+          );
+        } else {
+          _runAction(c, a);
+        }
+      },
       itemBuilder: (_) => [
         for (final a in ChatCapsuleAction.values)
           if (c.actions.contains(a)) _menuItem(theme, l10n, a),
@@ -392,6 +433,12 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
   /// его (правило дизайн-системы «статус всегда назван словом»).
   Widget _statusChip(ThemeData theme, L10n l10n, ChatCapsule c) {
     final published = c.published;
+    final mirrorName = c.mirror ? c.originName : null;
+    final label = mirrorName != null && mirrorName.isNotEmpty
+        ? mirrorName
+        : published
+        ? l10n.chatCapsulePublished
+        : l10n.chatCapsuleUnpublished;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -401,7 +448,7 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
         borderRadius: BorderRadius.circular(6),
       ),
       child: Text(
-        published ? l10n.chatCapsulePublished : l10n.chatCapsuleUnpublished,
+        label,
         style: theme.textTheme.labelSmall?.copyWith(
           color: published
               ? theme.colorScheme.onPrimaryContainer
@@ -418,14 +465,26 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
   Widget _statusLine(BuildContext context, L10n l10n, ChatCapsule c) {
     final theme = Theme.of(context);
     final meta = _subtitle(context, c);
+    if (!c.ready) {
+      return Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (meta.isNotEmpty) Text(meta),
+          const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ],
+      );
+    }
     return Wrap(
       spacing: 8,
       runSpacing: 4,
       crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        if (meta.isNotEmpty) Text(meta),
-        _statusChip(theme, l10n, c),
-      ],
+      children: [if (meta.isNotEmpty) Text(meta), _statusChip(theme, l10n, c)],
     );
   }
 
@@ -465,16 +524,27 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
               ),
             for (final c in data.items.take(ChatCapsulesSection.maxShown))
               ListTile(
-                leading: const Icon(Icons.video_library_outlined),
+                leading: Icon(
+                  c.mirror
+                      ? (c.originType == 'room'
+                            ? Icons.chat_bubble_outline
+                            : Icons.folder_outlined)
+                      : Icons.video_library_outlined,
+                ),
                 title: Text(
                   c.title,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 subtitle: _statusLine(context, l10n, c),
-                trailing: _actionsMenu(context, l10n, c),
-                onTap: () =>
-                    _open(data, '?capsule=${Uri.encodeQueryComponent(c.id)}'),
+                trailing: _actionsMenu(context, l10n, c, data),
+                onTap: c.ready
+                    ? () => _open(
+                        data,
+                        '?capsule=${Uri.encodeQueryComponent(c.id)}'
+                        '&room=${Uri.encodeQueryComponent(widget.room.id)}',
+                      )
+                    : null,
               ),
             ListTile(
               leading: const Icon(Icons.list_outlined),

@@ -34,7 +34,7 @@ void main() {
         [_A.newRequest, _A.group],
         [
           _A.developers,
-          if (_isDeveloper(role)) ...[_A.channel, _A.mcp],
+          if (_isDeveloper(role)) ...[_A.channel],
         ],
         [_A.invite],
       ], reason: 'role=$role');
@@ -42,7 +42,7 @@ void main() {
     // История, бот, mini-app, агент и контакты из меню ушли (полоса историй,
     // главное меню BotFather, меню аватара) — проверяем сам enum, а не исходник.
     final names = CreateMenuAction.values.map((a) => a.name).toSet();
-    for (final gone in ['story', 'bot', 'miniApp', 'agent', 'contacts']) {
+    for (final gone in ['story', 'bot', 'miniApp', 'agent', 'contacts', 'mcp']) {
       expect(names.contains(gone), isFalse, reason: gone);
     }
   });
@@ -66,8 +66,8 @@ void main() {
   });
 
   // AC:RL-create-menu-order-agent-entry/4
-  test('AC-4: метку разработчика получают канал и МСР', () {
-    expect(developerOnlyActions, {_A.channel, _A.mcp});
+  test('AC-4: метку разработчика получает канал', () {
+    expect(developerOnlyActions, {_A.channel});
     final header = File(
       'lib/pages/chat_list/chat_list_header.dart',
     ).readAsStringSync();

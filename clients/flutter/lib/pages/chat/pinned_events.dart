@@ -10,6 +10,7 @@ import 'package:liza/pages/chat/chat_app_bar_list_tile.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 class PinnedEvents extends StatelessWidget {
   final ChatController controller;
@@ -39,13 +40,14 @@ class PinnedEvents extends StatelessWidget {
                   (event) => AdaptiveModalAction(
                     value: event?.eventId ?? '',
                     icon: const Icon(Icons.push_pin_outlined),
-                    label:
-                        event?.calcLocalizedBodyFallback(
-                          MatrixLocals(L10n.of(context)),
-                          withSenderNamePrefix: true,
-                          hideReply: true,
-                        ) ??
-                        'UNKNOWN',
+                    label: event == null
+                        ? 'UNKNOWN'
+                        : lizaBodyWithSender(
+                            event,
+                            MatrixLocals(L10n.of(context)),
+                            withSenderNamePrefix: true,
+                            hideReply: true,
+                          ),
                   ),
                 )
                 .toList(),
@@ -69,13 +71,14 @@ class PinnedEvents extends StatelessWidget {
       builder: (context, snapshot) {
         final event = snapshot.data;
         return ChatAppBarListTile(
-          title:
-              event?.calcLocalizedBodyFallback(
-                MatrixLocals(L10n.of(context)),
-                withSenderNamePrefix: true,
-                hideReply: true,
-              ) ??
-              L10n.of(context).loadingPleaseWait,
+          title: event == null
+              ? L10n.of(context).loadingPleaseWait
+              : lizaBodyWithSender(
+                  event,
+                  MatrixLocals(L10n.of(context)),
+                  withSenderNamePrefix: true,
+                  hideReply: true,
+                ),
           leading: IconButton(
             splashRadius: 18,
             iconSize: 18,

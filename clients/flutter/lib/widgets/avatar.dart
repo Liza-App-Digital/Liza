@@ -183,6 +183,7 @@ class Avatar extends StatelessWidget {
                     height: innerSize,
                     failedBuilder: (_) => letterFallback,
                     onFailed: onImageFailed,
+                    isAvatar: true,
                     placeholder: (_) => noPic || letterWhileLoading
                         ? letterFallback
                         : Center(

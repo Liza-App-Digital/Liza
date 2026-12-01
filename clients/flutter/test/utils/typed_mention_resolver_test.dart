@@ -45,7 +45,10 @@ void main() {
     test('несколько @Имя в одном сообщении — оба резолвятся '
         '(AC:RL-typed-mention-highlight/2)', () {
       expect(
-        TypedMentionResolver.resolve('@Дмитрий @Надя смотрите', [dmitrii, nadya]),
+        TypedMentionResolver.resolve('@Дмитрий @Надя смотрите', [
+          dmitrii,
+          nadya,
+        ]),
         '@[Дмитрий Луба] @[Надя Розенталь] смотрите',
       );
     });
@@ -53,10 +56,10 @@ void main() {
     test('неоднозначный токен (два Дмитрия) — НЕ трогаем '
         '(AC:RL-typed-mention-highlight/3)', () {
       expect(
-        TypedMentionResolver.resolve(
-          '@Дмитрий привет',
-          [dmitrii, dmitriiPetrov],
-        ),
+        TypedMentionResolver.resolve('@Дмитрий привет', [
+          dmitrii,
+          dmitriiPetrov,
+        ]),
         '@Дмитрий привет',
       );
     });
@@ -68,38 +71,41 @@ void main() {
       );
     });
 
-    test('готовую пилюлю @[...] не трогаем — ledger:RL-typed-mention-highlight',
-        () {
-      expect(
-        TypedMentionResolver.resolve('@[Дмитрий Луба] ок', [dmitrii]),
-        '@[Дмитрий Луба] ок',
-      );
-    });
+    test(
+      'готовую пилюлю @[...] не трогаем — ledger:RL-typed-mention-highlight',
+      () {
+        expect(
+          TypedMentionResolver.resolve('@[Дмитрий Луба] ок', [dmitrii]),
+          '@[Дмитрий Луба] ок',
+        );
+      },
+    );
 
     test('полный mxid @user:server отдаём SDK как есть '
         '— ledger:RL-typed-mention-highlight', () {
       expect(
-        TypedMentionResolver.resolve(
-          '@dmitrii.luba:server.tld ок',
-          [dmitrii],
-        ),
+        TypedMentionResolver.resolve('@dmitrii.luba:server.tld ок', [dmitrii]),
         '@dmitrii.luba:server.tld ок',
       );
     });
 
-    test('незнакомый @токен не меняется — ledger:RL-typed-mention-highlight',
-        () {
-      expect(
-        TypedMentionResolver.resolve('@Незнакомец ку', [dmitrii, nadya]),
-        '@Незнакомец ку',
-      );
-    });
+    test(
+      'незнакомый @токен не меняется — ledger:RL-typed-mention-highlight',
+      () {
+        expect(
+          TypedMentionResolver.resolve('@Незнакомец ку', [dmitrii, nadya]),
+          '@Незнакомец ку',
+        );
+      },
+    );
 
-    test('email не считается упоминанием — ledger:RL-typed-mention-highlight',
-        () {
-      const text = 'пиши на me@Дмитрий.example';
-      expect(TypedMentionResolver.resolve(text, [dmitrii]), text);
-    });
+    test(
+      'email не считается упоминанием — ledger:RL-typed-mention-highlight',
+      () {
+        const text = 'пиши на me@Дмитрий.example';
+        expect(TypedMentionResolver.resolve(text, [dmitrii]), text);
+      },
+    );
   });
 
   group('TypedMentionResolver.candidatesFrom', () {
@@ -120,19 +126,42 @@ void main() {
         room: room,
       );
 
-      final candidates =
-          TypedMentionResolver.candidatesFrom([me, dmitrii], '@me:server.tld');
+      final candidates = TypedMentionResolver.candidatesFrom([
+        me,
+        dmitrii,
+      ], '@me:server.tld');
 
       expect(candidates.length, 1, reason: 'себя не включаем');
       final c = candidates.single;
       expect(c.pill, '@[Дмитрий Луба]');
-      expect(c.tokens, containsAll(<String>['дмитрий', 'луба', 'dmitrii.luba']));
+      expect(
+        c.tokens,
+        containsAll(<String>['дмитрий', 'луба', 'dmitrii.luba']),
+      );
 
       // Сквозной эффект: @Имя из чужого участника → пилюля.
       expect(
         TypedMentionResolver.resolve('@Дмитрий тут?', candidates),
         '@[Дмитрий Луба] тут?',
       );
+
+      await client.dispose();
+    });
+  });
+
+  group('TypedMentionResolver.buildMentions (реплика SDK 16.0.4)', () {
+    test('mxid с хвостовой запятой не уходит битым в m.mentions', () async {
+      final client = await prepareTestClient(loggedIn: true);
+      final room = client.rooms.first;
+
+      final mentions = TypedMentionResolver.buildMentions(
+        '@bob:example.com, глянь; @carol:example.com тоже',
+        room,
+      );
+
+      final ids = (mentions?['user_ids'] as List?)?.cast<String>() ?? [];
+      expect(ids, isNot(contains('@bob:example.com,')));
+      expect(ids, contains('@carol:example.com'));
 
       await client.dispose();
     });

@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
-import 'package:liza/config/routes.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
@@ -191,7 +190,6 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
       CreateMenuAction.group => l10n.createGroup,
       CreateMenuAction.channel => l10n.createChannel,
       CreateMenuAction.developers => l10n.forDevelopers,
-      CreateMenuAction.mcp => l10n.settingsMcpAddShort,
       // «Пригласить контакт» дублирует пункт меню аватара — добавление людей
       // рядом с созданием (референс Макса).
       CreateMenuAction.invite => l10n.inviteContact,
@@ -217,9 +215,6 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
         return;
       case CreateMenuAction.developers:
         await _openBotFatherMenu(context);
-        return;
-      case CreateMenuAction.mcp:
-        context.go(AppRoutes.mcp);
         return;
       case CreateMenuAction.invite:
         // Нативный share-лист приглашения (НЕ QR-визитка из меню аватара —

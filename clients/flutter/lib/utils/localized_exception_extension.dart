@@ -15,6 +15,7 @@ import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/other_party_can_receive.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 import 'uia_request_manager.dart';
 
 extension LocalizedExceptionExtension on Object {
@@ -121,6 +122,9 @@ extension LocalizedExceptionExtension on Object {
     }
     if (this is TlsException || this is HandshakeException) {
       return L10n.of(context).tlsConnectionFailed;
+    }
+    if (this is InviteOutcomeUnknownException) {
+      return L10n.of(context).inviteResultUnknown;
     }
     if (this is TimeoutException) {
       return L10n.of(context).connectionTimedOut;

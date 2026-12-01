@@ -1,6 +1,7 @@
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/forced_list_artifact.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 extension FileDescriptionExtension on Event {
   static const _mediaTypes = {
@@ -16,7 +17,7 @@ extension FileDescriptionExtension on Event {
 
   // Типы, для которых Event.sendAgain() идёт по file-retry ветке SDK
   // (event.dart: {Image, Video, Audio, File}) — именно она читает
-  // sendingFilePlaceholders и зовёт cancelSend при пропаже файла. Sticker в неё
+  // файловый кэш по txid и зовёт cancelSend при пропаже файла. Sticker в неё
   // НЕ входит (уходит через sendEvent, cancelSend не вызывает), поэтому набор
   // уже, чем isMediaEvent, — иначе стикер блокировался бы напрасно.
   static const _fileRetryTypes = {
@@ -27,9 +28,9 @@ extension FileDescriptionExtension on Event {
   };
 
   /// Медиа-событие в статусе ошибки, чьи байты для повторной отправки уже
-  /// недоступны: `Event.sendAgain()` берёт их из in-memory
-  /// `room.sendingFilePlaceholders[eventId]`, а этот словарь теряется при
-  /// перезапуске приложения (и очищается SDK даже после неудачной отправки).
+  /// недоступны: повтор берёт их из in-memory `room.pendingSendFiles[eventId]`
+  /// (`pending_send_echo.dart`), а этот словарь теряется при перезапуске
+  /// приложения.
   /// Для такого события `sendAgain()` не отправит повторно, а вызовет
   /// `cancelSend()` и УДАЛИТ сообщение из таймлайна — молчаливая потеря данных
   /// (LABA-2239). Вызвавший ДОЛЖЕН заблокировать «отправить повторно» и
@@ -37,7 +38,7 @@ extension FileDescriptionExtension on Event {
   bool get isUnresendableMissingMedia =>
       status.isError &&
       _fileRetryTypes.contains(messageType) &&
-      room.sendingFilePlaceholders[eventId] == null;
+      room.pendingSendFiles[eventId] == null;
 
   /// Отправляемая копия медиа, у которой ещё НЕТ ничего для воспроизведения:
   /// файл не залит (`url` нет) и байтов у SDK тоже нет. Так живёт пузырь
@@ -49,7 +50,7 @@ extension FileDescriptionExtension on Event {
   bool get isPendingMediaWithoutBytes =>
       (status.isSending || status.isError) &&
       attachmentMxcUrl == null &&
-      room.sendingFilePlaceholders[eventId] == null;
+      room.pendingSendFiles[eventId] == null;
 
   String? get fileDescription {
     if (!isMediaEvent) return null;

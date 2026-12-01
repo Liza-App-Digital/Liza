@@ -17,6 +17,7 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/message_link.dart';
+import 'package:liza/utils/matrix_sdk_extensions/late_decryption.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/room_status_extension.dart';
 import 'package:liza/utils/string_color.dart';
@@ -40,6 +41,7 @@ import 'seen_by_receipts_sheet.dart';
 import 'package:liza/widgets/reader_avatar.dart';
 import 'state_message.dart';
 import 'bot_interactive_content.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 /// Атрибуция релея «Входящие»: сообщение клиента бот постит в единую комнату
 /// владельца от своего имени, но с полем `com.liza.relay` (кто клиент). Владелец
@@ -478,7 +480,7 @@ class Message extends StatelessWidget {
     final Widget? replyWidget =
         event.inReplyToEventId(includingFallback: false) != null
         ? FutureBuilder<Event?>(
-            future: event.getReplyEvent(timeline),
+            future: replyEventHealed(event, timeline),
             builder: (context, snapshot) {
               final replyEvent = snapshot.hasData
                   ? snapshot.data!
@@ -1320,7 +1322,7 @@ class Message extends StatelessWidget {
                               onPressed: () => enterThread(event.eventId),
                               icon: const Icon(Icons.message),
                               label: Text(
-                                '${L10n.of(context).countReplies(threadChildren.length)} | ${threadChildren.first.calcLocalizedBodyFallback(MatrixLocals(L10n.of(context)), withSenderNamePrefix: true, hideReply: true)}',
+                                '${L10n.of(context).countReplies(threadChildren.length)} | ${lizaBodyWithSender(threadChildren.first, MatrixLocals(L10n.of(context)), withSenderNamePrefix: true, hideReply: true)}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),

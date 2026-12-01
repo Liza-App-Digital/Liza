@@ -177,9 +177,6 @@ class MatrixLocals extends MatrixLocalizations {
   }
 
   @override
-  String get needPantalaimonWarning => l10n.oopsSomethingWentWrong;
-
-  @override
   String get noPermission => l10n.noKeyForThisMessage;
 
   @override
@@ -200,10 +197,14 @@ class MatrixLocals extends MatrixLocalizations {
   String removedBy(Event redactedEvent) {
     // Имя того, кто удалил (отправитель редакции), а не автора сообщения:
     // при удалении модератором иначе выходит ложное «автор удалил».
+    // matrix 4.1 передаёт сюда удалённое событие, 8.x — само событие-редакцию
+    // (`calcLocalizedBodyFallback` → `removedBy(redactedBecause)`), у которого
+    // `redactedBecause` нет: без `?? redactedEvent` выходило «удалено
+    // пользователем Пользователь».
     return l10n.removedBy(
-      redactedEvent.redactedBecause?.senderFromMemoryOrFallback
-              .calcDisplayname() ??
-          l10n.user,
+      (redactedEvent.redactedBecause ?? redactedEvent)
+          .senderFromMemoryOrFallback
+          .calcDisplayname(),
     );
   }
 
@@ -375,4 +376,8 @@ class MatrixLocals extends MatrixLocalizations {
 
   @override
   String get pollHasBeenEnded => l10n.pollHasBeenEnded;
+
+  @override
+  String incomingCallFrom(String senderName) =>
+      l10n.incomingCallFrom(senderName);
 }

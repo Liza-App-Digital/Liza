@@ -14,6 +14,7 @@ import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/utils/composer_prefill.dart';
 import 'package:liza/utils/liza_dm.dart';
+import 'package:liza/widgets/skill_key_sheet.dart';
 import 'package:liza/widgets/matrix.dart';
 
 /// Перекодировать выбранное изображение в PNG (даунскейл до 512px) движком
@@ -36,6 +37,13 @@ Future<Uint8List?> toThumbnailablePng(Uint8List bytes) async {
     Logs().w('[MiniAppChoice] png-транскод не удался, грузим сырьё: $e');
     return null;
   }
+}
+
+/// Проверка Matrix room ID формата `!name:server` для кнопки open_room.
+bool isValidMatrixRoomId(String? value) {
+  if (value == null || value.isEmpty) return false;
+  final m = RegExp(r'^![^:\s]+:[^:\s]+$');
+  return m.hasMatch(value);
 }
 
 /// Проверка Matrix user ID формата `@name:server` для кнопки open_chat.
@@ -88,6 +96,12 @@ class _MiniAppButton {
   final String? url;
   final String? appType;
   final String? mxid;
+  final String? roomId;
+  final String? skillId;
+  final String? keyLabel;
+  final String? keyHelpUrl;
+  final String? taskId;
+  final String? taskTitle;
 
   /// Текст для предзаполнения поля ввода при нажатии (кнопка «Изменить» службы
   /// поддержки): клиент кладёт его в композер, пользователь правит и отправляет.
@@ -109,6 +123,12 @@ class _MiniAppButton {
     this.url,
     this.appType,
     this.mxid,
+    this.roomId,
+    this.skillId,
+    this.keyLabel,
+    this.keyHelpUrl,
+    this.taskId,
+    this.taskTitle,
     this.prefill,
     this.callback,
     this.half = false,
@@ -233,6 +253,12 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
           url: (item['url'] as String?) ?? (item['app_url'] as String?),
           appType: item['app_type'] as String?,
           mxid: item['mxid'] as String?,
+          roomId: item['room_id'] as String?,
+          skillId: item['skill_id'] as String?,
+          keyLabel: item['label'] as String?,
+          keyHelpUrl: item['help_url'] as String?,
+          taskId: item['task_id'] as String?,
+          taskTitle: item['title'] as String?,
           prefill: item['prefill'] as String?,
           callback: item['callback'] as String?,
           half: item['half'] == true,
@@ -263,6 +289,12 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         return _isValidUrl(button.url);
       case 'open_chat':
         return isValidMatrixUserId(button.mxid);
+      case 'open_room':
+        return isValidMatrixRoomId(button.roomId);
+      case 'request_key':
+        return (button.skillId ?? '').isNotEmpty;
+      case 'start_task':
+        return (button.taskId ?? '').isNotEmpty;
       case 'upload_avatar':
         return true;
       default:
@@ -357,6 +389,48 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         // «Загрузить из папки» (шаг аватара мастера /newbot): выбираем картинку
         // с диска и отправляем как m.image — бот на шаге аватара её подхватит.
         await _pickAndSendImage(button);
+        return;
+      case 'open_room':
+        if (!isValidMatrixRoomId(button.roomId) || !mounted) return;
+        context.go('/rooms/${Uri.encodeComponent(button.roomId!)}');
+        return;
+      case 'start_task':
+        if (!mounted || (button.taskId ?? '').isEmpty) return;
+        final title = button.taskTitle ?? L10n.of(context).skillKeyTitle;
+        final roomId = await createLizaRequestRoom(
+          widget.event.room.client,
+          MatrixState.lizaMxid,
+          title: title,
+          firstMessage: true,
+          question: title,
+          extraState: [
+            StateEvent(
+              type: 'com.liza.skill.task',
+              content: {'task_id': button.taskId!},
+            ),
+          ],
+        );
+        final room = widget.event.room.client.getRoomById(roomId);
+        if (room != null) {
+          await room.client.setRoomStateWithKey(roomId, 'com.liza.skill.task', '', {
+            'task_id': button.taskId!,
+            'room_id': roomId,
+          });
+          if (await waitForMemberJoin(widget.event.room.client, roomId, MatrixState.lizaMxid)) {
+            await room.sendTextEvent(title);
+          }
+        }
+        if (mounted) context.go('/rooms/$roomId');
+        return;
+      case 'request_key':
+        if (!mounted || (button.skillId ?? '').isEmpty) return;
+        await showSkillKeySheet(
+          context,
+          room: widget.event.room,
+          skillId: button.skillId!,
+          label: button.keyLabel ?? L10n.of(context).skillKeyTitle,
+          helpUrl: button.keyHelpUrl,
+        );
         return;
       case 'reply':
         // «Изменить» службы поддержки: предзаполняем поле ввода прежним текстом

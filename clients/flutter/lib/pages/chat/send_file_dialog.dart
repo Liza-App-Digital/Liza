@@ -586,7 +586,7 @@ class SendFileDialogState extends State<SendFileDialog> {
       // Здесь ни одного тяжёлого await: `length()` — это stat().
       //
       // ТОЛЬКО когда ВЕСЬ набор — видео. Два независимых ограничения:
-      // 1. У SDK-шного placeholder-а байты лежат в `sendingFilePlaceholders`,
+      // 1. У SDK-шного placeholder-а байты лежат в `pendingSendFiles`,
       //    и бабл КАРТИНКИ рисует их локально. У пре-эмита байтов ещё нет
       //    (в этом и смысл), поэтому `MxcImage` для m.image в окне подготовки
       //    показал бы ошибку загрузки вместо превью. Видео этим не страдает:
@@ -863,15 +863,16 @@ class SendFileDialogState extends State<SendFileDialog> {
         // txid: отдача идёт последовательно по файлам, активный — один.
         UploadProgressTracker.instance.markActive(txid);
 
-        // Передача владения ВПЛОТНУЮ к вызову: `sendFileEvent` первой же
-        // строкой делает `sendingFilePlaceholders[txid] = file` и эмитит ТОТ
+        // Передача владения ВПЛОТНУЮ к вызову: `sendFileEventWithPendingBytes`
+        // первой же строкой делает `pendingSendFiles[txid] = file` и эмитит ТОТ
         // ЖЕ placeholder (Timeline заменит наш на месте), дальше сам выставит
         // EventStatus.error при сбое — байты у него есть, повтор законен.
         // Снимать txid из `notHandedToSdk` РАНЬШЕ нельзя: брось что-нибудь
         // между снятием и вызовом — и пузырь остался бы ничьим.
         Future<String?> sendOnce() {
           notHandedToSdk.remove(txid);
-          return room.sendFileEvent(
+          return sendFileEventWithPendingBytes(
+            room,
             p.file,
             txid: txid,
             thumbnail: p.thumbnail,
@@ -919,13 +920,18 @@ class SendFileDialogState extends State<SendFileDialog> {
             }
             // Файл залит, событие не ушло, а SDK уже выбросил байты — вернём
             // их, иначе ↻ этого сообщения удалил бы его (LABA-2239).
-            room.sendingFilePlaceholders[txid] = p.file;
+            room.pendingSendFiles[txid] = p.file;
             final thumbnail = p.thumbnail;
             if (thumbnail != null) {
-              room.sendingFileThumbnails[txid] = thumbnail;
+              room.pendingSendThumbnails[txid] = thumbnail;
             }
             throw const SendEventDroppedException();
           }
+          UploadProgressTracker.instance.qoe.identified(
+            txid,
+            roomId: room.id,
+            eventId: eventId,
+          );
           // Опоздавшая отмена (LABA-2622): флаг здесь ещё жив — `unregister`
           // идёт позже, в onSent/finally.
           if (revokeIfCancelledAfterSend(room, txid, eventId)) {

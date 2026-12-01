@@ -7,6 +7,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/share_keys_with.dart';
 import 'package:liza/utils/beautify_string_extension.dart';
 import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/if_developer.dart';
@@ -62,6 +63,11 @@ class SettingsSecurityView extends StatelessWidget {
                     subtitle: L10n.of(context).sendReadReceiptsDescription,
                     setting: AppSettings.sendPublicReadReceipts,
                   ),
+                  SettingsSwitchListTile.adaptive(
+                    title: L10n.of(context).sendLogsOnRequest,
+                    subtitle: L10n.of(context).sendLogsOnRequestDescription,
+                    setting: AppSettings.sendLogsOnRequest,
+                  ),
                   ListTile(
                     trailing: const Icon(Icons.chevron_right_outlined),
                     title: Text(L10n.of(context).blockedUsers),
@@ -113,8 +119,11 @@ class SettingsSecurityView extends StatelessWidget {
                                 AppConfig.borderRadius / 2,
                               ),
                               underline: const SizedBox.shrink(),
-                              value: Matrix.of(context).client.shareKeysWith,
+                              value: Matrix.of(
+                                context,
+                              ).client.shareKeysWith.current,
                               items: ShareKeysWith.values
+                                  .where((share) => share.current == share)
                                   .map(
                                     (share) => DropdownMenuItem(
                                       value: share,
@@ -197,13 +206,15 @@ class SettingsSecurityView extends StatelessWidget {
 
 extension on ShareKeysWith {
   String localized(L10n l10n) {
-    switch (this) {
+    switch (current) {
       case ShareKeysWith.all:
         return l10n.allDevices;
       case ShareKeysWith.crossVerifiedIfEnabled:
         return l10n.crossVerifiedDevicesIfEnabled;
       case ShareKeysWith.crossVerified:
         return l10n.crossVerifiedDevices;
+      case ShareKeysWith.verifiedOnly:
+      // ignore: deprecated_member_use
       case ShareKeysWith.directlyVerifiedOnly:
         return l10n.verifiedDevicesOnly;
     }

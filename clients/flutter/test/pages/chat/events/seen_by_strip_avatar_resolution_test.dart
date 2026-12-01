@@ -138,19 +138,22 @@ void main() {
       Room(id: '!$suffix:example.invalid', client: client)..partial = false;
 
   void putMember(Room room, String name) {
-    // Кладём напрямую: setState шлёт onRoomState, чьи подписчики заводят таймеры.
-    (room.states[EventTypes.RoomMember] ??= {})[_id(name)] = Event(
-      type: EventTypes.RoomMember,
-      stateKey: _id(name),
-      senderId: _id(name),
-      eventId: '\$member-$name-${room.id}',
-      originServerTs: DateTime.fromMillisecondsSinceEpoch(1),
-      room: room,
-      content: {
-        'membership': 'join',
-        'displayname': 'Состав $name',
-        'avatar_url': _mxc('state-$name').toString(),
-      },
+    // Без onRoomState: его подписчики заводят таймеры.
+    room.setState(
+      notifyRoomState: false,
+      Event(
+        type: EventTypes.RoomMember,
+        stateKey: _id(name),
+        senderId: _id(name),
+        eventId: '\$member-$name-${room.id}',
+        originServerTs: DateTime.fromMillisecondsSinceEpoch(1),
+        room: room,
+        content: {
+          'membership': 'join',
+          'displayname': 'Состав $name',
+          'avatar_url': _mxc('state-$name').toString(),
+        },
+      ),
     );
   }
 

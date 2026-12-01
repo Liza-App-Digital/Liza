@@ -29,16 +29,16 @@ typedef RemoveReadPushes =
 class _DeliveredRoomRead {
   final Room room;
   final bool hiddenAtCapture;
-  final BasicEvent? receiptEvent;
   final String? batch, user, device, tail;
   final LatestReceiptState receipts;
+  final List<LatestReceiptStateData?> _ownMarks;
   final Map<String, Event?> _events = {};
   Map<String, int>? _positions;
 
   _DeliveredRoomRead(this.room, bool includeHidden)
     : hiddenAtCapture = includeHidden && room.isHiddenChat,
-      receiptEvent = room.roomAccountData[LatestReceiptState.eventType],
       receipts = room.receiptState,
+      _ownMarks = _ownReceiptMarks(room.receiptState),
       batch = room.client.prevBatch,
       user = room.client.userID,
       device = room.client.deviceID,
@@ -51,13 +51,34 @@ class _DeliveredRoomRead {
       identical(room.client.getRoomById(room.id), room) &&
       room.client.prevBatch == batch &&
       room.lastEvent?.eventId == tail &&
-      identical(
-        room.roomAccountData[LatestReceiptState.eventType],
-        receiptEvent,
-      ) &&
+      _ownReceiptsUnchanged &&
       (hiddenAtCapture
           ? room.isHiddenChat
           : !room.markedUnread && room.membership != Membership.invite);
+
+  // matrix 8.x: sync НЕ заменяет `room.receiptState`, а мутирует тот же объект
+  // (`LatestReceiptState.update`), кладя НОВЫЙ `LatestReceiptStateData` на
+  // каждую свою квитанцию. Поэтому `identical(room.receiptState, …)` смену не
+  // видит — сверяем идентичность собственных записей во всех ветках.
+  static List<LatestReceiptStateData?> _ownReceiptMarks(LatestReceiptState s) =>
+      [
+        for (final t in [s.global, s.mainThread, ...s.byThread.values]) ...[
+          t?.ownPrivate,
+          t?.ownPublic,
+          t?.latestOwnReceipt,
+        ],
+      ];
+
+  bool get _ownReceiptsUnchanged {
+    final state = room.receiptState;
+    if (!identical(state, receipts)) return false;
+    final now = _ownReceiptMarks(state);
+    if (now.length != _ownMarks.length) return false;
+    for (var i = 0; i < now.length; i++) {
+      if (!identical(now[i], _ownMarks[i])) return false;
+    }
+    return true;
+  }
 
   Future<Event?> _event(String id) async {
     if (!_events.containsKey(id)) {

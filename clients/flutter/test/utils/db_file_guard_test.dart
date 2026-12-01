@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/db_file_guard.dart';
+import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/password_witness.dart';
 
 void main() {
   late Directory dir;
@@ -271,13 +272,13 @@ void main() {
           true,
           OpenFailureAction.keepCipherUnavailable,
         ),
-        'файл не открывается, основной изолят': (
-          Exception('file is not a database'),
+        'файл испорчен, основной изолят': (
+          Exception('database disk image is malformed'),
           true,
           OpenFailureAction.quarantine,
         ),
-        'файл не открывается, фоновый изолят': (
-          Exception('file is not a database'),
+        'файл испорчен, фоновый изолят': (
+          Exception('database disk image is malformed'),
           false,
           OpenFailureAction.keep,
         ),
@@ -301,6 +302,158 @@ void main() {
     },
   );
 
+  group('файл занят — не порча, карантина нет '
+      '[AC:RL-db-quarantine-not-delete/14]', () {
+    // ∀ формулировка занятости, какие дают sqflite/ffi/sqlite3.
+    final busy = <String, Object>{
+      'текст SQLite': Exception('database is locked'),
+      'таблица занята': Exception('database table is locked'),
+      'ffi, код 5': Exception(
+        'SqfliteFfiException(sqlite_error: 5, , SqliteException(5): '
+        'while executing statement, database is locked)',
+      ),
+      'код 6': Exception('SqliteException(6): database table is locked'),
+      'расширенный код 261': Exception('SqliteException(261): recovery'),
+      'sqflite result code': Exception('open_failed (sqlite3 result code: 5)'),
+    };
+    for (final entry in busy.entries) {
+      for (final allow in [true, false]) {
+        test('${entry.key}, карантин ${allow ? 'разрешён' : 'запрещён'}', () {
+          expect(
+            decideOpenFailure(
+              entry.value,
+              allowQuarantine: allow,
+              notADatabaseStreak: 9,
+            ),
+            OpenFailureAction.keepBusy,
+          );
+        });
+      }
+    }
+
+    test('занятость не путается с порчей и несовместимостью', () {
+      expect(
+        decideOpenFailure(
+          Exception('database disk image is malformed'),
+          allowQuarantine: true,
+        ),
+        OpenFailureAction.quarantine,
+      );
+      expect(
+        decideOpenFailure(
+          Exception('SqliteException(26): file is not a database'),
+          allowQuarantine: true,
+          notADatabaseStreak: 1,
+        ),
+        OpenFailureAction.keepCipherIncompatible,
+      );
+      expect(isDatabaseBusyError(Exception('sqlite_error: 55')), isFalse);
+    });
+
+    test('событие с закрытым именем', () {
+      expect(DbStorageEvent.databaseBusy.wire, 'database-busy');
+    });
+  });
+
+  group('«file is not a database» — несовместимость, не порча '
+      '[AC:RL-matrix-sdk-upgrade/17]', () {
+    // Так выглядит ошибка sqflite_common_ffi (SQLITE_NOTADB, код 26).
+    final notADb = Exception(
+      'SqfliteFfiException(sqlite_error: 26, , SqliteException(26): '
+      'while executing statement, file is not a database)',
+    );
+
+    test('запуски 1–2 подряд: файл не трогаем; 3-й — карантин', () {
+      for (final streak in [0, 1, 2]) {
+        expect(
+          decideOpenFailure(
+            notADb,
+            allowQuarantine: true,
+            notADatabaseStreak: streak,
+          ),
+          OpenFailureAction.keepCipherIncompatible,
+          reason: 'запуск $streak',
+        );
+      }
+      expect(
+        decideOpenFailure(
+          notADb,
+          allowQuarantine: true,
+          notADatabaseStreak: maxNotADatabaseStreak,
+        ),
+        OpenFailureAction.quarantine,
+      );
+    });
+
+    test('фоновый изолят — никогда не карантин', () {
+      expect(
+        decideOpenFailure(
+          notADb,
+          allowQuarantine: false,
+          notADatabaseStreak: 9,
+        ),
+        OpenFailureAction.keepCipherIncompatible,
+      );
+    });
+
+    test(
+      'счётчик запусков: растёт, сбрасывается, файл не похож на БД',
+      () async {
+        final t0 = DateTime(2026, 12, 1, 10);
+        final gap = launchCountMinGap + const Duration(minutes: 1);
+        expect(await bumpNotADatabaseStreak(path, now: t0), 1);
+        expect(await bumpNotADatabaseStreak(path, now: t0.add(gap)), 2);
+        expect(names().where((n) => n.endsWith('.sqlite')), isEmpty);
+        await resetNotADatabaseStreak(path);
+        expect(await bumpNotADatabaseStreak(path, now: t0), 1);
+        await resetNotADatabaseStreak(path);
+        expect(names(), isEmpty);
+      },
+    );
+
+    // AC:RL-secure-storage-migration/8
+    test('крэш-луп: запуски внутри разноса — один сбой, а не три '
+        '[ledger:RL-secure-storage-migration AC-8]', () async {
+      final t0 = DateTime(2026, 12, 1, 10);
+      for (var i = 0; i < 6; i++) {
+        expect(
+          await bumpNotADatabaseStreak(
+            path,
+            now: t0.add(Duration(seconds: 20 * i)),
+          ),
+          1,
+          reason: 'запуск $i в пределах разноса не наращивает счёт',
+        );
+      }
+      // Разнесённые запуски доходят до порога и карантина.
+      var streak = 1;
+      for (var i = 1; i < maxNotADatabaseStreak; i++) {
+        streak = await bumpNotADatabaseStreak(
+          path,
+          now: t0.add(launchCountMinGap * i + Duration(minutes: i)),
+        );
+      }
+      expect(streak, maxNotADatabaseStreak);
+      expect(
+        decideOpenFailure(
+          Exception('file is not a database'),
+          allowQuarantine: true,
+          notADatabaseStreak: streak,
+        ),
+        OpenFailureAction.quarantine,
+      );
+    });
+
+    test('файл старого формата (одно число) читается и растёт', () async {
+      await File('${schemaMarkerPath(path)}-notadb').writeAsString('2');
+      expect(await bumpNotADatabaseStreak(path, now: DateTime(2026, 12, 1)), 3);
+    });
+
+    test('событие с закрытым именем', () {
+      expect(DbStorageEvent.cipherIncompatible.wire, 'cipher-incompatible');
+    });
+  });
+
   test('имена копий не похожи на живую БД для счётчика Keychain '
       '[AC:RL-db-quarantine-not-delete/7]', () async {
     await write(path, 'main');
@@ -309,5 +462,204 @@ void main() {
     await quarantine();
     // cipher.dart `_databaseFileExists` ищет окончание `.sqlite`.
     expect(names().where((n) => n.endsWith('.sqlite')), isEmpty);
+  });
+
+  group('копия до смены схемы [AC:RL-db-quarantine-not-delete/13]', () {
+    Future<String?> backup({DateTime? at, CopyFile? copy, int schema = 11}) =>
+        backupBeforeSchemaChange(
+          path,
+          sdkSchema: schema,
+          now: () => at ?? fixedNow,
+          copy: copy ?? (from, to) async => File(from).copy(to),
+        );
+
+    test('маркер рядом с БД, не похож на живую БД', () async {
+      expect(schemaMarkerPath(path), '${dir.path}/liza.schema');
+      await writeSchemaMarker(path, 11);
+      expect(await readSchemaMarker(path), '11');
+      await write(schemaMarkerPath(path), 'мусор');
+      expect(await readSchemaMarker(path), isNull);
+    });
+
+    test('нет файла / пустой файл → копии нет', () async {
+      expect(await backup(), isNull);
+      await write(path, '');
+      expect(await backup(), isNull);
+      expect(names(), ['liza.sqlite']);
+    });
+
+    test('схема совпадает → копии нет', () async {
+      await write(path, 'db');
+      await writeSchemaMarker(path, 11);
+      expect(await backup(), isNull);
+      expect(names(), ['liza.schema', 'liza.sqlite']);
+    });
+
+    group('маркер после отката [AC:RL-matrix-sdk-upgrade/14]', () {
+      test('маркер «11», в базе 10 (откат на 4.1) — устарел; '
+          'совпадение, нет маркера, новая база — нет', () {
+        expect(
+          schemaMarkerIsStale(marker: '11', storedSchema: 10, sdkSchema: 11),
+          isTrue,
+        );
+        expect(
+          schemaMarkerIsStale(marker: '11', storedSchema: 11, sdkSchema: 11),
+          isFalse,
+        );
+        expect(
+          schemaMarkerIsStale(marker: null, storedSchema: 10, sdkSchema: 11),
+          isFalse,
+          reason: 'без маркера копия снимается до open() и так',
+        );
+        expect(
+          schemaMarkerIsStale(marker: '11', storedSchema: null, sdkSchema: 11),
+          isFalse,
+          reason: 'новая база: мигрировать нечего',
+        );
+      });
+
+      test('версия из базы важнее маркера: копия pre-10 снимается', () async {
+        await write(path, 'db');
+        await writeSchemaMarker(path, 11);
+
+        final base = await backupBeforeSchemaChange(
+          path,
+          sdkSchema: 11,
+          storedSchema: 10,
+          now: () => fixedNow,
+        );
+
+        expect(base, '$path.pre-10-20261125T100000');
+        expect(File(base!).readAsStringSync(), 'db');
+      });
+    });
+
+    test('файл без маркера (сборки на 4.1) → pre-legacy со спутниками, '
+        'исходник цел', () async {
+      await write(path, 'db');
+      await write('$path-wal', 'wal');
+      await write('$path-journal', 'journal');
+      await write('$path-shm', 'shm');
+
+      final base = await backup();
+
+      expect(base, '$path.pre-legacy-20261125T100000');
+      expect(File(base!).readAsStringSync(), 'db');
+      expect(File('$base-wal').readAsStringSync(), 'wal');
+      expect(File('$base-journal').readAsStringSync(), 'journal');
+      expect(File('$base-shm').existsSync(), isFalse);
+      expect(File(path).readAsStringSync(), 'db');
+      expect(File('$path-wal').readAsStringSync(), 'wal');
+    });
+
+    test('схема 10 → 11: прежняя копия удаляется только после новой', () async {
+      await write(path, 'db-old');
+      expect(await backup(), isNotNull);
+      await write(path, 'db-10');
+      await writeSchemaMarker(path, 10);
+
+      final base = await backup(at: fixedNow.add(const Duration(hours: 1)));
+
+      expect(base, '$path.pre-10-20261125T110000');
+      expect(names().where((n) => n.contains('.pre-')), [
+        'liza.sqlite.pre-10-20261125T110000',
+      ]);
+
+      await write(path, 'db-12');
+      await writeSchemaMarker(path, 12);
+      expect(
+        await backup(
+          at: fixedNow.add(const Duration(hours: 2)),
+          copy: (from, to) async => throw const FileSystemException('ENOSPC'),
+        ),
+        isNull,
+      );
+      expect(names().where((n) => n.contains('.pre-')), [
+        'liza.sqlite.pre-10-20261125T110000',
+      ]);
+    });
+
+    test('копия не удалась на спутнике → частичной копии нет', () async {
+      await write(path, 'db');
+      await write('$path-wal', 'wal');
+      var n = 0;
+      final base = await backup(
+        copy: (from, to) async {
+          if (n++ > 0) throw const FileSystemException('ENOSPC');
+          await File(from).copy(to);
+        },
+      );
+      expect(base, isNull);
+      expect(names(), ['liza.sqlite', 'liza.sqlite-wal']);
+    });
+
+    test('восстановление после карантина: база на месте, копия цела', () async {
+      await write(path, 'db-10');
+      await write('$path-wal', 'wal-10');
+      final base = (await backup())!;
+      // Миграция испортила файл → карантин освободил путь.
+      await write(path, 'broken');
+      expect(await quarantine(), isTrue);
+
+      expect(await restoreSchemaBackup(path, base), isTrue);
+
+      expect(File(path).readAsStringSync(), 'db-10');
+      expect(File('$path-wal').readAsStringSync(), 'wal-10');
+      expect(File(base).existsSync(), isTrue);
+    });
+
+    test('восстановление второй раз не повторяется', () async {
+      expect(await schemaRestoreAlreadyTried(path), isFalse);
+      await markSchemaRestoreTried(path, tried: true);
+      expect(await schemaRestoreAlreadyTried(path), isTrue);
+      await markSchemaRestoreTried(path, tried: false);
+      expect(await schemaRestoreAlreadyTried(path), isFalse);
+    });
+
+    test('нет копии → восстановления нет, путь пуст', () async {
+      expect(await restoreSchemaBackup(path, '$path.pre-10-x'), isFalse);
+      expect(File(path).existsSync(), isFalse);
+    });
+
+    test('первый синк / выход удаляют копии со спутниками; '
+        'старше 30 дней — на старте', () async {
+      await write(path, 'db');
+      await write('$path-wal', 'wal');
+      await backup();
+      await deleteSchemaBackups(path);
+      expect(names(), ['liza.sqlite', 'liza.sqlite-wal']);
+
+      await backup();
+      await pruneSchemaBackups(
+        path,
+        now: () => fixedNow.add(const Duration(days: 29)),
+      );
+      expect(names().where((n) => n.contains('.pre-')), hasLength(2));
+      await pruneSchemaBackups(
+        path,
+        now: () => fixedNow.add(const Duration(days: 31)),
+      );
+      expect(names().where((n) => n.contains('.pre-')), isEmpty);
+    });
+
+    test('имена копий и маркеров не оканчиваются на .sqlite', () async {
+      await write(path, 'db');
+      await write('$path-wal', 'wal');
+      await backup();
+      await writeSchemaMarker(path, 11);
+      await markSchemaRestoreTried(path, tried: true);
+      expect(
+        names().where((n) => n != 'liza.sqlite' && n.endsWith('.sqlite')),
+        isEmpty,
+      );
+    });
+
+    test('нет каталога — не бросает', () async {
+      final ghost = '${dir.path}/nope/liza.sqlite';
+      expect(await backupBeforeSchemaChange(ghost, sdkSchema: 11), isNull);
+      await deleteSchemaBackups(ghost);
+      await pruneSchemaBackups(ghost);
+      expect(await readSchemaMarker(ghost), isNull);
+    });
   });
 }

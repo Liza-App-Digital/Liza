@@ -123,6 +123,7 @@ Future<String> createLizaRequestRoom(
   required String title,
   bool firstMessage = false,
   String? question,
+  List<StateEvent> extraState = const [],
 }) => client.ensureDirectChat(
   lizaMxid,
   forceNew: true,
@@ -148,6 +149,7 @@ Future<String> createLizaRequestRoom(
       type: EventTypes.HistoryVisibility,
       content: {'history_visibility': 'shared'},
     ),
+    ...extraState,
   ],
 );
 

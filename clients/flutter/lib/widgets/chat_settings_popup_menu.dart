@@ -5,14 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
-import 'package:liza/config/routes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_deletion.dart';
 import 'package:liza/utils/company_membership.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
-import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/utils/owner_leave.dart';
 import 'package:liza/utils/leave_room.dart';
@@ -25,7 +23,6 @@ enum ChatPopupMenuActions {
   leave,
   deleteCompanyViaSupport,
   search,
-  mcp,
   block,
   unblock,
 }
@@ -164,9 +161,6 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
               case ChatPopupMenuActions.search:
                 context.go('/rooms/${widget.room.id}/search');
                 break;
-              case ChatPopupMenuActions.mcp:
-                context.go(AppRoutes.mcp);
-                break;
             }
           },
           itemBuilder: (BuildContext context) => [
@@ -224,20 +218,6 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
             // стенде (`liza.local`) mxid другой. Витрина MCP — только для
             // developer (Надежда, В5 18.10): у остальных пункт вёл бы в раздел,
             // которого им не показывают ни в «+», ни в настройках.
-            if (widget.room.directChatMatrixID == MatrixState.lizaMxid &&
-                Matrix.of(context).isCurrentUserDeveloper)
-              PopupMenuItem<ChatPopupMenuActions>(
-                value: ChatPopupMenuActions.mcp,
-                child: Row(
-                  children: [
-                    const Icon(Icons.extension_outlined),
-                    const SizedBox(width: 12),
-                    Text(L10n.of(context).settingsMcpTitle),
-                    const SizedBox(width: 8),
-                    const DeveloperMark(),
-                  ],
-                ),
-              ),
             // `hidden` — своё главное пространство: `single_space_guard`
             // отвечает на leave 403, поэтому кнопки быть не должно. Гейт есть
             // в chat_list и space_view, а здесь был потерян — при этом именно

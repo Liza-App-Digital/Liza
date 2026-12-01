@@ -41,13 +41,13 @@ void main() {
       room: room,
     );
 
-    final reply = ev.calcLocalizedBodyFallback(locals,
-        withSenderNamePrefix: false, hideReply: true, plaintextBody: true);
+    final reply = ev.calcLocalizedBody(locals,
+        hideReply: true, plaintextBody: true);
     print('REPLY  => [$reply]');
 
-    final list = ev.calcLocalizedBodyFallback(locals,
+    final list = ev.calcLocalizedBody(locals,
         hideReply: true, hideEdit: true, plaintextBody: true,
-        removeMarkdown: true, withSenderNamePrefix: false);
+        removeMarkdown: true);
     print('LIST/PUSH => [$list]');
   });
 }

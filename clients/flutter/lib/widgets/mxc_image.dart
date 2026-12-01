@@ -11,11 +11,13 @@ import 'package:liza/config/themes.dart';
 import 'package:liza/utils/client_download_content_extension.dart';
 import 'package:liza/utils/foreground_witness.dart';
 import 'package:liza/utils/heic_converter.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 class MxcImage extends StatefulWidget {
   final Uri? uri;
@@ -46,6 +48,10 @@ class MxcImage extends StatefulWidget {
   final Client? client;
   final BorderRadius borderRadius;
 
+  /// Картинка — аватарка ([Avatar]): её окончательный сбой уходит в журнал
+  /// «Эталона» как `avatar/letter_stuck` (пользователь видит букву навсегда).
+  final bool isAvatar;
+
   const MxcImage({
     this.uri,
     this.event,
@@ -65,11 +71,42 @@ class MxcImage extends StatefulWidget {
     this.cacheKey,
     this.client,
     this.borderRadius = BorderRadius.zero,
+    this.isAvatar = false,
     super.key,
   });
 
   @override
   State<MxcImage> createState() => _MxcImageState();
+
+  static const int _avatarStuckSeenMax = 512;
+
+  // mxc, по которым letter_stuck уже записан в этом запуске. Только в памяти:
+  // одна битая аватарка в длинном списке чатов иначе тратила бы потолок
+  // `Journey.sessionCaps['avatar']` на каждом перемонтировании.
+  static final Set<String> _avatarStuckSeen = <String>{};
+
+  /// Записать `avatar/letter_stuck` не чаще раза на [key] (mxc) за запуск.
+  /// Ключ на сервер не уходит.
+  @visibleForTesting
+  static void recordAvatarStuck(String key, {int? loadMs, Object? error}) {
+    try {
+      if (_avatarStuckSeen.contains(key)) return;
+      _avatarStuckSeen.add(key);
+      while (_avatarStuckSeen.length > _avatarStuckSeenMax) {
+        _avatarStuckSeen.remove(_avatarStuckSeen.first);
+      }
+      final status = error == null ? null : mediaFailureHttpStatus(error);
+      final httpStatus = status == null ? null : int.tryParse(status);
+      Journey.record('avatar', 'letter_stuck', {
+        'cached': false,
+        if (loadMs != null) 'load_ms': loadMs.clamp(0, 86400000),
+        if (httpStatus != null) 'http_status': httpStatus,
+      });
+    } catch (_) {}
+  }
+
+  @visibleForTesting
+  static void resetAvatarStuckForTest() => _avatarStuckSeen.clear();
 
   // Sniff по сигнатурам реальных форматов с камер/мессенджеров. Нужен как
   // fallback к MIME-детекту: пакет `mime` по headerBytes знает не все форматы
@@ -145,12 +182,12 @@ class MxcImage extends StatefulWidget {
   // «media-stuck».
   @visibleForTesting
   /// Превью отправляемого видео. SDK для `status.isSending` отдаёт из
-  /// `downloadAndDecryptAttachment` байты `sendingFilePlaceholders`
+  /// `downloadAndDecryptAttachment` байты отправляемого файла
   /// БЕЗУСЛОВНО, игнорируя `getThumbnail` (matrix-4.1.0 `event.dart:743`), —
   /// для m.video это сырой MP4. Декодер падал «Invalid image data», и плитка
   /// альбома навсегда оставалась BlurHash-ом (лог жалобы 2026-09-25, по
   /// строке на каждый член альбома в момент отправки). Такое превью берём из
-  /// `sendingFileThumbnails`, а без него — placeholder, байты видео в декодер
+  /// `pendingSendThumbnails` (`pending_send_echo.dart`), а без него — placeholder, байты видео в декодер
   /// не отдаём. Гард — только на `isSending`: у упавшего (`error`) видео
   /// ветка SDK с плейсхолдером не срабатывает, а оба вызывающих его и так не
   /// монтируют (плитка альбома — `PendingVideoPoster`, пузырь видео — только
@@ -312,6 +349,22 @@ class _MxcImageState extends State<MxcImage> {
   // [holdRetryForSuspension]).
   int _suspensionPasses = 0;
 
+  // Начало первой загрузки — для load_ms в журнале «Эталона».
+  int? _loadStartedMs;
+
+  void _journeyAvatarStuck(Object? error) {
+    // Без mxc это буква по замыслу (letter_expected), а не застрявшее фото.
+    final uri = widget.uri;
+    if (!widget.isAvatar || uri == null || uri.host.isEmpty) return;
+    final key = uri.toString();
+    final started = _loadStartedMs;
+    MxcImage.recordAvatarStuck(
+      key,
+      loadMs: started == null ? null : Journey.clock() - started,
+      error: error,
+    );
+  }
+
   Uint8List? get _imageData {
     final cacheKey = widget.cacheKey;
     if (cacheKey == null) return _imageDataNoCache;
@@ -412,7 +465,7 @@ class _MxcImageState extends State<MxcImage> {
           isThumbnail: widget.isThumbnail,
           msgtype: event.messageType,
         )) {
-      final thumbnail = event.room.sendingFileThumbnails[event.eventId];
+      final thumbnail = event.room.pendingSendThumbnails[event.eventId];
       if (thumbnail == null || !mounted) return;
       setState(() {
         _imageData = thumbnail.bytes;
@@ -575,6 +628,7 @@ class _MxcImageState extends State<MxcImage> {
     if (_imageData != null) {
       return;
     }
+    _loadStartedMs ??= Journey.clock();
     try {
       await _load();
     } catch (e, s) {
@@ -600,6 +654,7 @@ class _MxcImageState extends State<MxcImage> {
         setState(() => _failed = true);
         widget.onFailed?.call();
         _recordGiveUp(mediaStuckReasonFor(e), _attachmentHost(), e);
+        _journeyAvatarStuck(e);
         return;
       }
       // Exp backoff: 2s, 4s, 8s, 16s, 30s (capped)
@@ -671,6 +726,7 @@ class _MxcImageState extends State<MxcImage> {
       if (mounted && !_failed && widget.cacheKey == key) {
         setState(() => _failed = true);
         widget.onFailed?.call();
+        _journeyAvatarStuck(null);
       }
     });
   }

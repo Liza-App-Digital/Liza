@@ -12,7 +12,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/forwarded_content_builder.dart';
-import 'package:liza/utils/liza_client.dart';
 import 'package:liza/utils/push_rule_defaults.dart';
 import 'package:liza/utils/typed_mention_resolver.dart';
 import 'test_client.dart';
@@ -125,21 +124,49 @@ void main() {
     room = Room(id: '!room:example.invalid', client: client);
   });
 
-  group('LizaClient: локальный эвалюатор понимает m\\.mentions', () {
+  // С3: обёртка LizaClient.pushruleEvaluator снята — SDK (matrix ≥5.0) сам
+  // раскрывает `\.` в ключах условий. Матрица ниже гонит СЫРЫЕ правила Synapse
+  // (с `content.m\.mentions.*`) через эвалюатор SDK: она и есть страж того,
+  // что без обёртки подсветка упоминаний жива.
+  group('эвалюатор SDK понимает m\\.mentions', () {
     PushruleEvaluator fixed(Map<String, Object?> rules) =>
-        PushruleEvaluator.fromRuleset(intentionalMentionsRuleset(rules));
+        PushruleEvaluator.fromRuleset(
+          PushRuleSet.fromJson(
+            (rules['global'] as Map).cast<String, Object?>(),
+          ),
+        );
 
-    test('ключи условий раскрыты, прочие поля нетронуты', () {
-      final set = intentionalMentionsRuleset(_pushRules());
+    test('сырые ключи с \\. доходят до SDK без раскрытия', () {
+      final set = PushRuleSet.fromJson(
+        (_pushRules()['global'] as Map).cast<String, Object?>(),
+      );
       final keys = [
         for (final r in set.override!)
           for (final c in r.conditions ?? const <PushCondition>[]) c.key,
       ];
-      expect(keys, contains('content.m.mentions.user_ids'));
-      expect(keys, contains('content.m.relates_to.rel_type'));
-      expect(keys.where((k) => k != null && k.contains(r'\.')), isEmpty);
-      expect(set.override!.length, 4);
-      expect(intentionalMentionsRuleset(null).override, isNull);
+      expect(keys, contains(r'content.m\.mentions.user_ids'));
+      expect(keys, contains(r'content.m\.relates_to.rel_type'));
+    });
+
+    test('клиент берёт эвалюатор SDK (без обёртки Liza)', () async {
+      await client.handleSync(
+        SyncUpdate(
+          nextBatch: 'pr',
+          accountData: [
+            BasicEvent(type: EventTypes.PushRules, content: _pushRules()),
+          ],
+        ),
+      );
+      final a = client.pushruleEvaluator.match(
+        _event(room, {
+          'msgtype': 'm.text',
+          'body': 'x',
+          'm.mentions': {
+            'user_ids': [_me],
+          },
+        }),
+      );
+      expect(a.highlight, isTrue);
     });
 
     // AC:RL-outgoing-mentions-intent/9 — матрица «режим чата × событие»
@@ -202,24 +229,6 @@ void main() {
         expect(a.notify, !mentionsOnly);
       });
     }
-
-    test('red-proof: сырой эвалюатор SDK упоминание НЕ видит', () {
-      final raw = PushruleEvaluator.fromRuleset(
-        PushRuleSet.fromJson(
-          (_pushRules()['global'] as Map).cast<String, Object?>(),
-        ),
-      );
-      final a = raw.match(
-        _event(room, {
-          'msgtype': 'm.text',
-          'body': 'x',
-          'm.mentions': {
-            'user_ids': [_me],
-          },
-        }),
-      );
-      expect(a.highlight, isFalse);
-    });
   });
 
   group('исходящие m.mentions', () {
@@ -303,10 +312,13 @@ void main() {
     }
   });
 
-  test('прод-клиент создаётся как LizaClient (иначе эвалюатор сырой SDK)', () {
-    final src = File('lib/utils/client_manager.dart').readAsStringSync();
-    expect(src, contains('final client = LizaClient('));
-  });
+  test(
+    'прод-клиент создаётся как LizaClient (архив, статус HTTP, soft logout)',
+    () {
+      final src = File('lib/utils/client_manager.dart').readAsStringSync();
+      expect(src, contains('final client = LizaClient('));
+    },
+  );
 
   group('PushRuleDefaults после MSC4210', () {
     test('404 на легаси-правило не обрывает сброс остальных', () async {

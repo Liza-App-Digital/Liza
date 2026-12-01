@@ -6,6 +6,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/bot_interactive_consent.dart';
 import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 
 Future<int?> chooseBotInvitePermissions({
   required BuildContext context,
@@ -29,13 +30,14 @@ Future<int?> chooseBotInvitePermissions({
         child: Text(L10n.of(context).normalUser),
       ),
       if (room.canChangePowerLevel &&
-          assignableRoleMaxLevel(room.ownPowerLevel) >= moderatorPowerLevel)
+          assignableRoleMaxLevel(room.ownPowerLevel.level) >=
+              moderatorPowerLevel)
         SimpleDialogOption(
           onPressed: () => Navigator.of(context).pop(moderatorPowerLevel),
           child: Text(L10n.of(context).moderator),
         ),
       if (room.canChangePowerLevel &&
-          assignableRoleMaxLevel(room.ownPowerLevel) >= adminPowerLevel)
+          assignableRoleMaxLevel(room.ownPowerLevel.level) >= adminPowerLevel)
         SimpleDialogOption(
           onPressed: () => Navigator.of(context).pop(adminPowerLevel),
           child: Text(L10n.of(context).admin),
@@ -100,6 +102,6 @@ Future<void> inviteBotWithPermissions(
   if (client.accessToken != token || client.userID != userId) {
     throw StateError('Session changed');
   }
-  await room.invite(botMxid);
+  await room.inviteWithTimeout(botMxid);
   await setLevel(beforeInvite: false);
 }

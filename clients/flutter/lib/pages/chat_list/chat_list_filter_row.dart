@@ -80,7 +80,6 @@ class _ChatListFilterRowState extends State<ChatListFilterRow> {
   void _onReorder(int oldIndex, int newIndex) {
     final movable = _order.skip(1).where(_isShown).toList();
     final concealed = _order.skip(1).where((f) => !_isShown(f));
-    if (newIndex > oldIndex) newIndex--;
     movable.insert(newIndex, movable.removeAt(oldIndex));
     setState(() => _order = [ActiveFilter.allChats, ...movable, ...concealed]);
     final userId = widget.userId;
@@ -119,7 +118,7 @@ class _ChatListFilterRowState extends State<ChatListFilterRow> {
           buildDefaultDragHandles: false,
           padding: const EdgeInsets.only(right: 12),
           // «Все» — header: прокручивается вместе с рядом (как в популярных мессенджерах),
-          // но в индексы onReorder не входит, поэтому перед ней ничего не встанет.
+          // но в индексы onReorderItem не входит, поэтому перед ней ничего не встанет.
           header: Padding(
             padding: const EdgeInsets.only(left: 16, right: 4),
             child: Center(child: _chip(ActiveFilter.allChats)),
@@ -127,7 +126,7 @@ class _ChatListFilterRowState extends State<ChatListFilterRow> {
           // Без Material перетаскиваемый чип теряет тему и тень.
           proxyDecorator: (child, _, _) =>
               Material(type: MaterialType.transparency, child: child),
-          onReorder: _onReorder,
+          onReorderItem: _onReorder,
           children: [
             for (final (i, filter) in movable.indexed)
               ReorderableDelayedDragStartListener(

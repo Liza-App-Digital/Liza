@@ -16,6 +16,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 
 class ChatAccessSettings extends StatefulWidget {
   final String roomId;
@@ -625,7 +626,7 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
           for (final (i, user) in users.indexed) {
             try {
               Logs().v('Inviting...', user.id);
-              await newRoom.invite(user.id);
+              await newRoom.inviteWithTimeout(user.id);
               onProgress(i / users.length);
             } on MatrixException catch (e) {
               final retryAfterMs = e.retryAfterMs;
@@ -635,7 +636,7 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
               }
               Logs().d('Limit exceeded. Retry after $retryAfterMs');
               await Future.delayed(Duration(milliseconds: retryAfterMs));
-              await newRoom.invite(user.id);
+              await newRoom.inviteWithTimeout(user.id);
               onProgress(i / users.length);
             }
           }

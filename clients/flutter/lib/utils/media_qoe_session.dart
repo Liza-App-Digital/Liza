@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:math';
+
+import 'package:crypto/crypto.dart';
 
 /// QoE-маяк медиа (спека 2026-11-24-media-qoe-monitoring-design): одна запись
 /// на попытку просмотра или отправки видео → `POST /liza/telemetry/v1/media`.
@@ -6,7 +9,8 @@ import 'dart:math';
 /// Модель чистая — без Player, Room и сети: хост (просмотрщик, трекер
 /// отправки) сообщает факты, модель копит измерения и РОВНО ОДИН раз отдаёт
 /// итог в [MediaQoe.sink]. В запись не попадают ни ключи/iv, ни mxc, ни
-/// eventId/roomId, ни URL и имя файла — только числа, enum-ы и короткий host.
+/// eventId/roomId, ни URL и имя файла — только числа, enum-ы, короткий host и
+/// метки чата/сообщения [MediaQoe.tags] (хэш, а не сам id).
 abstract interface class MediaQoeSink {
   /// Попытка началась. Запись хранится до [finished]: если приложение убьют
   /// раньше, при следующем старте она уйдёт как `abandoned_unknown`.
@@ -48,6 +52,24 @@ abstract final class MediaQoe {
     return v != null && _host.hasMatch(v) ? v : null;
   }
 
+  /// Метки чата и сообщения: sha256[:32] — тот же вектор, что
+  /// `PushJournal.hash128`. Консоль «Эталона» по ним находит чат и автора
+  /// (хэширует чаты человека через admin API); сырой id на сервер не уходит.
+  static Map<String, Object> tags({String? roomId, String? eventId}) {
+    try {
+      return {
+        if (roomId != null && roomId.isNotEmpty) 'room_tag': hash128(roomId),
+        if (eventId != null && eventId.isNotEmpty)
+          'content_tag': hash128(eventId),
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static String hash128(String value) =>
+      sha256.convert(utf8.encode(value)).toString().substring(0, 32);
+
   /// Ошибки маяка никогда не доходят до плеера или отправки.
   static void _deliver(void Function(MediaQoeSink s) action) {
     final s = sink;
@@ -81,6 +103,8 @@ class MediaQoeViewSession {
     int? sizeBytes,
     bool? e2ee,
     String? host,
+    String? roomId,
+    String? eventId,
     int Function()? wallClockMs,
     Stopwatch? clock,
   }) : attemptId = MediaQoe.newAttemptId(),
@@ -95,6 +119,7 @@ class MediaQoeViewSession {
       if (sizeBytes != null && sizeBytes >= 0) 'size_bytes': sizeBytes,
       'e2ee': ?e2ee,
       'host': ?MediaQoe.safeHost(host),
+      ...MediaQoe.tags(roomId: roomId, eventId: eventId),
     };
     MediaQoe._deliver(
       (s) => s.opened({
@@ -245,6 +270,7 @@ class _SendAttempt {
   _SendAttempt(this.base) : clock = Stopwatch()..start();
   final Map<String, Object> base;
   final Stopwatch clock;
+  Map<String, Object> tags = const {};
   final phaseMs = <String, int>{};
   String? phase;
   int phaseSince = 0;
@@ -316,6 +342,15 @@ class MediaQoeSendTracker {
     if (attempt.phase != phase) attempt.enter(phase);
   }
 
+  /// Сервер принял событие: метки чата и сообщения — только для итога `sent`
+  /// (event_id до подтверждения не существует).
+  void identified(String txid, {String? roomId, String? eventId}) {
+    final attempt = _open[txid];
+    if (attempt != null) {
+      attempt.tags = MediaQoe.tags(roomId: roomId, eventId: eventId);
+    }
+  }
+
   void sent(String txid) => _finish(txid, 'sent');
 
   void failed(String txid, {String? errorKind}) =>
@@ -346,6 +381,7 @@ class MediaQoeSendTracker {
       'duration_ms': total,
       for (final e in _phaseFields.entries)
         if (attempt.phaseMs[e.key] case final int ms) e.value: ms,
+      if (outcome == 'sent') ...attempt.tags,
       if (outcome == 'sent' && size != null) 'bytes': size,
       if (outcome == 'sent' && size != null && uploadMs != null && uploadMs > 0)
         'net_bytes_per_s': size * 1000 ~/ uploadMs,

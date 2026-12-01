@@ -32,72 +32,67 @@ void main() {
       'group',
       'channel',
       'developers',
-      'mcp',
       'invite',
     ]) {
       expect(names.contains(value), isTrue, reason: value);
     }
-    for (final gone in ['story', 'bot', 'miniApp', 'agent', 'contacts']) {
+    // mcp — витрина MCP убрана из клиента (600e740e, liza-skills-registry).
+    for (final gone in [
+      'story',
+      'bot',
+      'miniApp',
+      'agent',
+      'contacts',
+      'mcp',
+    ]) {
       expect(names.contains(gone), isFalse, reason: gone);
     }
   });
 
-  // Витрина MCP: все ТРИ входа («+», настройки, «⋮» в чате с Лизой) ведут по
-  // ОБЩЕЙ константе AppRoutes.mcp, а не по литералу пути.
+  // Витрина MCP убрана из клиента (600e740e, liza-skills-registry 26.11): ключ
+  // навыка вводится нативной формой из карточки в чате. Ни один из трёх бывших
+  // входов («+», настройки, «⋮» в чате с Лизой) не ведёт на /rooms/mcp — иначе
+  // go_router увёл бы пользователя в список чатов (маршрута нет).
   // AC:RL-mcp-showcase-entry-points/5
-  test(
-    'AC-5: пункт mcp есть в enum, три входа ведут по AppRoutes.mcp',
-    () {
+  test('AC-5: ни один бывший вход не ведёт в витрину MCP', () {
+    for (final path in [
+      'lib/pages/chat_list/chat_list_header.dart',
+      'lib/pages/settings/settings_view.dart',
+      'lib/widgets/chat_settings_popup_menu.dart',
+    ]) {
+      final entry = File(path).readAsStringSync();
       expect(
-        src.contains('mcp'),
-        isTrue,
-        reason: 'enum _CreateMenuAction должен содержать значение mcp',
+        entry.contains('AppRoutes.mcp'),
+        isFalse,
+        reason: '$path: переход в убранную витрину MCP',
       );
-      for (final path in [
-        'lib/pages/chat_list/chat_list_header.dart',
-        'lib/pages/settings/settings_view.dart',
-        'lib/widgets/chat_settings_popup_menu.dart',
-      ]) {
-        final entry = File(path).readAsStringSync();
-        expect(
-          entry.contains('context.go(AppRoutes.mcp)'),
-          isTrue,
-          reason:
-              '$path: вход в витрину обязан идти по общей константе '
-              'AppRoutes.mcp — три литерала пути разъедутся молча',
-        );
-        expect(
-          RegExp(r"""context\.go\(['"]/rooms/(settings/integrations|mcp)""")
-              .hasMatch(entry),
-          isFalse,
-          reason: '$path: литерал пути вместо константы — тот самый разъезд',
-        );
-      }
-    },
-  );
+      expect(
+        RegExp(r"""['"]/rooms/(settings/integrations|mcp)""").hasMatch(entry),
+        isFalse,
+        reason: '$path: литерал пути убранной витрины MCP',
+      );
+    }
+  });
 
   // invite-ветка → shareInvitePeople (не QR / не LizaShare.share(mxid,…));
   // перехода на экран контактов из «+» больше нет ни на одной платформе.
   // AC:RL-contacts-entry-avatar-all-platforms/1
-  test(
-    'AC-1: ветка invite вызывает LizaShare.shareInvitePeople, '
-    '«+» не ведёт на /rooms/contacts',
-    () {
-      expect(
-        src.contains('CreateMenuAction.invite'),
-        isTrue,
-        reason: 'enum-значение invite должно быть в switch',
-      );
-      expect(
-        src.contains('LizaShare.shareInvitePeople'),
-        isTrue,
-        reason: 'invite-ветка должна вызывать shareInvitePeople, не share(mxid)',
-      );
-      expect(
-        src.contains('/rooms/contacts'),
-        isFalse,
-        reason: '«Контакты» живут только в меню аватара, не в «+»',
-      );
-    },
-  );
+  test('AC-1: ветка invite вызывает LizaShare.shareInvitePeople, '
+      '«+» не ведёт на /rooms/contacts', () {
+    expect(
+      src.contains('CreateMenuAction.invite'),
+      isTrue,
+      reason: 'enum-значение invite должно быть в switch',
+    );
+    expect(
+      src.contains('LizaShare.shareInvitePeople'),
+      isTrue,
+      reason: 'invite-ветка должна вызывать shareInvitePeople, не share(mxid)',
+    );
+    expect(
+      src.contains('/rooms/contacts'),
+      isFalse,
+      reason: '«Контакты» живут только в меню аватара, не в «+»',
+    );
+  });
 }

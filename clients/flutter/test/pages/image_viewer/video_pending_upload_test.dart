@@ -1,7 +1,7 @@
 // GlitchTip #2080 (2026-09-26, iPhone 3770): видео-альбом из трёх файлов,
 // третий (211 МБ) ждал своей очереди на заливку с 08:25 до 12:17. Liza рисует
 // пузыри альбома ДО передачи файлов в SDK (`preEmitBubbles`), поэтому у такого
-// пузыря нет ни `url`, ни байтов в `sendingFilePlaceholders`. Тап в 11:03 уводил
+// пузыря нет ни `url`, ни байтов в `pendingSendFiles`. Тап в 11:03 уводил
 // просмотрщик в скачивание → свап → `[video-fail] reason=swap-failed` («This
 // event hasn't any attachment or thumbnail.») и экран «Не удалось воспроизвести».
 // На сервере медиа-событий без `url` нет ни одного (проверено по БД прод-Synapse:
@@ -20,6 +20,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import '../../utils/test_client.dart';
 
 Event _video(
@@ -73,7 +74,7 @@ void main() {
       }
 
       // Файл уже у SDK — играем локальные байты, как раньше.
-      room.sendingFilePlaceholders['Liza ios-5-1790411103801'] = MatrixFile(
+      room.pendingSendFiles['Liza ios-5-1790411103801'] = MatrixFile(
         bytes: Uint8List(4),
         name: 'IMG_0001.MOV',
       );
@@ -81,7 +82,7 @@ void main() {
         _video(room, status: EventStatus.sending).isPendingMediaWithoutBytes,
         isFalse,
       );
-      room.sendingFilePlaceholders.clear();
+      room.pendingSendFiles.clear();
 
       // Залито (есть url) или уже на сервере — обычный путь воспроизведения.
       expect(
@@ -107,19 +108,19 @@ void main() {
   );
 
   // AC:RL-video-playback-monitoring-signal/14 — контрпример adversarial-verifier:
-  // заливка упала (`error`), SDK оставил байты в `sendingFilePlaceholders`, но
+  // заливка упала (`error`), SDK оставил байты в `pendingSendFiles`, но
   // сам отдаёт их только при `isSending` и на `error` бросает ту же ошибку #2080.
   test('AC-14: error-копия с байтами у SDK — файл отдаётся локально, а не '
       '«hasn\'t any attachment»', () async {
     final bytes = MatrixFile(bytes: Uint8List(4), name: 'IMG_0001.MOV');
-    room.sendingFilePlaceholders['Liza ios-5-1790411103801'] = bytes;
+    room.pendingSendFiles['Liza ios-5-1790411103801'] = bytes;
     final event = _video(room, status: EventStatus.error);
     expect(event.isPendingMediaWithoutBytes, isFalse);
     expect(
       identical(await event.downloadAndDecryptAttachmentHealed(), bytes),
       isTrue,
     );
-    room.sendingFilePlaceholders.clear();
+    room.pendingSendFiles.clear();
   });
 
   // AC:RL-video-playback-monitoring-signal/13

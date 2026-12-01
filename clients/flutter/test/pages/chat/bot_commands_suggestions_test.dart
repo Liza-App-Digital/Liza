@@ -1,11 +1,10 @@
 // ignore_for_file: depend_on_referenced_packages
 // ledger:RL-bot-commands-safety-menu
 //
-// Меню команд бота в композере (bot-api-compat-fixes, D11): кнопка меню рядом
-// с полем ввода появляется, как только команды приехали; подсказки «/»
+// Команды бота в композере (bot-api-compat-fixes, D11): подсказки «/»
 // появляются по приезду команд без ввода следующего символа; кэш команд живёт
-// 5 минут — повторное открытие чата после этого перечитывает их. Реальные
-// виджеты `InputBar` и `BotCommandsMenuButton`.
+// 5 минут — повторное открытие чата после этого перечитывает их. Реальный
+// виджет `InputBar`. (Кнопка меню удалена 2026-12-01, RL-composer-no-menu-burger.)
 import 'dart:async';
 import 'dart:convert';
 
@@ -17,7 +16,6 @@ import 'package:matrix/matrix.dart';
 import 'package:provider/provider.dart';
 
 import 'package:liza/l10n/l10n.dart';
-import 'package:liza/pages/chat/bot_commands_menu_button.dart';
 import 'package:liza/pages/chat/input_bar.dart';
 import 'package:liza/utils/bot_commands_registry.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -100,78 +98,6 @@ void main() {
     }
     await tester.pump(const Duration(milliseconds: 300));
   }
-
-  testWidgets('кнопка меню появляется, когда команды приехали; список; выбор '
-      'вставляет «/команда »', (tester) async {
-    // AC:RL-bot-commands-safety-menu/3
-    final (client, room) = await setup(tester);
-    final controller = TextEditingController();
-    addTearDown(controller.dispose);
-    final changed = <String>[];
-    await tester.pumpWidget(
-      app(
-        BotCommandsMenuButton(
-          room: room,
-          controller: controller,
-          onChanged: changed.add,
-        ),
-      ),
-    );
-    // L10n грузится отложенно (deferred) — даём ей подняться.
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.byIcon(Icons.menu), findsNothing, reason: 'команд ещё нет');
-
-    await BotCommandsRegistry.instance.load(client, _bot);
-    await tester.pump();
-    expect(find.byIcon(Icons.menu), findsOneWidget);
-    expect(find.byTooltip('Команды бота'), findsOneWidget);
-
-    await tester.tap(find.byIcon(Icons.menu));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('/shop'), findsOneWidget);
-    expect(find.text('Магазин'), findsOneWidget);
-    expect(find.text('/leave'), findsOneWidget);
-
-    await tester.tap(find.text('/shop'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(controller.text, '/shop ');
-    expect(controller.selection.baseOffset, '/shop '.length);
-    expect(changed, ['/shop ']);
-  });
-
-  testWidgets('чат не с ботом / бот без команд → кнопки нет', (tester) async {
-    // AC:RL-bot-commands-safety-menu/3
-    final (client, _) = await setup(tester);
-    final group = Room(id: '!group:x', client: client);
-    client.rooms.add(group);
-    BotCommandsRegistry.instance.httpClient = MockClient(
-      (_) async => http.Response(jsonEncode({'commands': []}), 200),
-    );
-    await BotCommandsRegistry.instance.load(client, _bot);
-    final controller = TextEditingController();
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      app(
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            BotCommandsMenuButton(
-              room: client.getRoomById(_botRoom)!,
-              controller: controller,
-            ),
-            BotCommandsMenuButton(room: group, controller: controller),
-          ],
-        ),
-      ),
-    );
-    // L10n грузится отложенно (deferred) — даём ей подняться.
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.byIcon(Icons.menu), findsNothing);
-  });
 
   testWidgets('«/» набран до загрузки команд → подсказки бота появляются, '
       'когда команды приехали, без ввода следующего символа', (tester) async {

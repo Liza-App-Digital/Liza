@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -12,7 +13,7 @@ import 'package:matrix/src/utils/queued_to_device_event.dart';
 /// Обёртка над [DatabaseApi], перехватывающая [PathNotFoundException] И
 /// [PathAccessException] в методах файлового кэша.
 ///
-/// matrix SDK 4.1.0 не обрабатывает две TOCTOU-ситуации файл-кэша:
+/// matrix SDK (4.1.0, 8.1.0) не обрабатывает две TOCTOU-ситуации файл-кэша:
 ///  1. **ENOENT** ([PathNotFoundException]) — iOS удаляет файлы из
 ///     Library/Caches/ между `dir.list()` и `file.delete()`.
 ///  2. **EACCES / errno 32** ([PathAccessException]) — на Windows файл в кэше
@@ -30,7 +31,12 @@ class SafeDatabaseApi implements DatabaseApi {
   /// Вызывается после `clear()`/`delete()` — так SDK выходит из аккаунта.
   final Future<void> Function()? onWiped;
 
-  SafeDatabaseApi(this._inner, {this.onWiped});
+  /// Один раз — на первой записи `prev_batch`: база открыта и синк лёг в неё,
+  /// копия до смены схемы больше не нужна.
+  final Future<void> Function()? onFirstSync;
+  bool _firstSyncSeen = false;
+
+  SafeDatabaseApi(this._inner, {this.onWiped, this.onFirstSync});
 
   // -- Методы с патчем -------------------------------------------------------
 
@@ -107,6 +113,34 @@ class SafeDatabaseApi implements DatabaseApi {
       _inner.getClient(name);
 
   @override
+  Future<void> storeClient({
+    required String homeserverUrl,
+    required String token,
+    DateTime? tokenExpiresAt,
+    String? refreshToken,
+    required String userId,
+    String? deviceId,
+    String? deviceName,
+    String? prevBatch,
+    String? olmAccount,
+    String? oidcClientId,
+  }) => _inner.storeClient(
+    homeserverUrl: homeserverUrl,
+    token: token,
+    tokenExpiresAt: tokenExpiresAt,
+    refreshToken: refreshToken,
+    userId: userId,
+    deviceId: deviceId,
+    deviceName: deviceName,
+    prevBatch: prevBatch,
+    olmAccount: olmAccount,
+    oidcClientId: oidcClientId,
+  );
+
+  // matrix 14.1 свёл insertClient/updateClient в storeClient и сам их больше
+  // не зовёт; `implements` всё равно требует реализацию — ведём их в
+  // storeClient, как это делает реализация по умолчанию в DatabaseApi.
+  @override
   Future updateClient(
     String homeserverUrl,
     String token,
@@ -117,16 +151,18 @@ class SafeDatabaseApi implements DatabaseApi {
     String? deviceName,
     String? prevBatch,
     String? olmAccount,
-  ) => _inner.updateClient(
-    homeserverUrl,
-    token,
-    tokenExpiresAt,
-    refreshToken,
-    userId,
-    deviceId,
-    deviceName,
-    prevBatch,
-    olmAccount,
+    String? oidcClientId,
+  ) => storeClient(
+    homeserverUrl: homeserverUrl,
+    token: token,
+    tokenExpiresAt: tokenExpiresAt,
+    refreshToken: refreshToken,
+    userId: userId,
+    deviceId: deviceId,
+    deviceName: deviceName,
+    prevBatch: prevBatch,
+    olmAccount: olmAccount,
+    oidcClientId: oidcClientId,
   );
 
   @override
@@ -141,17 +177,18 @@ class SafeDatabaseApi implements DatabaseApi {
     String? deviceName,
     String? prevBatch,
     String? olmAccount,
-  ) => _inner.insertClient(
-    name,
-    homeserverUrl,
-    token,
-    tokenExpiresAt,
-    refreshToken,
-    userId,
-    deviceId,
-    deviceName,
-    prevBatch,
-    olmAccount,
+    String? oidcClientId,
+  ) => storeClient(
+    homeserverUrl: homeserverUrl,
+    token: token,
+    tokenExpiresAt: tokenExpiresAt,
+    refreshToken: refreshToken,
+    userId: userId,
+    deviceId: deviceId,
+    deviceName: deviceName,
+    prevBatch: prevBatch,
+    olmAccount: olmAccount,
+    oidcClientId: oidcClientId,
   );
 
   @override
@@ -358,11 +395,18 @@ class SafeDatabaseApi implements DatabaseApi {
   ) => _inner.storeOlmSession(identityKey, sessionId, pickle, lastReceived);
 
   @override
-  Future setLastActiveUserDeviceKey(
-    int lastActive,
+  Future<void> removeLastSentMessageUserDeviceKey(
     String userId,
     String deviceId,
-  ) => _inner.setLastActiveUserDeviceKey(lastActive, userId, deviceId);
+  ) => _inner.removeLastSentMessageUserDeviceKey(userId, deviceId);
+
+  @override
+  Future<DeviceKeysList?> getDeviceKeysList(String userId, Client client) =>
+      _inner.getDeviceKeysList(userId, client);
+
+  @override
+  Future<void> storeDeviceKeysList(DeviceKeysList deviceKeysList) =>
+      _inner.storeDeviceKeysList(deviceKeysList);
 
   @override
   Future setLastSentMessageUserDeviceKey(
@@ -388,51 +432,13 @@ class SafeDatabaseApi implements DatabaseApi {
       _inner.markInboundGroupSessionsAsNeedingUpload();
 
   @override
-  Future storePrevBatch(String prevBatch) => _inner.storePrevBatch(prevBatch);
-
-  @override
-  Future storeUserDeviceKeysInfo(String userId, bool outdated) =>
-      _inner.storeUserDeviceKeysInfo(userId, outdated);
-
-  @override
-  Future storeUserDeviceKey(
-    String userId,
-    String deviceId,
-    String content,
-    bool verified,
-    bool blocked,
-    int lastActive,
-  ) => _inner.storeUserDeviceKey(
-    userId,
-    deviceId,
-    content,
-    verified,
-    blocked,
-    lastActive,
-  );
-
-  @override
-  Future removeUserDeviceKey(String userId, String deviceId) =>
-      _inner.removeUserDeviceKey(userId, deviceId);
-
-  @override
-  Future removeUserCrossSigningKey(String userId, String publicKey) =>
-      _inner.removeUserCrossSigningKey(userId, publicKey);
-
-  @override
-  Future storeUserCrossSigningKey(
-    String userId,
-    String publicKey,
-    String content,
-    bool verified,
-    bool blocked,
-  ) => _inner.storeUserCrossSigningKey(
-    userId,
-    publicKey,
-    content,
-    verified,
-    blocked,
-  );
+  Future storePrevBatch(String prevBatch) async {
+    await _inner.storePrevBatch(prevBatch);
+    if (_firstSyncSeen) return;
+    _firstSyncSeen = true;
+    final cb = onFirstSync;
+    if (cb != null) unawaited(cb().catchError((_) {}));
+  }
 
   @override
   Future deleteFromToDeviceQueue(int id) => _inner.deleteFromToDeviceQueue(id);
@@ -444,34 +450,6 @@ class SafeDatabaseApi implements DatabaseApi {
   @override
   Future setRoomPrevBatch(String? prevBatch, String roomId, Client client) =>
       _inner.setRoomPrevBatch(prevBatch, roomId, client);
-
-  @override
-  Future setVerifiedUserCrossSigningKey(
-    bool verified,
-    String userId,
-    String publicKey,
-  ) => _inner.setVerifiedUserCrossSigningKey(verified, userId, publicKey);
-
-  @override
-  Future setBlockedUserCrossSigningKey(
-    bool blocked,
-    String userId,
-    String publicKey,
-  ) => _inner.setBlockedUserCrossSigningKey(blocked, userId, publicKey);
-
-  @override
-  Future setVerifiedUserDeviceKey(
-    bool verified,
-    String userId,
-    String deviceId,
-  ) => _inner.setVerifiedUserDeviceKey(verified, userId, deviceId);
-
-  @override
-  Future setBlockedUserDeviceKey(
-    bool blocked,
-    String userId,
-    String deviceId,
-  ) => _inner.setBlockedUserDeviceKey(blocked, userId, deviceId);
 
   @override
   Future<List<Event>> getUnimportantRoomEventStatesForRoom(
@@ -551,11 +529,21 @@ class SafeDatabaseApi implements DatabaseApi {
       _inner.getPresence(userId);
 
   @override
-  Future<void> storeWellKnown(DiscoveryInformation? discoveryInformation) =>
-      _inner.storeWellKnown(discoveryInformation);
+  Future<void> cacheCustomObject(
+    String cacheKey,
+    Map<String, Object?> object,
+  ) => _inner.cacheCustomObject(cacheKey, object);
 
   @override
-  Future<DiscoveryInformation?> getWellKnown() => _inner.getWellKnown();
+  Future<({Map<String, Object?> content, DateTime savedAt})?>
+  getCustomCacheObject(String cacheKey) =>
+      _inner.getCustomCacheObject(cacheKey);
+
+  @override
+  Future<void> storeLatestReceiptState(
+    String roomId,
+    LatestReceiptState receiptState,
+  ) => _inner.storeLatestReceiptState(roomId, receiptState);
 
   @override
   Future<void> delete() async {

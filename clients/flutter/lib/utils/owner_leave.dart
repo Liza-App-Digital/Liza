@@ -44,7 +44,7 @@ Future<OwnerLeaveOutcome> handleSoleOwnerLeave(
   if (!ownerHandoffApplies(kind, room)) return OwnerLeaveOutcome.notHandled;
   // Не владелец и в комнате явно есть кто-то ещё (счётчики sync-summary; нет
   // счётчика — считаем «есть») — тяжёлую загрузку участников не делаем.
-  if (!isOwnerLevel(room.ownPowerLevel) &&
+  if (!isOwnerLevel(room.ownPowerLevel.level) &&
       (kind != LeaveActionKind.leaveChat || _mayHaveOthers(room))) {
     return OwnerLeaveOutcome.notHandled;
   }
@@ -85,7 +85,7 @@ Future<OwnerLeaveOutcome> handleSoleOwnerLeave(
     );
   }
 
-  final owners = joined.where((u) => isOwnerLevel(u.powerLevel)).toList();
+  final owners = joined.where((u) => isOwnerLevel(u.powerLevel.level)).toList();
   if (owners.length != 1 || owners.first.id != myId) {
     return OwnerLeaveOutcome.notHandled;
   }
@@ -99,7 +99,7 @@ Future<OwnerLeaveOutcome> handleSoleOwnerLeave(
               !isServiceAccountId(u.id) &&
               !hidden.contains(u.id),
         )
-        .map((u) => OwnerSuccessorCandidate(u.id, u.powerLevel)),
+        .map((u) => OwnerSuccessorCandidate(u.id, u.powerLevel.level)),
   );
 
   final title = leaveActionLabel(l10n, kind);

@@ -10,6 +10,7 @@ import 'package:liza/pages/demo_auth/steps/demo_email_code_step.dart';
 import 'package:liza/pages/demo_auth/steps/demo_select_server_step.dart';
 import 'package:liza/pages/demo_auth/steps/demo_sms_step.dart';
 import 'package:liza/pages/demo_auth/steps/demo_starting_step.dart';
+import 'package:liza/utils/journey_login.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -223,6 +224,8 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     super.initState();
     _service = widget.service ?? DemoAuthService();
     phone = widget.phone;
+    // Канал (СМС/почта/пароль) назовёт сервер — до ответа считаем телефоном.
+    LoginAttempt.begin('phone_otp');
     // Первый экран (HomeserverPicker) только собирает номер — код
     // заказываем здесь, при открытии флоу подтверждения.
     WidgetsBinding.instance.addPostFrameCallback((_) => _startPhone());
@@ -263,6 +266,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
         // Канал известен — только теперь рисуем конкретный экран кода.
         step = DemoAuthStep.sms;
       });
+      LoginAttempt.refineMethod(_journeyMethod);
     } on DemoAuthException catch (err) {
       _fail(err, request: request);
     } catch (err, s) {
@@ -276,6 +280,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// канал сам и повтор пришёл бы тем же путём, что и не сработал.
   Future<void> resendSms({String? channel}) async {
     final request = _requests.begin();
+    LoginAttempt.ensure(_journeyMethod);
     setState(() {
       isLoading = true;
       error = null;
@@ -300,6 +305,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
         _setResendAvailableIn(result.resendAvailableIn);
         isLoading = false;
       });
+      LoginAttempt.refineMethod(_journeyMethod);
     } on DemoAuthException catch (err) {
       _fail(err, request: request);
     } catch (err, s) {
@@ -325,6 +331,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// Шаг 2: проверка кода из СМС.
   Future<void> submitSmsCode(String code) async {
     final request = _requests.begin();
+    LoginAttempt.ensure(_journeyMethod);
     setState(() {
       isLoading = true;
       error = null;
@@ -365,6 +372,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// Шаг 3: код из письма.
   Future<void> submitEmailCode(String code) async {
     final request = _requests.begin();
+    LoginAttempt.ensure('email_otp');
     setState(() {
       isLoading = true;
       error = null;
@@ -414,6 +422,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// Пользователь выбрал инстанс из списка.
   Future<void> selectServer(String serverName) async {
     final request = _requests.begin();
+    LoginAttempt.ensure(_journeyMethod);
     setState(() {
       isLoading = true;
       error = null;
@@ -471,6 +480,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   }
 
   void back() {
+    LoginAttempt.canceled();
     switch (step) {
       case DemoAuthStep.starting:
         context.go(_exitPath);
@@ -494,6 +504,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     bool rejectCode = false,
   }) {
     if (!mounted || !_requests.isCurrent(request)) return;
+    LoginAttempt.failed(errorKind: err.code);
     if (err.code == 'ticket_expired') {
       // Экрана повторного ввода телефона в этом флоу больше нет —
       // сессия истекла, начинать заново можно только с первого экрана.
@@ -532,8 +543,18 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// поздний сбой устаревшего запроса отсекла эпоха.
   void _failUnexpected(Object err, StackTrace stack, {required int request}) {
     Logs().w('demo-auth: неожиданный сбой (${err.runtimeType})', err, stack);
+    // Отказ Matrix-логина несёт статус и errcode — фиксируем их до того,
+    // как [_fail] запишет обезличенный internal_error (он уже не пишет:
+    // попытка закрыта первым исходом).
+    if (mounted && _requests.isCurrent(request)) LoginAttempt.failedWith(err);
     _fail(const DemoAuthException('internal_error'), request: request);
   }
+
+  String get _journeyMethod => switch (currentChannel) {
+    DemoAuthChannel.email => 'email_otp',
+    DemoAuthChannel.password => 'password',
+    DemoAuthChannel.phone => 'phone_otp',
+  };
 
   String _messageFor(String code) => demoAuthErrorMessage(
     code,

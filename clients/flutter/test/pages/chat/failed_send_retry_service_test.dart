@@ -16,6 +16,7 @@ import 'package:liza/utils/failed_send_retry_service.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import '../../utils/test_client.dart';
 
 Event _audioEvent(
@@ -71,7 +72,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/3 — терминальная причина (413/диск) '
         '→ false даже с плейсхолдером (анти-шторм)', () {
       final e = _audioEvent(room, eventId: 'car-terminal');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       UploadProgressTracker.instance
           .reportErrorKind(e.eventId, UploadErrorKind.terminal);
       expect(e.isUnresendableMissingMedia, isFalse);
@@ -80,7 +81,7 @@ void main() {
 
     test('транзиентная медиа с плейсхолдером (kind не записан) → true', () {
       final e = _audioEvent(room, eventId: 'car-ok');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       expect(canAutoResend(e), isTrue);
     });
 
@@ -90,7 +91,7 @@ void main() {
         eventId: 'car-sending',
         status: EventStatus.sending,
       );
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       expect(canAutoResend(e), isFalse);
     });
   });
@@ -112,7 +113,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/1 — error(SyncConnectionException)→'
         'finished досылает транзиентное автоматически', () {
       final e = _audioEvent(room, eventId: 't1');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -132,7 +133,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/2 — голый finished (без предыдущей '
         'connection-error) НЕ досылает', () {
       final e = _audioEvent(room, eventId: 't2');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -151,7 +152,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/5 — кап 1 авто-ретрай/событие/'
         'сессия: два возврата связи → один досыл', () {
       final e = _audioEvent(room, eventId: 't5');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -173,7 +174,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/6 — событие дважды в списке '
         'кандидатов за один возврат → один досыл (in-flight/cap guard)', () {
       final e = _audioEvent(room, eventId: 't6');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -191,7 +192,7 @@ void main() {
 
     test('debounce: серия error→finished за окно → один проход досыла', () {
       final e = _audioEvent(room, eventId: 't7');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -216,7 +217,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/8 — после dispose сервис НЕ реагирует '
         'на возврат связи (D-1: нет утечки подписки при reinitialize)', () {
       final e = _audioEvent(room, eventId: 't8');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -236,7 +237,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/9 — сбой getEventById одного '
         'кандидата НЕ рвёт досыл остальных (D-4)', () {
       final ok = _audioEvent(room, eventId: 't9-ok');
-      room.sendingFilePlaceholders[ok.eventId] = _audioFile();
+      room.pendingSendFiles[ok.eventId] = _audioFile();
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
@@ -262,7 +263,7 @@ void main() {
         'AC:RL-media-autoresend-on-reconnect/10 — ручной сброс terminal-kind '
         'разблокирует авто-ретрай (canAutoResend снова true)', () {
       final e = _audioEvent(room, eventId: 't10');
-      room.sendingFilePlaceholders[e.eventId] = _audioFile();
+      room.pendingSendFiles[e.eventId] = _audioFile();
       UploadProgressTracker.instance
           .reportErrorKind(e.eventId, UploadErrorKind.terminal);
       expect(canAutoResend(e), isFalse, reason: 'terminal блокирует');

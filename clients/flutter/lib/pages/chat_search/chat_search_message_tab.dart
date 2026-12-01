@@ -13,6 +13,7 @@ import 'package:liza/utils/protected_selection.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/avatar.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 class ChatSearchMessageTab extends StatelessWidget {
   final String searchQuery;
@@ -127,16 +128,15 @@ class _MessageSearchResultListTile extends StatelessWidget {
           decorationColor: theme.colorScheme.primary,
         ),
         onOpen: (url) => UrlLauncher(context, url.url).launchUrl(),
-        text: event
-            .calcLocalizedBodyFallback(
-              plaintextBody: !event.isForcedListArtifactBody,
-              removeMarkdown: !event.isForcedListArtifactBody,
-              // Иначе в результате поиска вместо текста видно служебное
-              // «> <@user> …» (тот же класс, что и в копировании).
-              hideReply: true,
-              MatrixLocals(L10n.of(context)),
-            )
-            .trim(),
+        text: lizaBodyWithSender(
+          event,
+          plaintextBody: !event.isForcedListArtifactBody,
+          removeMarkdown: !event.isForcedListArtifactBody,
+          // Иначе в результате поиска вместо текста видно служебное
+          // «> <@user> …» (тот же класс, что и в копировании).
+          hideReply: true,
+          MatrixLocals(L10n.of(context)),
+        ).trim(),
         maxLines: 7,
         overflow: TextOverflow.ellipsis,
       ),

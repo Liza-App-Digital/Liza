@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/account_manage_url.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/file_logger.dart';
 import 'package:liza/utils/file_selector.dart';
@@ -67,6 +68,13 @@ class Settings extends StatefulWidget {
 class SettingsController extends State<Settings> {
   Future<Profile>? profileFuture;
   bool profileUpdated = false;
+  String? accountManageUrl;
+
+  Future<void> _loadAccountManageUrl() async {
+    final url = await accountManageUrlOf(Matrix.of(context).client);
+    if (!mounted || url == accountManageUrl) return;
+    setState(() => accountManageUrl = url);
+  }
 
   void updateProfile() => setState(() {
     profileUpdated = true;
@@ -192,6 +200,9 @@ class SettingsController extends State<Settings> {
   void initState() {
     WidgetsBinding.instance.addPostFrameCallback((_) => checkBootstrap());
     WidgetsBinding.instance.addPostFrameCallback((_) => checkHandleGate());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _loadAccountManageUrl(),
+    );
 
     super.initState();
   }

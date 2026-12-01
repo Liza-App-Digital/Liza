@@ -21,6 +21,7 @@ import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_permissions.dart';
 import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
+import 'package:liza/utils/journey_screens.dart';
 import 'package:liza/utils/miniapp_start_path.dart';
 
 /// Точка входа для открытия MiniApp — через глобальный MiniAppManager
@@ -527,16 +528,22 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
   final Stopwatch _loadWatch = Stopwatch();
   bool _timedOut = false;
 
+  /// «Эталон» miniapp_open: попытка на каждый старт загрузки и «Повторить».
+  /// В отдельном окне ОС (свой движок) журнал не подключён — пишет только вкладка.
+  final MiniAppOpenJourney _journey = MiniAppOpenJourney();
+
   void _startLoadTimer() {
     _loadTimer?.cancel();
     _timedOut = false;
     _loadWatch
       ..reset()
       ..start();
+    _journey.start();
     _loadStage('start');
     _loadTimer = Timer(_loadTimeout, () {
       if (mounted && !_isReady && _isLoading) {
         _loadStage('timeout');
+        _journey.timedOut(_loadWatch.elapsedMilliseconds);
         setState(() {
           _isLoading = false;
           _hasError = true;
@@ -550,6 +557,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
   /// Этапы открытия в liza.log: start → init_data → webview_created →
   /// load_start → load_stop/ready. По разрывам видно, что именно долгое.
   void _loadStage(String stage) {
+    _journey.stage(stage);
     Logs().i(
       '[MiniApp:${widget.appId}] load $stage +${_loadWatch.elapsedMilliseconds}ms',
     );
@@ -559,6 +567,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
 
   @override
   void dispose() {
+    _journey.disposed(_loadWatch.elapsedMilliseconds);
     _stopFrameMessages?.call();
     _loadTimer?.cancel();
     _invalidateDocument();
@@ -646,6 +655,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
       // L10n читаем ЗДЕСЬ, а не в начале метода: _resolveUrl() зовётся из
       // initState синхронно, и dependOnInheritedWidgetOfExactType до конца
       // initState даёт assert. Этот блок исполняется уже после первого await.
+      _journey.failed(_loadWatch.elapsedMilliseconds);
       if (mounted) {
         setState(() {
           _hasError = true;
@@ -851,6 +861,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
           );
 
         case 'web_app_ready':
+          _journey.loaded(_loadWatch.elapsedMilliseconds);
           setState(() {
             _isReady = true;
             _isLoading = false;
@@ -1446,6 +1457,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
       // Канал нативного webview мог уже умереть (Windows: окно/WebView2
       // пересоздаётся) — reload тогда бросает MissingPluginException в никуда.
       _controller?.reload().catchError((Object _) {
+        _journey.failed(_loadWatch.elapsedMilliseconds);
         if (mounted) setState(() => _hasError = true);
       });
     }
@@ -1739,6 +1751,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
         // зависим ТОЛЬКО от web_app_ready (служебный кабинет/чужой app может не
         // вызвать ready() идеально, иначе спиннер крутится вечно).
         _loadStage('load_stop');
+        _journey.loaded(_loadWatch.elapsedMilliseconds);
         if (mounted && (_isLoading || _timedOut)) {
           // Страница доехала после ложного таймаута — снимаем ошибку.
           _loadTimer?.cancel();
@@ -1760,8 +1773,15 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
           }
         }
       },
+      onReceivedHttpError: (controller, request, response) {
+        final status = response.statusCode;
+        if (request.isForMainFrame == true && status != null) {
+          _journey.httpStatus(status);
+        }
+      },
       onReceivedError: (controller, request, error) {
         if (request.isForMainFrame == true && mounted) {
+          _journey.failed(_loadWatch.elapsedMilliseconds);
           // Настоящая ошибка перекрывает таймаут: иначе поздний load_stop
           // (Android/Windows шлют его после ошибки) снял бы её как «доехало».
           _loadTimer?.cancel();
@@ -1848,6 +1868,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
         return NavigationActionPolicy.CANCEL;
       },
       onWebContentProcessDidTerminate: (controller) {
+        _journey.failed(_loadWatch.elapsedMilliseconds);
         setState(() {
           _hasError = true;
           _isLoading = false;

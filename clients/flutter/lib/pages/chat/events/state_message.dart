@@ -9,6 +9,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/liza_request_room.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import '../../../config/app_config.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 class StateMessage extends StatelessWidget {
   final Event event;
@@ -63,7 +64,8 @@ class StateMessage extends StatelessWidget {
                         TextSpan(
                           children: [
                             TextSpan(
-                              text: event.calcLocalizedBodyFallback(
+                              text: lizaBodyWithSender(
+                                event,
                                 MatrixLocals(L10n.of(context)),
                               ),
                             ),

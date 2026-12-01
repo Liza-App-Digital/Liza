@@ -16,6 +16,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:liza/utils/size_string.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import 'matrix_file_extension.dart';
 
 /// Sanitizes a filename for iOS by replacing non-ASCII characters with a safe
@@ -565,13 +566,19 @@ extension LocalizedBody on Event {
     bool fromLocalStoreOnly = false,
     void Function(int)? onDownloadProgress,
   }) async {
-    // Заливка упала (`error`), а байты SDK оставил в `sendingFilePlaceholders`
-    // (`sendFileEvent` снимает их только на успехе). Сам SDK отдаёт их лишь при
-    // `isSending`, на `error` бросает «hasn't any attachment» — хотя файл вот он
-    // (#2080, найдено adversarial-verifier). Отдаём байты сами.
-    if (!getThumbnail && attachmentMxcUrl == null) {
-      final pending = room.sendingFilePlaceholders[eventId];
+    // Неотправленное (`sending`/`error`) и вложение без `url`: байты отдаём
+    // сами из реестра отправки / файлового кэша SDK (#2080 — упавшему SDK
+    // файл не отдавал). Неотправленное в SDK НЕ пускаем вовсе: matrix 8.1 при
+    // пропаже байтов в кэше зовёт `cancelSend()` прямо из
+    // `downloadAndDecryptAttachment` (даже с уже залитым `url` — сбой на
+    // PUT /send) — пузырь исчезал бы от одного рендера, а на Web кэша нет.
+    final unsent = !status.isSent;
+    if (unsent || (!getThumbnail && attachmentMxcUrl == null)) {
+      final pending = getThumbnail
+          ? await pendingSendThumbnail(this)
+          : await pendingSendFile(this);
       if (pending != null) return pending;
+      if (unsent) throw const PendingMediaBytesMissingException();
     }
     // Инструментовка диагностики (`[MediaDiag]`): оборачиваем эффективный
     // download-callback, чтобы на СБОЕ собрать поля для классификации причины.
@@ -889,13 +896,15 @@ extension LocalizedBody on Event {
     }
   }
 
-  bool get isAttachmentSmallEnough =>
-      infoMap['size'] is int &&
-      infoMap['size'] < room.client.database.maxFileSize;
+  bool get isAttachmentSmallEnough {
+    final size = infoMap['size'];
+    return size is int && size < room.client.database.maxFileSize;
+  }
 
-  bool get isThumbnailSmallEnough =>
-      thumbnailInfoMap['size'] is int &&
-      thumbnailInfoMap['size'] < room.client.database.maxFileSize;
+  bool get isThumbnailSmallEnough {
+    final size = thumbnailInfoMap['size'];
+    return size is int && size < room.client.database.maxFileSize;
+  }
 
   bool get showThumbnail =>
       [

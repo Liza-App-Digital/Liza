@@ -12,6 +12,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/pages/chat/events/audio_autoplay_service.dart';
+import 'package:liza/pages/chat/events/audio_play_journey.dart';
 import 'package:liza/pages/chat/events/media_caption.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/config/themes.dart';
@@ -19,6 +20,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/error_reporter.dart';
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/transcription_service.dart';
@@ -152,6 +154,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
                 IconButton(
                   onPressed: () {
                     matrix.audioAutoPlayService.detach();
+                    matrix.audioAutoPlayService.playJourney.cancel();
                     audioPlayer.pause();
                     audioPlayer.dispose();
                     matrix.voiceMessageEventId.value = matrix.audioPlayer =
@@ -170,6 +173,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
         return;
       }
       matrix.audioAutoPlayService.detach();
+      matrix.audioAutoPlayService.playJourney.cancel();
       audioPlayer.pause();
       audioPlayer.dispose();
       matrix.voiceMessageEventId.value = matrix.audioPlayer = null;
@@ -177,6 +181,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
   }
 
   void _onButtonTap() async {
+    final tapAtMs = Journey.clock();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scaffoldMessenger?.clearMaterialBanners();
     });
@@ -199,6 +204,8 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       if (currentPlayer.isAtEndPosition) {
         currentPlayer.seek(Duration.zero);
       } else if (currentPlayer.playing) {
+        // Пауза до первого звука — пользователь передумал, а не «нет звука».
+        matrix.audioAutoPlayService.playJourney.cancel();
         currentPlayer.pause();
       } else {
         currentPlayer.play();
@@ -217,15 +224,24 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
     if (matrix.audioAutoPlayService.isAdvancing) {
       await matrix.audioAutoPlayService.cancelAdvance();
     }
+    final attempt = matrix.audioAutoPlayService.playJourney.begin(
+      widget.event,
+      surface: 'bubble',
+      autoplayNext: false,
+      tapAtMs: tapAtMs,
+    );
     _setupInProgress = true;
     try {
-      await _downloadAndPlay();
+      await _downloadAndPlay(attempt);
     } finally {
       _setupInProgress = false;
+      // Любой выход без play() (размонтирован, перехвачен другим тапом, сон
+      // процесса) — отмена; ошибки уже закрыты как failed.
+      if (!attempt.watching) attempt.cancel();
     }
   }
 
-  Future<void> _downloadAndPlay() async {
+  Future<void> _downloadAndPlay(AudioPlayAttempt attempt) async {
     matrix.voiceMessageEventId.value = widget.event.eventId;
     // Дожидаемся остановки/диспоза предыдущего плеера: нативный darwin-плагин
     // just_audio держит per-player MethodChannel `...methods.<id>`, и наложение
@@ -244,6 +260,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
     MatrixFile? matrixFile;
 
     setState(() => status = AudioPlayerStatus.downloading);
+    final prepareWatch = Stopwatch()..start();
     try {
       // Скачивание+декрипт+CAF — общий с автозапуском путь
       // (`prepareAudioPlaybackFile`), чтобы ручной тап и авто-переход готовили
@@ -264,6 +281,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       );
       file = prepared.file;
       matrixFile = prepared.matrixFile;
+      attempt.prepared(prepareWatch.elapsedMilliseconds);
 
       if (!mounted) return;
       setState(() {
@@ -274,6 +292,13 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       // Сбой из-за сна процесса — не авария: без алёрта и без SnackBar
       // (всплыл бы при возврате), но пузырь в тапабельное состояние вернуть надо.
       final suspended = e is AudioPrepareSuspendedException;
+      if (!suspended) {
+        attempt.fail(
+          widget.event.isPendingMediaWithoutBytes
+              ? 'pending_media'
+              : audioPlayErrorKind(e),
+        );
+      }
       // Копия ещё не залита и байтов нет — это не сбой сети/плеера (#2080/#237).
       if (!suspended && !widget.event.isPendingMediaWithoutBytes) {
         Monitoring.reportAudioIssue(
@@ -326,6 +351,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       }
     } catch (e, s) {
       Logs().w('[MediaDiag] audio setSource failed', e, s);
+      attempt.fail('source_error');
       matrix.audioPlayer = null;
       await audioPlayer.dispose();
       Monitoring.reportAudioIssue(
@@ -366,10 +392,13 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
     // just_audio уходит в ветку, где `playCompleter` не завершается ВООБЩЕ, и
     // возвращённый Future висит вечно — тогда `finally` в `_onButtonTap` не
     // исполнялся бы и кнопка пузыря залипала бы навсегда.
+    final reporter = ErrorReporter(context, 'Unable to play audio message');
+    attempt.watch(audioPlayer.positionStream, player: audioPlayer);
     unawaited(
-      audioPlayer.play().onError(
-        ErrorReporter(context, 'Unable to play audio message').onErrorCallback,
-      ),
+      audioPlayer.play().onError((Object e, StackTrace s) {
+        attempt.fail('play_error');
+        reporter.onErrorCallback(e, s);
+      }),
     );
   }
 

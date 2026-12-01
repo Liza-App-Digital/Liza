@@ -112,7 +112,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                         isChannel: room.isChannel,
                         maxLevel: permissionThresholdMaxLevel(
                           key: entry.key,
-                          ownPowerLevel: room.ownPowerLevel,
+                          ownPowerLevel: room.ownPowerLevel.level,
                         ),
                         onChanged: (level) => controller.editPowerLevel(
                           context,
@@ -152,7 +152,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                           maxLevel: permissionThresholdMaxLevel(
                             key: key,
                             category: 'notifications',
-                            ownPowerLevel: room.ownPowerLevel,
+                            ownPowerLevel: room.ownPowerLevel.level,
                           ),
                           canEdit: room.canChangePowerLevel,
                           onChanged: (level) => controller.editPowerLevel(
@@ -186,7 +186,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                         maxLevel: permissionThresholdMaxLevel(
                           key: entry.key,
                           category: 'events',
-                          ownPowerLevel: room.ownPowerLevel,
+                          ownPowerLevel: room.ownPowerLevel.level,
                         ),
                         canEdit: room.canChangePowerLevel,
                         onChanged: (level) => controller.editPowerLevel(
@@ -230,7 +230,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                               maxLevel: permissionThresholdMaxLevel(
                                 key: key,
                                 category: 'events',
-                                ownPowerLevel: room.ownPowerLevel,
+                                ownPowerLevel: room.ownPowerLevel.level,
                               ),
                               canEdit: room.canChangePowerLevel,
                               onChanged: (level) => controller.editPowerLevel(

@@ -10,6 +10,7 @@ import 'package:matrix/matrix.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/media_qoe_outbox.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/push_contract_transport.dart';
@@ -26,19 +27,55 @@ String mediaQoeNet(List<ConnectivityResult> results) {
   return results.isEmpty ? 'unknown' : 'other';
 }
 
+/// Модель устройства для журнала. Только модель железа: на Windows у
+/// `device_info_plus` модели нет, а `computerName` — имя компьютера, которое
+/// люди называют по себе (ПДн), поэтому туда не смотрим.
+@visibleForTesting
+String mediaQoeModel(Map<String, dynamic> data) {
+  final model = data['model'] ?? data['modelName'];
+  return model is String ? model : '';
+}
+
 String _clip(String value, int max) {
   final clean = value.replaceAll(RegExp(r'[\x00-\x1f]'), ' ').trim();
   return clean.length <= max ? clean : clean.substring(0, max);
 }
 
 /// Устанавливает [MediaQoeOutbox] приёмником маяка и отправляет накопленное
-/// в liza-bot-api (`POST /liza/telemetry/v1/media`) — только на переднем
-/// плане, от имени первого аккаунта с доверенным хоумсервером.
+/// в liza-bot-api — только на переднем плане, от имени первого аккаунта с
+/// доверенным хоумсервером. Два экземпляра: [instance] — маяк видео
+/// (`/media`, schema 1), [journey] — журнал попыток «Эталона» (`/journey`,
+/// schema 2, свой файл очереди: шторм одного не вытесняет другой).
 class MediaQoeReporter {
-  MediaQoeReporter._();
-  static final MediaQoeReporter instance = MediaQoeReporter._();
+  MediaQoeReporter._({
+    required this.path,
+    required this.schema,
+    required this.fileName,
+    required this.install,
+  });
 
-  static const path = '/liza/telemetry/v1/media';
+  static final MediaQoeReporter instance = MediaQoeReporter._(
+    path: '/liza/telemetry/v1/media',
+    schema: 1,
+    fileName: 'media_qoe_outbox.json',
+    install: (sink) => MediaQoe.sink = sink,
+  );
+
+  static final MediaQoeReporter journey = MediaQoeReporter._(
+    path: '/liza/telemetry/v1/journey',
+    schema: 2,
+    fileName: 'etalon_journey_outbox.json',
+    install: (sink) => Journey.sink = sink,
+  );
+
+  final String path;
+  final int schema;
+  final String fileName;
+  final void Function(MediaQoeSink? sink) install;
+
+  /// Перепись устройства (только у [journey]): раз в сутки, см. [Journey.census].
+  Future<Map<String, Object>> Function()? census;
+  int _censusDay = -1;
 
   MediaQoeOutbox? _outbox;
   List<Client> Function()? _clients;
@@ -49,9 +86,11 @@ class MediaQoeReporter {
   void start({required List<Client> Function() clients}) {
     _clients = clients;
     if (_outbox != null) return;
-    final outbox = MediaQoeOutbox(store: mediaQoeDefaultStore());
+    final outbox = MediaQoeOutbox(
+      store: mediaQoeDefaultStore(fileName: fileName),
+    );
     _outbox = outbox;
-    MediaQoe.sink = _DrainingSink(outbox, _schedule);
+    install(_DrainingSink(outbox, _schedule));
     unawaited(_init(outbox));
   }
 
@@ -86,8 +125,7 @@ class MediaQoeReporter {
         os =
             '${data['systemName'] ?? data['osRelease'] ?? data['productName'] ?? ''} '
             '${data['systemVersion'] ?? (data['version'] is Map ? (data['version'] as Map)['release'] : null) ?? data['osVersion'] ?? data['displayVersion'] ?? ''}';
-        model =
-            '${data['model'] ?? data['modelName'] ?? data['computerName'] ?? ''}';
+        model = mediaQoeModel(data);
       }
     } catch (_) {}
     final build = package.buildNumber;
@@ -103,6 +141,17 @@ class MediaQoeReporter {
   /// Смена жизненного цикла: на переднем плане досылаем накопленное.
   void lifecycleChanged(AppLifecycleState? state) {
     if (state == AppLifecycleState.resumed) _schedule();
+  }
+
+  Future<void> _maybeCensus() async {
+    final collect = census;
+    if (collect == null) return;
+    final day = DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+    if (day == _censusDay) return;
+    _censusDay = day;
+    try {
+      Journey.record('census', 'ok', await collect());
+    } catch (_) {}
   }
 
   void _schedule() {
@@ -122,7 +171,10 @@ class MediaQoeReporter {
     final client = _client;
     final account = _account();
     if (outbox == null || client == null || account == null) return;
-    if (!_foreground() || outbox.pending == 0) return;
+    if (!_foreground()) return;
+    // Перепись ставится в ту же последовательную очередь outbox до drain —
+    // pending здесь ещё 0, поэтому без раннего выхода по нему.
+    await _maybeCensus();
     final hs = account.homeserver!;
     final url = Uri.parse(
       '${AppConfig.lizaBotApiBaseForHomeserver(hs.host)}$path',
@@ -138,7 +190,11 @@ class MediaQoeReporter {
                 'X-Liza-Homeserver': hs.origin,
                 'Content-Type': 'application/json',
               },
-              body: jsonEncode({'schema': 1, 'client': info, 'events': events}),
+              body: jsonEncode({
+                'schema': schema,
+                'client': info,
+                'events': events,
+              }),
             )
             .timeout(const Duration(seconds: 15));
       } catch (_) {
@@ -147,6 +203,9 @@ class MediaQoeReporter {
       return response.statusCode;
     }, canSend: _foreground);
   }
+
+  /// Этот ли клиент — тот, от чьего имени уходит журнал.
+  bool reportsFor(Client client) => identical(_account(), client);
 
   Client? _account() {
     for (final c in _clients?.call() ?? const <Client>[]) {
@@ -166,7 +225,8 @@ class MediaQoeReporter {
     _net = null;
     _outbox = null;
     _client = null;
-    MediaQoe.sink = null;
+    _censusDay = -1;
+    install(null);
   }
 }
 

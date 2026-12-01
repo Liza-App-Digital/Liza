@@ -5,6 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+# Кэш SQLCipher для build hook sqlite3 3.x — ДО подъёма сима: хук качает бинарь с GitHub
+# без таймаута, при сбое CDN `flutter test` висит молча (RL-matrix-sdk-upgrade, AC-18.7).
+scripts/sdk-upgrade/seed-sqlcipher-cache.sh ios
+
 SIM_NAME="${LIZA_E2E_SIM_NAME:-LizaE2E}"
 
 find_udid() {

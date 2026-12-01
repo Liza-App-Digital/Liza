@@ -19,7 +19,6 @@ list(APPEND FLUTTER_PLUGIN_LIST
   record_linux
   screen_retriever_linux
   sentry_flutter
-  sqlcipher_flutter_libs
   url_launcher_linux
   volume_controller
   webcrypto

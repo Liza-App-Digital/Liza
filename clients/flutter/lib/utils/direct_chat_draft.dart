@@ -85,7 +85,8 @@ Room? findLiveDirectChat(
     final own = r.getState(EventTypes.RoomMember, client.userID!);
     final invitedAsDirect =
         own?.content['is_direct'] == true ||
-        (own is MatrixEvent && own.prevContent?['is_direct'] == true);
+        // matrix 13.0: prev_content живёт в `unsigned`, геттер есть только у Event.
+        (own is Event && own.prevContent?['is_direct'] == true);
     final isDm =
         r.directChatMatrixID == partner ||
         (invitedAsDirect &&

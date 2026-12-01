@@ -5,7 +5,6 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
-// ignore: depend_on_referenced_packages
 import 'package:vodozemac/vodozemac.dart';
 import 'package:matrix/encryption/utils/base64_unpadded.dart';
 import 'package:liza/utils/foreground_witness.dart';

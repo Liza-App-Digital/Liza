@@ -106,10 +106,10 @@ Future<void> emitPendingAttachment(Room room, SyncUpdate update) =>
 /// Снимает пре-эмитнутое событие, если подготовка не дошла до `sendFileEvent`.
 ///
 /// **Только `cancelSend()`, НИКОГДА не перевод в `EventStatus.error`.** Событие
-/// в статусе error, у которого нет байтов в `room.sendingFilePlaceholders`,
+/// в статусе error, у которого нет байтов в `room.pendingSendFiles`,
 /// попадает под `isUnresendableMissingMedia` → тост «файл больше недоступен»,
 /// мёртвая кнопка повтора, и невидимость для `FailedSendRetryService` (тот
-/// итерирует именно `sendingFilePlaceholders.keys`). Это ровно LABA-2239 и
+/// итерирует именно `pendingSendFiles.keys`). Это ровно LABA-2239 и
 /// страж `RL-resend-missing-media-guard`. Error-статус законен только с того
 /// момента, когда байтами владеет сам `sendFileEvent`.
 Future<void> withdrawPendingAttachment(Room room, String txid) async {
@@ -121,4 +121,158 @@ Future<void> withdrawPendingAttachment(Room room, String txid) async {
     // Событие могли уже снять (крестик на бабле — тоже fire-and-forget).
     Logs().w('Не удалось снять pending-вложение $txid', e, s);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Байты отправки по txid (замена `Room.sendingFilePlaceholders` из matrix 4.1)
+// ---------------------------------------------------------------------------
+//
+// matrix 7.0 убрал in-memory `sendingFilePlaceholders`/`sendingFileThumbnails`:
+// `sendFileEvent` пишет байты в файловый кэш БД (`cache://file/<txid>`,
+// `cache://thumbnail/<txid>`). Этот кэш нам не заменяет словарь по трём
+// причинам:
+// 1. Он асинхронный, а решения «есть ли что досылать» принимаются синхронно
+//    в build (↻ на пузыре, [isUnresendableMissingMedia]).
+// 2. Без `fileStorageLocation` (весь Web, тестовая БД) `storeFile` — no-op:
+//    байты упавшей заливки терялись бы сразу, и ↻ был бы невозможен.
+// 3. `Event.sendAgain` и `downloadAndDecryptAttachment` у неотправленного
+//    события без байтов в кэше зовут `cancelSend()` — сообщение исчезает
+//    (ровно LABA-2239). Поэтому повтор идёт через [resendPendingFile], а
+//    превью — через [pendingSendFile]/[pendingSendThumbnail], без SDK.
+// Время жизни — как у прежнего поля `Room`: Expando на объекте комнаты.
+
+final _pendingFiles = Expando<Map<String, MatrixFile>>('pendingSendFiles');
+final _pendingThumbnails = Expando<Map<String, MatrixImageFile>>(
+  'pendingSendThumbnails',
+);
+
+Uri _cacheUri(String host, String txid) =>
+    Uri(scheme: 'cache', host: host, path: txid);
+
+extension PendingSendBytes on Room {
+  /// Байты отправляемых файлов по txid: живут с начала отправки и после её
+  /// сбоя (для ↻), снимаются после ответа сервера и при отмене.
+  Map<String, MatrixFile> get pendingSendFiles => _pendingFiles[this] ??= {};
+
+  /// Превью отправляемых файлов по txid (постер видео, уменьшенное фото).
+  Map<String, MatrixImageFile> get pendingSendThumbnails =>
+      _pendingThumbnails[this] ??= {};
+}
+
+/// Байты неотправленного [event] без побочных эффектов SDK: сначала память,
+/// затем файловый кэш SDK (на native он переживает перезапуск). null — байтов
+/// нет нигде; в отличие от SDK, событие при этом НЕ удаляется.
+Future<MatrixFile?> pendingSendFile(Event event) async {
+  final inMemory = event.room.pendingSendFiles[event.eventId];
+  if (inMemory != null) return inMemory;
+  final txid = event.transactionId ?? event.eventId;
+  final bytes = await event.room.client.database.getFile(
+    _cacheUri('file', txid),
+  );
+  if (bytes == null) return null;
+  return MatrixFile(
+    bytes: bytes,
+    name: event.content.tryGet<String>('filename') ?? event.body,
+    mimeType: event.attachmentMimetype,
+  );
+}
+
+/// Превью неотправленного [event]: память, затем файловый кэш SDK.
+Future<MatrixImageFile?> pendingSendThumbnail(Event event) async {
+  final inMemory = event.room.pendingSendThumbnails[event.eventId];
+  if (inMemory != null) return inMemory;
+  final txid = event.transactionId ?? event.eventId;
+  final bytes = await event.room.client.database.getFile(
+    _cacheUri('thumbnail', txid),
+  );
+  if (bytes == null) return null;
+  return MatrixImageFile(
+    bytes: bytes,
+    name: event.content.tryGet<String>('filename') ?? event.body,
+    mimeType: event.thumbnailMimetype,
+  );
+}
+
+/// Освободить байты отправки [txid]: память и файловый кэш SDK (после отмены
+/// они висели бы до перезапуска, а на диске — до 30 дней).
+Future<void> dropPendingSendBytes(Room room, String txid) async {
+  room.pendingSendFiles.remove(txid);
+  room.pendingSendThumbnails.remove(txid);
+  final db = room.client.database;
+  try {
+    await db.deleteFile(_cacheUri('file', txid));
+    await db.deleteFile(_cacheUri('thumbnail', txid));
+  } catch (e) {
+    Logs().v('[pending-send] не удалось удалить кэш $txid: ${e.runtimeType}');
+  }
+}
+
+/// `Room.sendFileEvent` с байтами в [PendingSendBytes] — так, как это делал
+/// SDK 4.1: кладёт байты ДО отправки (пузырь показывает превью сразу, в т.ч.
+/// офлайн), снимает после ответа (успех или `null`), оставляет при исключении
+/// (↻ и авто-досыл находят файл). На `null` вызывающий сам решает, вернуть ли
+/// байты (LABA-2239) — с учётом отмены (LABA-2622).
+Future<String?> sendFileEventWithPendingBytes(
+  Room room,
+  MatrixFile file, {
+  required String txid,
+  Event? inReplyTo,
+  String? editEventId,
+  int? shrinkImageMaxDimension,
+  MatrixImageFile? thumbnail,
+  Map<String, dynamic>? extraContent,
+  String? threadRootEventId,
+  String? threadLastEventId,
+}) async {
+  room.pendingSendFiles[txid] = file;
+  if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  final eventId = await room.sendFileEvent(
+    file,
+    txid: txid,
+    inReplyTo: inReplyTo,
+    editEventId: editEventId,
+    shrinkImageMaxDimension: shrinkImageMaxDimension,
+    thumbnail: thumbnail,
+    extraContent: extraContent,
+    threadRootEventId: threadRootEventId,
+    threadLastEventId: threadLastEventId,
+  );
+  room.pendingSendFiles.remove(txid);
+  room.pendingSendThumbnails.remove(txid);
+  return eventId;
+}
+
+/// Повтор упавшей отправки [event]. Файл — из [PendingSendBytes] через
+/// [sendFileEventWithPendingBytes] (зеркало `Event.sendAgain` SDK, но без
+/// чтения файлового кэша: на Web его нет, а без байтов `sendAgain` удаляет
+/// сообщение). Не-файловые события и файл без байтов в памяти — штатный
+/// `sendAgain` (вызывающий обязан заранее отсечь [isUnresendableMissingMedia]).
+Future<String?> resendPendingFile(Event event) async {
+  final room = event.room;
+  final file = room.pendingSendFiles[event.eventId];
+  if (file == null || !event.status.isError) return event.sendAgain();
+  final unsigned = event.unsigned ?? const <String, Object?>{};
+  final inReplyToId = unsigned.tryGet<String>('in_reply_to');
+  final inReplyTo = inReplyToId == null
+      ? null
+      : await room.getEventById(inReplyToId);
+  return sendFileEventWithPendingBytes(
+    room,
+    file,
+    txid: event.transactionId ?? event.eventId,
+    thumbnail: room.pendingSendThumbnails[event.eventId],
+    inReplyTo: inReplyTo,
+    editEventId: unsigned.tryGet<String>('edit_event_id'),
+    shrinkImageMaxDimension: unsigned.tryGet<int>('shrink_image_max_dimension'),
+    extraContent: unsigned.tryGetMap<String, dynamic>('extra_content'),
+  );
+}
+
+/// Байтов неотправленного вложения нет ни в памяти, ни в файловом кэше SDK
+/// (перезапуск приложения, Web). Пузырь остаётся; показать/открыть нечего.
+class PendingMediaBytesMissingException implements Exception {
+  const PendingMediaBytesMissingException();
+
+  @override
+  String toString() => 'PendingMediaBytesMissingException';
 }

@@ -18,6 +18,7 @@ import 'package:liza/widgets/mini_app_open_pill.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/forced_list_artifact.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/news_audience.dart';
@@ -445,7 +446,8 @@ class ChatListItem extends StatelessWidget {
                               '${lastEvent?.eventId}_${lastEvent?.type}_${lastEvent?.redacted}',
                             ),
                             future: needLastEventSender
-                                ? lastEvent.calcLocalizedBody(
+                                ? lizaBodyWithSenderFetched(
+                                    lastEvent,
                                     MatrixLocals(L10n.of(context)),
                                     hideReply: true,
                                     hideEdit: true,
@@ -459,18 +461,22 @@ class ChatListItem extends StatelessWidget {
                                             lastEvent.senderId),
                                   )
                                 : null,
-                            initialData: lastEvent?.calcLocalizedBodyFallback(
-                              MatrixLocals(L10n.of(context)),
-                              hideReply: true,
-                              hideEdit: true,
-                              plaintextBody:
-                                  !lastEvent.isForcedListArtifactBody,
-                              removeMarkdown:
-                                  !lastEvent.isForcedListArtifactBody,
-                              withSenderNamePrefix:
-                                  (!isDirectChat ||
-                                  directChatMatrixId != lastEvent.senderId),
-                            ),
+                            initialData: lastEvent == null
+                                ? null
+                                : lizaBodyWithSender(
+                                    lastEvent,
+                                    MatrixLocals(L10n.of(context)),
+                                    hideReply: true,
+                                    hideEdit: true,
+                                    plaintextBody:
+                                        !lastEvent.isForcedListArtifactBody,
+                                    removeMarkdown:
+                                        !lastEvent.isForcedListArtifactBody,
+                                    withSenderNamePrefix:
+                                        (!isDirectChat ||
+                                        directChatMatrixId !=
+                                            lastEvent.senderId),
+                                  ),
                             builder: (context, snapshot) => Text(
                               room.membership == Membership.invite
                                   ? room

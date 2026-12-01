@@ -4,6 +4,8 @@ import 'package:matrix/encryption/utils/key_verification.dart';
 import 'package:matrix/matrix.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:liza/utils/liza_client.dart';
+
 Future<Client> prepareTestClient({
   bool loggedIn = false,
   Uri? homeserver,
@@ -17,10 +19,11 @@ Future<Client> prepareTestClient({
   // Мультиаккаунт-тесты: клиенты на РАЗНЫХ хоумсерверах (FakeMatrixApi отвечает
   // 404 неизвестному origin).
   api.servers.add(homeserver.origin);
-  final client = Client(
+  // Как в client_manager.dart: прод живёт на LizaClient (статус HTTP на
+  // MatrixException, soft logout, правила упоминаний), голый Client их не видит.
+  final client = LizaClient(
     clientName,
-    httpClient: api
-      ..api['GET']!['/.well-known/matrix/client'] = (req) => {},
+    httpClient: api..api['GET']!['/.well-known/matrix/client'] = (req) => {},
     verificationMethods: {
       KeyVerificationMethod.numbers,
       KeyVerificationMethod.emoji,

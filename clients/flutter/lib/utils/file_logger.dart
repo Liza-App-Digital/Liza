@@ -29,6 +29,7 @@ class FileLogger {
 
   File? _logFile;
   File? _oldLogFile;
+
   /// Mirror in user-visible documents directory so testers can retrieve
   /// the log from the Files app even when the UI is broken.
   File? _docsLogFile;
@@ -205,6 +206,44 @@ class FileLogger {
     return parts.join('\n');
   }
 
+  /// Хвост журнала не длиннее [maxBytes] байт: конец `liza.log`, а если он
+  /// короче — добор концом `liza.old.log`. Читаем только хвост через
+  /// [RandomAccessFile] (файл до 5 МБ, весь в память не тянем) и режем по
+  /// границе строки, чтобы не начать с середины UTF-8 или стектрейса.
+  Future<String> tailText(int maxBytes) async {
+    final current = _logFile;
+    if (!_initialized || current == null || maxBytes <= 0) return '';
+    _drainBuffer();
+    final tail = await _tailBytes(current, maxBytes);
+    var bytes = tail.bytes;
+    var cut = tail.cut;
+    final old = _oldLogFile;
+    if (bytes.length < maxBytes && old != null) {
+      final head = await _tailBytes(old, maxBytes - bytes.length);
+      if (head.bytes.isNotEmpty) {
+        bytes = [...head.bytes, 10, ...bytes];
+        cut = head.cut;
+      }
+    }
+    return logTailText(bytes, cut: cut);
+  }
+
+  static Future<({List<int> bytes, bool cut})> _tailBytes(
+    File file,
+    int maxBytes,
+  ) async {
+    if (!await file.exists()) return (bytes: const <int>[], cut: false);
+    final raf = await file.open();
+    try {
+      final length = await raf.length();
+      final start = length > maxBytes ? length - maxBytes : 0;
+      await raf.setPosition(start);
+      return (bytes: await raf.read(length - start), cut: start > 0);
+    } finally {
+      await raf.close();
+    }
+  }
+
   // Консервативно ниже потолка Binder-транзакции (~1 МБ): больший ClipData
   // на Android роняет приложение через TransactionTooLargeException.
   static const int _clipboardSafeBytes = 256 * 1024;
@@ -254,4 +293,16 @@ class FileLogger {
     }
     return size;
   }
+}
+
+/// Байты хвоста → текст. Обрезанный спереди хвост начинается с первой целой
+/// строки: первая строка почти наверняка разорвана посередине.
+@visibleForTesting
+String logTailText(List<int> bytes, {required bool cut}) {
+  var from = 0;
+  if (cut) {
+    final nl = bytes.indexOf(10);
+    from = nl == -1 ? bytes.length : nl + 1;
+  }
+  return utf8.decode(bytes.sublist(from), allowMalformed: true);
 }

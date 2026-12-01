@@ -1639,6 +1639,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "inviteResultUnknown": "The server did not answer in time. The invitation may still have been sent — check the member list before trying again.",
+  "@inviteResultUnknown": {
+    "type": "String",
+    "placeholders": {}
+  },
   "dnsResolutionFailed": "DNS lookup failed — try a different network.",
   "@dnsResolutionFailed": {
     "type": "String",
@@ -2378,6 +2383,15 @@
   },
   "startedACall": "{senderName} started a call",
   "@startedACall": {
+    "type": "String",
+    "placeholders": {
+      "senderName": {
+        "type": "String"
+      }
+    }
+  },
+  "incomingCallFrom": "Incoming call from {senderName}",
+  "@incomingCallFrom": {
     "type": "String",
     "placeholders": {
       "senderName": {
@@ -3397,6 +3411,10 @@
   "@sendTypingNotificationsDescription": {},
   "sendReadReceiptsDescription": "Other participants in a chat can see when you have read a message.",
   "@sendReadReceiptsDescription": {},
+  "sendLogsOnRequest": "Send diagnostic log on support request",
+  "@sendLogsOnRequest": {},
+  "sendLogsOnRequestDescription": "When Liza support requests it, the app sends the latest part of its technical log from this device. Passwords, keys, message texts, phone numbers and emails are removed before sending.",
+  "@sendLogsOnRequestDescription": {},
   "formattedMessages": "Formatted messages",
   "@formattedMessages": {},
   "formattedMessagesDescription": "Display rich message content like bold text using markdown.",
@@ -3691,6 +3709,22 @@
   "@settingsIntegrationsDisconnect": {},
   "settingsMcpTitle": "MCP connections",
   "@settingsMcpTitle": {},
+  "skillKeyTitle": "Access key",
+  "@skillKeyTitle": {},
+  "skillKeyHint": "Paste the key",
+  "@skillKeyHint": {},
+  "skillKeySave": "Save",
+  "@skillKeySave": {},
+  "skillKeyFailed": "Could not send the key. Try again.",
+  "@skillKeyFailed": {},
+  "skillKeyHelp": "Where to get the key",
+  "@skillKeyHelp": {},
+  "skillKeySent": "Key sent. Repeat the request.",
+  "@skillKeySent": {},
+  "skillKeyPrivacy": "The key goes to Liza and is removed from history.",
+  "@skillKeyPrivacy": {},
+  "taskOpenChat": "Open chat",
+  "@taskOpenChat": {},
   "settingsMcpAddShort": "Add MCP",
   "@settingsMcpAddShort": {},
   "settingsMcpIntro": "Extend what Liza can do — connect external services to your AI assistant.",

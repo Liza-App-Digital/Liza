@@ -55,17 +55,9 @@ void main() {
     return Room(
       id: '!room:example.invalid',
       client: client,
-      roomAccountData: {
-        LatestReceiptState.eventType: BasicEvent(
-          type: LatestReceiptState.eventType,
-          content: {
-            'global': {
-              'others': receiptOthers,
-              if (myReceipt != null) 'latest': myReceipt,
-            },
-          },
-        ),
-      },
+      receiptState: LatestReceiptState.fromJson({
+        'global': {'others': receiptOthers, 'latest': ?myReceipt},
+      }),
     );
   }
 

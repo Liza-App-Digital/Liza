@@ -15,6 +15,7 @@ import 'package:liza/utils/miniapp_member_block.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/pages/chat_details/participant_list_item.dart';
 import 'package:liza/pages/chat_details/invite_link_dialog.dart';
+import 'package:liza/utils/call_link.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/stories/active_stories_provider.dart';
@@ -64,7 +65,7 @@ class ChatDetailsView extends StatelessWidget {
         // фильтра экрана «Все участники» — фильтруем единым visibleParticipants.
         final allParticipants = room.getParticipants();
         var members = room.visibleParticipants(allParticipants).toList()
-          ..sort((b, a) => a.powerLevel.compareTo(b.powerLevel));
+          ..sort((b, a) => a.powerLevel.level.compareTo(b.powerLevel.level));
         members = members.take(10).toList();
         // Вычитаем только реально состоящих скрытых (stale hidden id после kick
         // не должен занижать счётчик — см. chat_members_view).
@@ -94,7 +95,7 @@ class ChatDetailsView extends StatelessWidget {
             ?.content;
         final inviteThreshold =
             (powerLevelsContent?.tryGet<int>('invite')) ?? 50;
-        final canManageInviteLink = room.ownPowerLevel >= inviteThreshold;
+        final canManageInviteLink = room.ownPowerLevel.level >= inviteThreshold;
         // В пространстве компании оба входа приглашения видны всем; без права
         // invite тап показывает плашку (задача 13, ensureCanInviteToSpace).
         final companySpace = isOwnCompanySpace(
@@ -107,11 +108,12 @@ class ChatDetailsView extends StatelessWidget {
         // чата-магазина (mini App): управление блокировками по порогу ban.
         final banThreshold = (powerLevelsContent?.tryGet<int>('ban')) ?? 50;
         final canManageStoreBlocks =
-            isMiniAppStoreRoom(room) && room.ownPowerLevel >= banThreshold;
+            isMiniAppStoreRoom(room) &&
+            room.ownPowerLevel.level >= banThreshold;
         // Гости канала (без PL владельца) не должны видеть настройки, которые
         // им всё равно не дадут применить. Обычных чатов гейт не касается.
         final canEditChannelSettings =
-            !room.isChannel || room.ownPowerLevel >= adminPowerLevel;
+            !room.isChannel || room.ownPowerLevel.level >= adminPowerLevel;
         return Scaffold(
           appBar: AppBar(
             leading:
@@ -522,7 +524,7 @@ class ChatDetailsView extends StatelessWidget {
                               onTap: controller.openDiscussionAction,
                             ),
                           if (room.isChannel &&
-                              room.ownPowerLevel >= adminPowerLevel)
+                              room.ownPowerLevel.level >= adminPowerLevel)
                             ListTile(
                               leading: CircleAvatar(
                                 backgroundColor: room.hasComments
@@ -546,7 +548,7 @@ class ChatDetailsView extends StatelessWidget {
                                   : controller.enableChannelComments,
                             ),
                           if (room.isChannel &&
-                              room.ownPowerLevel >= adminPowerLevel)
+                              room.ownPowerLevel.level >= adminPowerLevel)
                             ListTile(
                               leading: CircleAvatar(
                                 backgroundColor:
@@ -693,10 +695,8 @@ class _CallLinkSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final callUrl =
-        room.getState(ChatDetailsController.callLinkEventType)?.content['url']
-            as String?;
-    final hasCallLink = callUrl != null && callUrl.isNotEmpty;
+    final callUrl = CallLink.urlOf(room);
+    final hasCallLink = callUrl != null;
     final canEdit = room.canChangeStateEvent(
       ChatDetailsController.callLinkEventType,
     );
@@ -736,17 +736,7 @@ class _CallLinkSection extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16.0),
           child: hasCallLink
-              ? InkWell(
-                  onTap: () => UrlLauncher(context, callUrl).launchUrl(),
-                  child: Text(
-                    callUrl,
-                    style: const TextStyle(
-                      color: Colors.blueAccent,
-                      decoration: TextDecoration.underline,
-                      decorationColor: Colors.blueAccent,
-                    ),
-                  ),
-                )
+              ? CallLinkRow(url: callUrl)
               : Text(
                   L10n.of(context).noCallLinkYet,
                   style: TextStyle(
@@ -757,6 +747,44 @@ class _CallLinkSection extends StatelessWidget {
                 ),
         ),
         const SizedBox(height: 16),
+      ],
+    );
+  }
+}
+
+/// Строка «Ссылки на созвон»: тап по тексту открывает встречу, иконка рядом
+/// копирует URL. Копирование видно всем участникам, а не только редактору:
+/// на телефоне тап уводит в приложение встречи и скопировать было нечем
+/// (Новокшонов, 27.11). Иконка не в заголовке — там edit/delete, и delete
+/// без подтверждения не должен соседствовать с copy.
+class CallLinkRow extends StatelessWidget {
+  final String url;
+
+  const CallLinkRow({super.key, required this.url});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        IconButton(
+          icon: const Icon(Icons.copy_outlined),
+          tooltip: L10n.of(context).copyLink,
+          // copyOnly: без него на телефоне откроется share-лист, а не буфер.
+          onPressed: () => LizaShare.share(url, context, copyOnly: true),
+        ),
+        Expanded(
+          child: InkWell(
+            onTap: () => UrlLauncher(context, url).launchUrl(),
+            child: Text(
+              url,
+              style: const TextStyle(
+                color: Colors.blueAccent,
+                decoration: TextDecoration.underline,
+                decorationColor: Colors.blueAccent,
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -777,15 +805,12 @@ class _CallLinkSectionWrapper extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final section = _CallLinkSection(room: room, controller: controller);
-    // Check if section would render anything
-    final callUrl =
-        room.getState(ChatDetailsController.callLinkEventType)?.content['url']
-            as String?;
-    final hasCallLink = callUrl != null && callUrl.isNotEmpty;
     final canEdit = room.canChangeStateEvent(
       ChatDetailsController.callLinkEventType,
     );
-    if (!hasCallLink && !canEdit) return const SizedBox.shrink();
+    if (CallLink.urlOf(room) == null && !canEdit) {
+      return const SizedBox.shrink();
+    }
     return Column(
       children: [
         Divider(color: theme.dividerColor),

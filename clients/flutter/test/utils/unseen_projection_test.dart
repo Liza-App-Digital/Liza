@@ -554,15 +554,12 @@ Room faultRoom(Client client, String id, {int count = 0}) {
     content: {'body': 'preview', 'msgtype': 'm.text'},
     room: room,
   );
-  room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-    type: LatestReceiptState.eventType,
-    content: {
-      'global': {
-        'private': {'e': r'$receipt', 'ts': 1000},
-        'latest': {'e': r'$receipt', 'ts': 1000},
-      },
+  room.receiptState = LatestReceiptState.fromJson({
+    'global': {
+      'private': {'e': r'$receipt', 'ts': 1000},
+      'latest': {'e': r'$receipt', 'ts': 1000},
     },
-  );
+  });
   client.rooms.add(room);
   return room;
 }
@@ -927,15 +924,12 @@ void resourceTests() {
           async.flushMicrotasks();
           switch (change) {
             case 'receipt':
-              room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-                type: LatestReceiptState.eventType,
-                content: {
-                  'global': {
-                    'private': {'e': r'$new', 'ts': 1},
-                    'latest': {'e': r'$new', 'ts': 1},
-                  },
+              room.receiptState = LatestReceiptState.fromJson({
+                'global': {
+                  'private': {'e': r'$new', 'ts': 1},
+                  'latest': {'e': r'$new', 'ts': 1},
                 },
-              );
+              });
             case 'preview':
               room.lastEvent = Event(
                 eventId: r'$new',

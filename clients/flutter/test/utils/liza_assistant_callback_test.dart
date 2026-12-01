@@ -123,7 +123,13 @@ void main() {
       mxid: button['mxid'] as String,
       callback: button['callback'] as String?,
       body: button['text'] as String,
-    ).then((_) => done = true, onError: (Object e) => error = e);
+    ).then(
+      (_) => done = true,
+      onError: (Object e) {
+        error = e;
+        return false;
+      },
+    );
     // Пауза showFutureLoadingDialog, диалог и БД клиента (sqflite) — реальное
     // время вперемешку с кадрами.
     for (var i = 0; i < 40 && !done && error == null; i++) {

@@ -19,7 +19,6 @@ import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/interactive_bot_composer.dart';
-import 'package:liza/widgets/interactive_bot_menu.dart';
 import '../../config/themes.dart';
 import 'chat.dart';
 import 'input_bar.dart';
@@ -28,34 +27,6 @@ class ChatInputRow extends StatelessWidget {
   final ChatController controller;
 
   const ChatInputRow(this.controller, {super.key});
-
-  Future<void> _openSupportMenu(BuildContext context) async {
-    // Навигация не отправляет и не очищает текущий draft/reply/edit.
-    final room = controller.room;
-    final client = room.client;
-    final token = client.accessToken;
-    final userId = client.userID;
-    final homeserver = client.homeserver;
-    final deviceId = client.deviceID;
-    try {
-      final eventId = await room.sendTextEvent('/menu', parseCommands: false);
-      if (eventId != null) return;
-    } catch (_) {
-      // SDK либо возвращает null, либо бросает (например, M_FORBIDDEN).
-    }
-    if (!context.mounted ||
-        !identical(controller.room, room) ||
-        !identical(controller.room.client, client) ||
-        client.accessToken != token ||
-        client.userID != userId ||
-        client.homeserver != homeserver ||
-        client.deviceID != deviceId) {
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(L10n.of(context).oopsSomethingWentWrong)),
-    );
-  }
 
   Future<void> _openMiniApp(BuildContext context, MiniAppLaunch launch) async {
     await MiniAppWebView.open(
@@ -73,8 +44,6 @@ class ChatInputRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final hasSupportMenu =
-        isSupportBotDm(controller.room) || isSupportHubRoom(controller.room);
 
     const height = 48.0;
 
@@ -227,65 +196,6 @@ class ChatInputRow extends StatelessWidget {
                             ),
                             child: Text(L10n.of(context).chatInputOpen),
                           ),
-                        ),
-                      // Кнопка-меню BotFather: пока не набран текст, слева от поля
-                      // ввода — «☰ Меню», по тапу шлём боту «/menu» → в диалог приходит
-                      // стартовая карточка приветствия (LABA-2195, фидбек Дениса:
-                      // «Меню» должно вызывать главное меню, а не окно-панель). Тот же
-                      // паттерн, что у кнопки «Меню» службы поддержки ниже. Прячется,
-                      // когда начали печатать (как сворачивается «плюс»).
-                      if (controller.sendController.text.isEmpty &&
-                          isBotFatherRoom(controller.room))
-                        SizedBox(
-                          height: height,
-                          child: TextButton.icon(
-                            onPressed: () => controller.room.sendTextEvent(
-                              '/menu',
-                              parseCommands: false,
-                            ),
-                            style: TextButton.styleFrom(
-                              foregroundColor: theme.colorScheme.primary,
-                              backgroundColor: theme.colorScheme.primary
-                                  .withValues(alpha: 0.12),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                              ),
-                            ),
-                            icon: const Icon(Icons.menu, size: 20),
-                            label: Text(L10n.of(context).chatInputMenu),
-                          ),
-                        ),
-                      // Меню поддержки в доверенном DM и общем support hub.
-                      // Карточку действий присылает бот в ответ на literal /menu.
-                      if (controller.sendController.text.isEmpty &&
-                          hasSupportMenu)
-                        SizedBox(
-                          height: height,
-                          child: TextButton.icon(
-                            onPressed: () => _openSupportMenu(context),
-                            style: TextButton.styleFrom(
-                              foregroundColor: theme.colorScheme.primary,
-                              backgroundColor: theme.colorScheme.primary
-                                  .withValues(alpha: 0.12),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                              ),
-                            ),
-                            icon: const Icon(Icons.menu, size: 20),
-                            label: Text(L10n.of(context).chatInputMenu),
-                          ),
-                        ),
-                      // Меню команд бота (setMyCommands): в DM с ботом, у которого
-                      // есть команды. У BotFather и службы поддержки своя «Меню».
-                      if (controller.sendController.text.isEmpty &&
-                          !isBotFatherRoom(controller.room) &&
-                          !hasSupportMenu)
-                        InteractiveBotMenu(
-                          height: height,
-                          room: controller.room,
-                          controller: controller.sendController,
-                          onChanged: controller.onInputBarChanged,
-                          onOpenApp: (launch) => _openMiniApp(context, launch),
                         ),
                       // Кнопка «Миниапп» (как menu button бота в Liza): в DM с
                       // ботом, у которого закреплён mini App, слева от «+» показываем

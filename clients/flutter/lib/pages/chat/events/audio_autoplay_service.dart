@@ -13,6 +13,7 @@ import 'package:opus_caf_converter_dart/opus_caf_converter_dart.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:liza/config/setting_keys.dart';
+import 'package:liza/pages/chat/events/audio_play_journey.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
@@ -443,6 +444,9 @@ class AudioAutoPlayService {
   /// поэтому Map, а не список.
   final Map<String, NextAudioResolver> _resolvers = {};
 
+  /// Попытки «Эталона» `audio_play` (и тап в пузыре, и цепочка).
+  final playJourney = AudioPlayJourney();
+
   StreamSubscription<PlayerState>? _completionSub;
 
   /// Подписка на `errorStream` активного плеера — ЕДИНСТВЕННЫЙ владелец сигнала
@@ -556,6 +560,7 @@ class AudioAutoPlayService {
   /// нельзя (ложный флуд). Сигналим только пока плеер — текущий активный.
   void _onPlaybackError(AudioPlayer player, Event event, PlayerException e) {
     if (!identical(_matrix.audioPlayer, player)) return;
+    playJourney.failFor(player, 'player_error');
     Logs().w('[AudioAutoPlay] playback error', e);
     Monitoring.reportAudioIssue(
       prefix: Monitoring.audioFailurePrefix,
@@ -616,6 +621,14 @@ class AudioAutoPlayService {
     if (_autoAdvanceInProgress) return;
     _autoAdvanceInProgress = true;
     final gen = ++_advanceGeneration;
+    // Авто-переход — тоже попытка; любой выход без play() закрывает её в
+    // finally как canceled (ошибки закрываются раньше как failed).
+    final journey = playJourney.begin(
+      event,
+      surface: 'chain',
+      autoplayNext: true,
+    );
+    final prepareWatch = Stopwatch()..start();
     _advancingRoomId = event.room.id;
     final done = Completer<void>();
     _advanceInFlight = done.future;
@@ -649,6 +662,9 @@ class AudioAutoPlayService {
           },
         );
       } catch (e, s) {
+        if (gen == _advanceGeneration && e is! AudioPrepareSuspendedException) {
+          journey.fail(audioPlayErrorKind(e));
+        }
         // Ошибка скачивания следующего (404/битое тело/декрипт/таймаут)
         // ОСТАНАВЛИВАЕТ цепочку — без retry-шторма и без перехода «через одно»
         // ([[RL-media-http-error-gate]]). Сообщаем через глобальный messenger,
@@ -677,6 +693,7 @@ class AudioAutoPlayService {
         return;
       }
       if (gen != _advanceGeneration) return; // отменили за время подготовки
+      journey.prepared(prepareWatch.elapsedMilliseconds);
 
       // Критическая секция: гасим прежний плеер и заводим новый. НОВЫЙ eventId
       // выставим ПОСЛЕ создания плеера — иначе ValueListenableBuilder перерисует
@@ -705,6 +722,7 @@ class AudioAutoPlayService {
         }
       } catch (e, s) {
         Logs().w('[AudioAutoPlay] setSource next failed', e, s);
+        journey.fail('source_error');
         _matrix.audioPlayer = null;
         await player.dispose();
         _matrix.voiceMessageEventId.value = null;
@@ -750,14 +768,17 @@ class AudioAutoPlayService {
         _matrix.preparingAudio.value = null;
       }
       if (_advancingRoomId == event.room.id) _advancingRoomId = null;
+      if (started == null) journey.cancel();
       done.complete();
     }
     // play() запускаем ПОСЛЕ снятия guard'а и БЕЗ ожидания конца трека — иначе
     // completion не смог бы запустить следующий (см. коммент выше). Сюда
     // доходим только при успешном setup без отмены (иначе ранний return),
     // поэтому started непустой.
+    journey.watch(started.positionStream, player: started);
     unawaited(
       started.play().onError((e, s) {
+        journey.fail('play_error');
         Logs().w('[AudioAutoPlay] play next failed', e, s);
       }),
     );
@@ -773,6 +794,7 @@ class AudioAutoPlayService {
 
   void dispose() {
     _advanceGeneration++; // прервать in-flight авто-подготовку при logout
+    playJourney.cancel();
     _advancingRoomId = null;
     _matrix.preparingAudio.value = null;
     _completionSub?.cancel();

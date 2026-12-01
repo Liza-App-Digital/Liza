@@ -4,7 +4,9 @@ import 'dart:math';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/ghost_rooms.dart';
+import 'package:liza/utils/liza_client.dart';
 import 'package:liza/utils/monitoring.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 const _joinedRoomsTimeout = Duration(seconds: 15);
 const _probeTimeout = Duration(seconds: 8);
@@ -120,7 +122,7 @@ Future<void> pruneGhostRooms(
       ),
     );
     // handleSync кладёт ушедшую комнату в архив в памяти — призраку и там не место.
-    client.archivedRooms.removeWhere((a) => a.room.id == roomId);
+    if (client is LizaClient) client.forgetArchivedRoom(roomId);
     removed++;
     onRemoved?.call(roomId);
   }
@@ -142,7 +144,7 @@ Future<void> pruneGhostRooms(
 /// поэтому смотрим его, а не `lastEvent`: после упавшего могло прийти чужое.
 Future<bool> clientHasUnsentEvents(Client client) async {
   for (final room in client.rooms) {
-    if (room.sendingFilePlaceholders.isNotEmpty) return true;
+    if (room.pendingSendFiles.isNotEmpty) return true;
     final pending = await client.database.getEventList(room, onlySending: true);
     if (pending.isNotEmpty) return true;
   }

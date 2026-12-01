@@ -8,6 +8,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/ghost_room_prune.dart';
 import 'package:liza/utils/leave_room.dart';
+import 'package:liza/utils/liza_client.dart';
 
 import 'utils/test_client.dart';
 
@@ -125,9 +126,12 @@ void main() {
 
       expect(client.rooms.map((r) => r.id), isNot(contains(_ghost)));
       expect(
-        client.archivedRooms.map((a) => a.room.id),
+        (client as LizaClient).archivedRoomIds,
         isNot(contains(_ghost)),
       );
+      // Архив LizaClient виден через getRoomById — призрак не должен
+      // открываться ни из списка, ни по ссылке.
+      expect(client.getRoomById(_ghost), isNull);
       expect(removed, [_ghost]);
       expect(
         FakeMatrixApi.calledEndpoints.keys,

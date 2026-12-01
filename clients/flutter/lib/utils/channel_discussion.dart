@@ -70,7 +70,7 @@ extension ChannelDiscussion on Room {
       return DiscussionJoinResult(DiscussionJoinOutcome.joined, room: existing);
     }
     try {
-      await client.joinRoom(id, serverName: discussionViaServers(id, this.id));
+      await client.joinRoom(id, via: discussionViaServers(id, this.id));
     } on MatrixException catch (e, s) {
       // errcode в лог обязателен — без него причину отказа с прода не
       // восстановить; пользователю сырой errcode не показываем.

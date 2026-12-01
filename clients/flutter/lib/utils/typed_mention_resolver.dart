@@ -83,8 +83,8 @@ class TypedMentionResolver {
   static String resolveForRoom(String text, Room room) =>
       resolve(text, candidatesFrom(room.getParticipants(), room.client.userID));
 
-  /// Реплика блока `addMentions` из SDK `Room.sendTextEvent` (matrix-4.1.0
-  /// `room.dart:738-770`). Нужна, когда форматированное сообщение уходит через
+  /// Реплика блока `addMentions` из SDK `Room.sendTextEvent` (matrix-16.0.4
+  /// `room.dart:723-757`; держать в ногу с SDK при обновлении). Нужна, когда форматированное сообщение уходит через
   /// `room.sendEvent` В ОБХОД `sendTextEvent` (тот строит `m.mentions` сам, но
   /// умеет только `parseMarkdown`-путь). Без ручной сборки `m.mentions.user_ids`
   /// у адресата счётчик синий вместо красного — правило `.m.rule.is_user_mention`
@@ -110,8 +110,12 @@ class TypedMentionResolver {
     potentialMentions =
         potentialMentions
             .map(
+              // strictDomainCheck — как в SDK: `@id:домен,` с хвостовой
+              // пунктуацией не попадает в m.mentions битым mxid.
               (mention) =>
-                  mention.isValidMatrixId ? mention : room.getMention(mention),
+                  mention.isValidMatrixIdStrict(strictDomainCheck: true)
+                  ? mention
+                  : room.getMention(mention),
             )
             .nonNulls
             .toSet()

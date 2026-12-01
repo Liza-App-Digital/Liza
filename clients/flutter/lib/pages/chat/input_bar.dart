@@ -20,7 +20,8 @@ import '../../widgets/matrix.dart';
 import '../../widgets/user_role_badge.dart';
 import 'command_hints.dart';
 
-/// Выделенная подсказка-команда `/menu` для чата с BotFather (LABA-2201).
+/// Выделенная подсказка-команда `/menu` для чата с BotFather (LABA-2201) и
+/// службы поддержки (DM и hub): видимой кнопки «Меню» в композере больше нет.
 ///
 /// При вводе «/…» в диалоге с BotFather команду `/menu` показываем первой и
 /// выделенной — очевидный способ вернуться к стартовому меню. Возвращает запись
@@ -32,7 +33,10 @@ Map<String, String?>? botFatherMenuCommandSuggestion(
   Room room,
   String commandSearch,
 ) {
-  if ('menu'.contains(commandSearch) && isBotFatherRoom(room)) {
+  if ('menu'.contains(commandSearch) &&
+      (isBotFatherRoom(room) ||
+          isSupportBotDm(room) ||
+          isSupportHubRoom(room))) {
     return {'type': 'command', 'name': 'menu', 'highlight': 'true'};
   }
   return null;

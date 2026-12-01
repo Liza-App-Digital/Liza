@@ -1,8 +1,8 @@
-enum CreateMenuAction { newRequest, group, channel, developers, mcp, invite }
+enum CreateMenuAction { newRequest, group, channel, developers, invite }
 
 /// Пункты, видимые только роли developer: рядом с подписью ставится
 /// `DeveloperMark` (RL-developer-mark).
-const developerOnlyActions = {CreateMenuAction.channel, CreateMenuAction.mcp};
+const developerOnlyActions = {CreateMenuAction.channel};
 
 /// Пункты с визуальным акцентом (шестиугольник «+» и жирная подпись) — главное
 /// действие меню (замечание Надежды 23.10: «сейчас все пункты равнозначны»).
@@ -24,7 +24,7 @@ List<List<CreateMenuAction>> createMenuSections({required bool isDeveloper}) =>
       [CreateMenuAction.newRequest, CreateMenuAction.group],
       [
         CreateMenuAction.developers,
-        if (isDeveloper) ...[CreateMenuAction.channel, CreateMenuAction.mcp],
+        if (isDeveloper) ...[CreateMenuAction.channel],
       ],
       [CreateMenuAction.invite],
     ];

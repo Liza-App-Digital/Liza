@@ -31,6 +31,7 @@ import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/utils/strip_matrix_mentions.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 /// Возраст события, после которого локальное уведомление уже не показываем:
 /// догоняющий /sync приносит пачку пропущенного, и баннер о часовой давности
@@ -176,7 +177,8 @@ extension LocalNotificationsExtension on MatrixState {
     final title = event.room.getLocalizedDisplayname(
       MatrixLocals(L10n.of(context)),
     );
-    final rawBody = await event.calcLocalizedBody(
+    final rawBody = await lizaBodyWithSenderFetched(
+      event,
       MatrixLocals(L10n.of(context)),
       withSenderNamePrefix:
           !event.room.isDirectChat ||

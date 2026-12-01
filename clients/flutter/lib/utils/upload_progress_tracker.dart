@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 /// Отменить отправку ещё не ушедшего сообщения — ЕДИНАЯ точка для крестика на
 /// пузыре и всех «Удалить» у pending/упавших (LABA-2622).
@@ -16,8 +17,9 @@ import 'package:liza/utils/upload_error_classifier.dart';
 /// видят все три стадии: серия (пропуск файла), HTTP-клиент (обрыв отдачи) и
 /// `upload()` диалога отправки (redact опоздавшей отмены).
 ///
-/// Байты файла SDK снимает из `sendingFilePlaceholders` только на успешном
-/// пути — после отмены они висели бы в памяти `Room` до перезапуска.
+/// Байты файла `sendFileEventWithPendingBytes` снимает только после ответа
+/// сервера — после отмены они висели бы в памяти `Room` до перезапуска, а в
+/// файловом кэше SDK — до 30 дней.
 /// Error-статус не ставим никогда (LABA-2239).
 Future<void> cancelPendingSend(Event event) async {
   final txid = event.eventId;
@@ -35,8 +37,7 @@ Future<void> cancelPendingSend(Event event) async {
       Logs().v('[cancel-send] $txid: ${e.runtimeType}');
     }
   }
-  event.room.sendingFilePlaceholders.remove(txid);
-  event.room.sendingFileThumbnails.remove(txid);
+  await dropPendingSendBytes(event.room, txid);
 }
 
 /// Отмена опоздала: файл залит, событие [eventId] уже ушло (крестик нажат,

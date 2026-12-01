@@ -29,7 +29,7 @@ int knockReviewThreshold(int? inviteThreshold) {
 /// PL >= [knockReviewThreshold].
 bool canReviewKnockRequests(Room room) =>
     room.membership == Membership.join &&
-    room.ownPowerLevel >=
+    room.ownPowerLevel.level >=
         knockReviewThreshold(
           room
               .getState(EventTypes.RoomPowerLevels)

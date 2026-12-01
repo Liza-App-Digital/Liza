@@ -18,6 +18,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
+# Кэш SQLCipher для build hook sqlite3 3.x — ДО подъёма эмулятора: хук качает бинарь с GitHub
+# без таймаута, при сбое CDN `flutter test` висит молча (RL-matrix-sdk-upgrade, AC-18.7).
+scripts/sdk-upgrade/seed-sqlcipher-cache.sh android || exit 1
+
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 ADB="$ANDROID_HOME/platform-tools/adb"
 EMULATOR="$ANDROID_HOME/emulator/emulator"
@@ -113,6 +117,10 @@ if [ -z "${SERIAL:-}" ]; then
 
   echo "Запускаю эмулятор $pick"
   [ -x "$EMULATOR" ] || no_tooling "нет emulator-бинаря ($EMULATOR)"
+  # Дамп прошлого падения (kill эмулятора тоже его оставляет) заставляет emulator
+  # ждать ответа в диалоге согласия на отправку — без окна qemu висит на 0% CPU,
+  # а adb его не видит (27.11: два «не загрузился за 300с» подряд).
+  rm -rf "${TMPDIR:-/tmp}"/android-"$USER"/emu-crash-*.db /tmp/android-"$USER"/emu-crash-*.db
   "$EMULATOR" @"$pick" -no-audio -no-boot-anim -no-snapshot-save >/dev/null 2>&1 &
   WE_BOOTED=1   # подняли мы → гасим на выходе (serial станет известен после boot)
   SERIAL=$("$ADB" devices 2>/dev/null | awk '/^emulator-/{print $1; exit}')

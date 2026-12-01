@@ -56,7 +56,7 @@ String _mentionLabel(String mxid, Room room, UserHandleService? handles) {
   // Только локальная БД: после холодного старта комнаты partial и держат
   // участников в базе, а не в памяти. Найденный попадёт в state через
   // setState, и следующая перерисовка превью покажет имя.
-  if (mxid.isValidMatrixId) {
+  if (mxid.isValidMatrixIdStrict()) {
     unawaited(
       room.requestUser(
         mxid,

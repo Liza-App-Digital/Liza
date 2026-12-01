@@ -1,23 +1,20 @@
-import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:matrix/matrix.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:sqlite3/open.dart';
 
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/secure_storage.dart';
 import 'cipher.dart';
 import 'db_file_guard.dart';
+import 'liza_sdk_database.dart';
 import 'safe_database_api.dart';
-
-import 'sqlcipher_stub.dart'
-    if (dart.library.io) 'package:sqlcipher_flutter_libs/sqlcipher_flutter_libs.dart';
+import 'secure_mirror.dart';
 
 /// В фоновых изолятах мониторинг не поднят — там событие остаётся только в логе.
 void _onDbStorageEvent(DbStorageEvent event) {
@@ -32,10 +29,18 @@ Future<DatabaseApi> flutterMatrixSdkDatabaseBuilder(
   String clientName, {
   bool allowQuarantine = true,
 }) async {
+  String? schemaBackup;
   try {
+    // Копия до open(): миграция схемы SDK необратима (10 → 11 — clearCache),
+    // а при смене схемы старую базу никто из новой сборки не держит открытой.
+    schemaBackup = await backupBeforeSchemaChange(
+      await _getDatabasePath(clientName),
+      sdkSchema: MatrixSdkDatabase.version,
+    );
     final database = await _constructDatabase(
       clientName,
       allowQuarantine: allowQuarantine,
+      onSchemaBackup: (backup) => schemaBackup = backup,
     );
     try {
       await database.open();
@@ -44,28 +49,64 @@ Future<DatabaseApi> flutterMatrixSdkDatabaseBuilder(
       rethrow;
     }
     final path = await _getDatabasePath(clientName);
-    if (allowQuarantine) await pruneQuarantinedDatabases(path);
+    await writeSchemaMarker(path, MatrixSdkDatabase.version);
+    await markSchemaRestoreTried(path, tried: false);
+    await resetNotADatabaseStreak(path);
+    if (allowQuarantine) {
+      await pruneQuarantinedDatabases(path);
+      await pruneSchemaBackups(path);
+    }
     return SafeDatabaseApi(
       database,
-      onWiped: () => deleteQuarantinedDatabases(path),
+      onWiped: () async {
+        await deleteQuarantinedDatabases(path);
+        await deleteSchemaBackups(path);
+      },
+      onFirstSync: () => deleteSchemaBackups(path),
     );
   } catch (e, s) {
     Logs().wtf('Unable to construct database!', e, s);
-    switch (decideOpenFailure(e, allowQuarantine: allowQuarantine)) {
+    // Счёт ведёт только основной изолят: фоновый файл не трогает в любом случае.
+    final notADatabaseStreak = allowQuarantine && isNotADatabaseError(e)
+        ? await bumpNotADatabaseStreak(await _getDatabasePath(clientName))
+        : 0;
+    switch (decideOpenFailure(
+      e,
+      allowQuarantine: allowQuarantine,
+      notADatabaseStreak: notADatabaseStreak,
+    )) {
       case OpenFailureAction.keepPlatform:
         _onDbStorageEvent(DbStorageEvent.platformException);
+      case OpenFailureAction.keepBusy:
+        _onDbStorageEvent(DbStorageEvent.databaseBusy);
       case OpenFailureAction.keepCipherUnavailable:
         _onDbStorageEvent(DbStorageEvent.cipherUnavailable);
+      case OpenFailureAction.keepCipherIncompatible:
+        _onDbStorageEvent(DbStorageEvent.cipherIncompatible);
       case OpenFailureAction.keep:
         break;
       case OpenFailureAction.quarantine:
-        await _quarantineOrThrow(
-          await _getDatabasePath(clientName),
-          DbStorageEvent.quarantineOpen,
-          e,
-        );
+        final path = await _getDatabasePath(clientName);
+        await resetNotADatabaseStreak(path);
+        await _quarantineOrThrow(path, DbStorageEvent.quarantineOpen, e);
+        await _restoreSchemaBackup(path, schemaBackup);
     }
     rethrow;
+  }
+}
+
+/// Путь уже освобождён карантином. Копию возвращаем один раз: маркер схемы
+/// остаётся старым, следующий запуск (или откат на прежнюю сборку) откроет
+/// исходную базу; повторный сбой — свежая база, как до С1.
+Future<void> _restoreSchemaBackup(String path, String? backup) async {
+  if (backup == null) return;
+  if (await schemaRestoreAlreadyTried(path)) {
+    await markSchemaRestoreTried(path, tried: false);
+    return;
+  }
+  if (await restoreSchemaBackup(path, backup)) {
+    await markSchemaRestoreTried(path, tried: true);
+    _onDbStorageEvent(DbStorageEvent.backupRestored);
   }
 }
 
@@ -82,20 +123,25 @@ Future<void> _quarantineOrThrow(
 Future<MatrixSdkDatabase> _constructDatabase(
   String clientName, {
   required bool allowQuarantine,
+  required void Function(String backup) onSchemaBackup,
 }) async {
   final path = await _getDatabasePath(clientName);
   String? cipher;
 
   try {
-    cipher = await getDatabaseCipher();
+    cipher = await getDatabaseCipher(
+      allowCreate: allowQuarantine,
+      onEvent: _onDbStorageEvent,
+    );
   } on MissingPluginException catch (e, s) {
     Logs().e('Platform has no secure storage, quarantining database', e, s);
     if (!allowQuarantine) rethrow;
     await _quarantineOrThrow(path, DbStorageEvent.quarantineNoKeystore, e);
-    const FlutterSecureStorage()
-        .delete(key: 'database_password')
-        .catchError((_) {});
-    cipher = await getDatabaseCipher();
+    flutterSecureStorage.delete(key: 'database_password').catchError((_) {});
+    cipher = await getDatabaseCipher(
+      allowCreate: allowQuarantine,
+      onEvent: _onDbStorageEvent,
+    );
   } on PlatformException {
     rethrow;
   }
@@ -130,10 +176,9 @@ Future<MatrixSdkDatabase> _constructDatabase(
     );
   }
 
-  // fix dlopen for old Android
-  await applyWorkaroundToOpenSqlCipherOnOldAndroidVersions();
-  // import the SQLite / SQLCipher shared objects / dynamic libraries
-  final factory = createDatabaseFactoryFfi(ffiInit: _ffiInit);
+  // sqlite3 3.x грузит свою библиотеку (SQLCipher из build hook, pubspec
+  // `hooks.user_defines.sqlite3.source`) — без dlopen-обходов и подмен.
+  final factory = createDatabaseFactoryFfi();
 
   // required for [getDatabasesPath]
   databaseFactory = factory;
@@ -166,25 +211,46 @@ Future<MatrixSdkDatabase> _constructDatabase(
     await helper?.ensureDatabaseFileEncrypted();
   }
 
-  final database = await factory.openDatabase(
+  // Маркер схемы сверяется с версией в самой базе: после отката на сборку без
+  // маркера он врёт, и копия до миграции иначе не снималась бы.
+  final database = await openCheckingSchemaMarker(
     path,
-    options: OpenDatabaseOptions(
-      version: 1,
-      onConfigure: (db) async {
-        await helper?.applyPragmaKey(db);
-        await db.execute('PRAGMA journal_mode=WAL');
-        await db.execute('PRAGMA busy_timeout=5000');
-      },
+    sdkSchema: MatrixSdkDatabase.version,
+    onSchemaBackup: onSchemaBackup,
+    openDatabase: () => factory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onConfigure: (db) async {
+          if (helper != null) await applyLizaPragmaKey(helper, db);
+          await db.execute('PRAGMA journal_mode=WAL');
+          await db.execute('PRAGMA busy_timeout=5000');
+        },
+      ),
     ),
   );
 
+  // Зеркало сессии — на тех же платформах, что SessionBackup (мобильные и
+  // Linux), и только при шифрованной базе: без шифра токен и так лежит в
+  // открытом файле, а сбой хранилища ключей обычно и есть причина `cipher ==
+  // null`.
+  final mirror =
+      cipher != null && (PlatformInfos.isMobile || PlatformInfos.isLinux)
+      ? SecureSessionMirror.platform()
+      : null;
+
   try {
-    return await MatrixSdkDatabase.init(
+    return await LizaSdkDatabase.init(
       clientName,
       database: database,
       maxFileSize: 1000 * 1000 * 10,
       fileStorageLocation: fileStorageLocation?.uri,
       deleteFilesAfterDuration: const Duration(days: 30),
+      restoreLeftover: allowQuarantine,
+      mirror: mirror,
+      mirrorRestoreAllowed:
+          mirror != null && await hasQuarantinedDatabase(path),
+      onMirrorRestored: () => _onDbStorageEvent(DbStorageEvent.mirrorRestored),
     );
   } catch (_) {
     // init() сам зовёт open(); при его падении соединение остаётся открытым,
@@ -220,30 +286,5 @@ Future<void> _migrateLegacyLocation(
     );
     await maybeOldFile.copy(sqlFilePath);
     await maybeOldFile.delete();
-  }
-}
-
-/// Custom FFI init that fixes the DLL name mismatch on Windows.
-/// `sqlcipher_flutter_libs` bundles `sqlite3.dll` but the Matrix SDK's
-/// default [SQfLiteEncryptionHelper.ffiInit] tries to open `libsqlcipher.dll`.
-///
-/// На macOS дефолтный matrix-путь открывает фреймворк-обёртку
-/// `sqlcipher_flutter_libs.framework`, в которой нет sqlite3-символов. FFI
-/// тогда резолвит `sqlite3_*` на системный `/usr/lib/libsqlite3.dylib` (без
-/// SQLCipher), и `PRAGMA cipher_version` возвращает пусто. Открываем сам
-/// `SQLCipher.framework`, где cipher-символы реально есть.
-void _ffiInit() {
-  if (Platform.isWindows) {
-    open.overrideFor(OperatingSystem.windows, () {
-      return DynamicLibrary.open('sqlite3.dll');
-    });
-  } else if (Platform.isMacOS) {
-    open.overrideFor(
-      OperatingSystem.macOS,
-      () =>
-          DynamicLibrary.open('SQLCipher.framework/Versions/Current/SQLCipher'),
-    );
-  } else {
-    SQfLiteEncryptionHelper.ffiInit();
   }
 }

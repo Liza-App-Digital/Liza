@@ -769,6 +769,9 @@ void main() {
         await AppBadge.refreshFrom(fresh);
         expect(saved, hasLength(1));
       },
+      // saveBadgeCount уходит в канал только на iOS/macOS (app_badge.dart,
+      // writeAppGroupBadge): на Linux-раннере CI `saved` пуст по замыслу.
+      skip: !(Platform.isMacOS || Platform.isIOS),
     );
   });
 

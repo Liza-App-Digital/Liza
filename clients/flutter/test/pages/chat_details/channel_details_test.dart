@@ -219,13 +219,13 @@ void main() {
       expect(
         _normalize(ifCondition).startsWith(
           _normalize(
-            'if (room.isChannel && room.ownPowerLevel >= adminPowerLevel)',
+            'if (room.isChannel && room.ownPowerLevel.level >= adminPowerLevel)',
           ),
         ),
         isTrue,
         reason:
             'пункт «Удалить канал» должен гейтиться ровно по '
-            'room.isChannel && room.ownPowerLevel >= adminPowerLevel',
+            'room.isChannel && room.ownPowerLevel.level >= adminPowerLevel',
       );
     });
 
@@ -241,13 +241,13 @@ void main() {
       expect(
         viewNormalized.contains(
           _normalize(
-            'final canEditChannelSettings = !room.isChannel || room.ownPowerLevel >= adminPowerLevel;',
+            'final canEditChannelSettings = !room.isChannel || room.ownPowerLevel.level >= adminPowerLevel;',
           ),
         ),
         isTrue,
         reason:
             'canEditChannelSettings должен быть '
-            '!room.isChannel || room.ownPowerLevel >= adminPowerLevel дословно',
+            '!room.isChannel || room.ownPowerLevel.level >= adminPowerLevel дословно',
       );
     });
 

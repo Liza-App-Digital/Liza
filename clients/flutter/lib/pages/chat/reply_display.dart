@@ -9,6 +9,7 @@ import '../../config/themes.dart';
 import 'chat.dart';
 import 'events/message_link_preview.dart';
 import 'events/reply_content.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 class ReplyDisplay extends StatelessWidget {
   final ChatController controller;
@@ -85,7 +86,8 @@ class _EditContent extends StatelessWidget {
         Icon(Icons.edit, color: theme.colorScheme.primary),
         Container(width: 15.0),
         Text(
-          event.calcLocalizedBodyFallback(
+          lizaBodyWithSender(
+            event,
             MatrixLocals(L10n.of(context)),
             withSenderNamePrefix: false,
             hideReply: true,

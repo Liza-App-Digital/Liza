@@ -74,6 +74,7 @@ class _ReactionRoom extends Room {
   Future<String?> redactEvent(
     String eventId, {
     String? reason,
+    bool redactAllEdits = false,
     String? txid,
   }) async {
     redacted++;

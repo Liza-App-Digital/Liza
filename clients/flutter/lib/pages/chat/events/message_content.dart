@@ -43,6 +43,7 @@ import 'mini_app_launch_content.dart';
 import 'mini_app_list_content.dart';
 import 'news_poll_content.dart';
 import 'story_ref_card.dart';
+import 'package:liza/utils/liza_body_with_sender.dart';
 
 /// Размер и вписывание пузыря одиночной картинки/стикера по `info.w/h`.
 /// Нижняя граница ШИРИНЫ высокой картинки — 160: вертикальный скриншот
@@ -153,9 +154,7 @@ class MessageContent extends StatelessWidget {
     );
     if (event.content['can_request_session'] != true) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(event.calcLocalizedBodyFallback(MatrixLocals(l10n))),
-        ),
+        SnackBar(content: Text(lizaBodyWithSender(event, MatrixLocals(l10n)))),
       );
       return;
     }
@@ -193,7 +192,7 @@ class MessageContent extends StatelessWidget {
                 trailing: const Icon(Icons.lock_outlined),
               ),
               const Divider(),
-              Text(event.calcLocalizedBodyFallback(MatrixLocals(l10n))),
+              Text(lizaBodyWithSender(event, MatrixLocals(l10n))),
             ],
           ),
         ),

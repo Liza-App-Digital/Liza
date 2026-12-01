@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/miniapp_member_block.dart';
+import 'package:liza/utils/invite_with_timeout.dart';
 import '../../widgets/matrix.dart';
 import 'blocked_members_view.dart';
 
@@ -102,7 +103,7 @@ class BlockedMembersController extends State<BlockedMembersPage> {
       // Не был забанен в Matrix (например invite_revoked через kick) — норм.
     }
     try {
-      await room.invite(block.mxid);
+      await room.inviteWithTimeout(block.mxid);
     } on MatrixException catch (_) {
       // Уже приглашён/в комнате — идемпотентно, игнорируем.
     }

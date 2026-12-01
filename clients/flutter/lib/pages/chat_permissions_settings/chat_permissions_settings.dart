@@ -39,7 +39,7 @@ class ChatPermissionsSettingsController extends State<ChatPermissionsSettings> {
     final maxLevel = permissionThresholdMaxLevel(
       key: key,
       category: category,
-      ownPowerLevel: room.ownPowerLevel,
+      ownPowerLevel: room.ownPowerLevel.level,
     );
     newLevel ??= await showPermissionChooser(
       context,

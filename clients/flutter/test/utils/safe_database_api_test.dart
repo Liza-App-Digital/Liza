@@ -210,11 +210,41 @@ void main() {
       });
     }
   });
+
+  // Копия до смены схемы удаляется после первой записи синка в открытую базу.
+  group('AC:RL-db-quarantine-not-delete/13 — onFirstSync', () {
+    test('ровно один раз, после записи prev_batch', () async {
+      final calls = <String>[];
+      final sut = SafeDatabaseApi(
+        _WipeDb(calls),
+        onFirstSync: () async => calls.add('onFirstSync'),
+      );
+      await sut.storePrevBatch('s1');
+      await sut.storePrevBatch('s2');
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, ['prevBatch:s1', 'onFirstSync', 'prevBatch:s2']);
+    });
+
+    test('сбой колбэка не роняет синк', () async {
+      final calls = <String>[];
+      final sut = SafeDatabaseApi(
+        _WipeDb(calls),
+        onFirstSync: () async => throw Exception('disk'),
+      );
+      await sut.storePrevBatch('s1');
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, ['prevBatch:s1']);
+    });
+  });
 }
 
 class _WipeDb extends _ThrowingDb {
   _WipeDb(this.calls) : super(Exception('unused'));
   final List<String> calls;
+
+  @override
+  Future storePrevBatch(String prevBatch) async =>
+      calls.add('prevBatch:$prevBatch');
 
   @override
   Future<void> clear() async => calls.add('clear');

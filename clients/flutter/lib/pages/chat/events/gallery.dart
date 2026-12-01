@@ -18,6 +18,7 @@ import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/video_poster_cache.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/mxc_image.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import '../../../widgets/blur_hash.dart';
 
 /// Имя кастомного поля альбома в `content` события `m.image`.
@@ -103,8 +104,9 @@ List<Event> galleryMembersInTimeline(Timeline timeline, String galleryId) {
   final seen = <String>{};
   members.retainWhere((e) => seen.add(e.eventId));
   members.sort(
-    (a, b) => galleryIndexFromContent(a.content)
-        .compareTo(galleryIndexFromContent(b.content)),
+    (a, b) => galleryIndexFromContent(
+      a.content,
+    ).compareTo(galleryIndexFromContent(b.content)),
   );
   return members;
 }
@@ -124,9 +126,11 @@ Future<List<Map<String, Object?>>> buildForwardedGalleryContents(
   Client client,
   List<Event> members,
 ) async {
-  final sorted = [...members]..sort(
-      (a, b) => galleryIndexFromContent(a.content)
-          .compareTo(galleryIndexFromContent(b.content)),
+  final sorted = [...members]
+    ..sort(
+      (a, b) => galleryIndexFromContent(
+        a.content,
+      ).compareTo(galleryIndexFromContent(b.content)),
     );
   final n = sorted.length;
   if (n <= 1) {
@@ -300,7 +304,8 @@ class GallerySendSummary {
     ];
     return GallerySendSummary(
       state: aggregateGallerySendState(flags),
-      total: galleryCountFromContent(
+      total:
+          galleryCountFromContent(
             members.isEmpty ? const {} : members.first.content,
           ) ??
           members.length,
@@ -449,7 +454,8 @@ class GalleryBubble extends StatelessWidget {
     // соседи доедут; старый (легаси-форвард, age > grace) → показываем факт.
     final n = event.galleryCount;
     final gid = event.galleryId;
-    final hasRedacted = n != null &&
+    final hasRedacted =
+        n != null &&
         timeline.events.any(
           (e) =>
               e.galleryId == gid &&
@@ -461,7 +467,8 @@ class GalleryBubble extends StatelessWidget {
     // запас против сетевого лага. Легаси-форвард (age — часы/дни) схлопнется
     // сразу при первом build. Решение вынесено в чистую `galleryExpectedCount`
     // (host-страж `RL-gallery-count-cap-defensive`).
-    final anchorAgeMs = DateTime.now().millisecondsSinceEpoch -
+    final anchorAgeMs =
+        DateTime.now().millisecondsSinceEpoch -
         event.originServerTs.millisecondsSinceEpoch;
     final expectedCount = galleryExpectedCount(
       membersLen: members.length,
@@ -489,200 +496,205 @@ class GalleryBubble extends StatelessWidget {
           Stack(
             children: [
               AnimatedSize(
-            duration: const Duration(milliseconds: 300),
-            curve: Curves.easeInOut,
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              width: _gridWidth,
-              height: gridHeight,
-              child: GridView.builder(
-              physics: const NeverScrollableScrollPhysics(),
-              padding: EdgeInsets.zero,
-              itemCount: expectedCount,
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: columns,
-                mainAxisSpacing: _spacing,
-                crossAxisSpacing: _spacing,
-              ),
-              itemBuilder: (context, i) {
-                if (i >= members.length) {
-                  return Material(
-                    color: Colors.black12,
-                    clipBehavior: Clip.hardEdge,
-                    borderRadius: BorderRadius.circular(
-                      AppConfig.borderRadius / 3,
+                duration: const Duration(milliseconds: 300),
+                curve: Curves.easeInOut,
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  width: _gridWidth,
+                  height: gridHeight,
+                  child: GridView.builder(
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: EdgeInsets.zero,
+                    itemCount: expectedCount,
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      mainAxisSpacing: _spacing,
+                      crossAxisSpacing: _spacing,
                     ),
-                    child: const SizedBox.expand(
-                      child: Center(
-                        child: SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator.adaptive(
-                            strokeWidth: 2,
+                    itemBuilder: (context, i) {
+                      if (i >= members.length) {
+                        return Material(
+                          color: Colors.black12,
+                          clipBehavior: Clip.hardEdge,
+                          borderRadius: BorderRadius.circular(
+                            AppConfig.borderRadius / 3,
                           ),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-                final member = members[i];
-                final isVideo =
-                    member.messageType == MessageTypes.Video;
-                final blurHash =
-                    member.infoMap['xyz.amorgan.blurhash'] is String
-                    ? member.infoMap['xyz.amorgan.blurhash'] as String
-                    : 'LEHV6nWB2yk8pyo0adR*.7kCMdnj';
-                final placeholder = BlurHash(
-                  blurhash: blurHash,
-                  width: tileSize,
-                  height: tileSize,
-                  fit: BoxFit.cover,
-                );
-                // Изображение или серверный thumbnail видео.
-                Widget tile = MxcImage(
-                  event: member,
-                  width: tileSize,
-                  height: tileSize,
-                  fit: BoxFit.cover,
-                  isThumbnail: true,
-                  placeholder: (context) => placeholder,
-                );
-                // Плитка альбома GIF не анимируется (как в популярных мессенджерах) —
-                // только бейдж; тап открывает вьювер, где GIF играет.
-                if (isGifImageEvent(member)) {
-                  tile = Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      tile,
-                      const Positioned(top: 4, left: 4, child: GifBadge()),
-                    ],
-                  );
-                }
-                if (isVideo) {
-                  final durationMs = member.content
-                      .tryGetMap<String, Object?>('info')
-                      ?.tryGet<int>('duration');
-                  final dur = durationMs == null
-                      ? null
-                      : Duration(milliseconds: durationMs);
-                  tile = Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      // Отправка идёт/упала — кадр локальный (память SDK или
-                      // дисковый кэш постера по txid): серверного ещё нет, а
-                      // превью sending-видео через MxcImage давало байты MP4.
-                      // Отправлено — серверный thumbnail, иначе BlurHash.
-                      if (!member.status.isSent)
-                        PendingVideoPoster(
-                          event: member,
-                          placeholder: placeholder,
-                        )
-                      else if (member.hasThumbnail)
-                        tile
-                      else
-                        placeholder,
-                      if (member.status.isSent)
-                        const Center(
-                          child: Icon(
-                            Icons.play_circle_outline,
-                            color: Colors.white70,
-                            size: 32,
-                          ),
-                        ),
-                      if (dur != null)
-                        Positioned(
-                          bottom: 4,
-                          left: 4,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.black54,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 1,
-                              ),
-                              child: Text(
-                                '${dur.inMinutes.toString().padLeft(2, '0')}:'
-                                '${(dur.inSeconds % 60).toString().padLeft(2, '0')}',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
+                          child: const SizedBox.expand(
+                            child: Center(
+                              child: SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator.adaptive(
+                                  strokeWidth: 2,
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
-                  );
-                }
-                final isSelected =
-                    selectedEventIds.contains(member.eventId);
-                return Material(
-                  color: Colors.black,
-                  clipBehavior: Clip.hardEdge,
-                  borderRadius: BorderRadius.circular(
-                    AppConfig.borderRadius / 3,
-                  ),
-                  child: InkWell(
-                    onTap: longPressSelect
-                        ? () => onSelect?.call(member)
-                        : () => showDialog(
-                              context: context,
-                              builder: (_) => ImageViewer(
-                                member,
-                                timeline: timeline,
-                                outerContext: context,
-                              ),
+                        );
+                      }
+                      final member = members[i];
+                      final isVideo = member.messageType == MessageTypes.Video;
+                      final blurHash =
+                          member.infoMap['xyz.amorgan.blurhash'] is String
+                          ? member.infoMap['xyz.amorgan.blurhash'] as String
+                          : 'LEHV6nWB2yk8pyo0adR*.7kCMdnj';
+                      final placeholder = BlurHash(
+                        blurhash: blurHash,
+                        width: tileSize,
+                        height: tileSize,
+                        fit: BoxFit.cover,
+                      );
+                      // Изображение или серверный thumbnail видео.
+                      Widget tile = MxcImage(
+                        event: member,
+                        width: tileSize,
+                        height: tileSize,
+                        fit: BoxFit.cover,
+                        isThumbnail: true,
+                        placeholder: (context) => placeholder,
+                      );
+                      // Плитка альбома GIF не анимируется (как в популярных мессенджерах) —
+                      // только бейдж; тап открывает вьювер, где GIF играет.
+                      if (isGifImageEvent(member)) {
+                        tile = Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            tile,
+                            const Positioned(
+                              top: 4,
+                              left: 4,
+                              child: GifBadge(),
                             ),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        tile,
-                        // Статус отправки ЭТОГО члена: прогресс / «Ожидание
-                        // сети» / ↻. Раньше плитка статуса не несла вовсе —
-                        // упавшее видео выглядело отправленным (2026-09-25).
-                        if (_isOwn(member))
-                          Positioned.fill(
-                            child: IgnorePointer(
-                              ignoring: longPressSelect,
-                              child: UploadStatusOverlay(
+                          ],
+                        );
+                      }
+                      if (isVideo) {
+                        final durationMs = member.content
+                            .tryGetMap<String, Object?>('info')
+                            ?.tryGet<int>('duration');
+                        final dur = durationMs == null
+                            ? null
+                            : Duration(milliseconds: durationMs);
+                        tile = Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            // Отправка идёт/упала — кадр локальный (память SDK или
+                            // дисковый кэш постера по txid): серверного ещё нет, а
+                            // превью sending-видео через MxcImage давало байты MP4.
+                            // Отправлено — серверный thumbnail, иначе BlurHash.
+                            if (!member.status.isSent)
+                              PendingVideoPoster(
                                 event: member,
-                                compact: true,
-                                fallback: const SizedBox.shrink(),
+                                placeholder: placeholder,
+                              )
+                            else if (member.hasThumbnail)
+                              tile
+                            else
+                              placeholder,
+                            if (member.status.isSent)
+                              const Center(
+                                child: Icon(
+                                  Icons.play_circle_outline,
+                                  color: Colors.white70,
+                                  size: 32,
+                                ),
                               ),
-                            ),
+                            if (dur != null)
+                              Positioned(
+                                bottom: 4,
+                                left: 4,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: Colors.black54,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 1,
+                                    ),
+                                    child: Text(
+                                      '${dur.inMinutes.toString().padLeft(2, '0')}:'
+                                      '${(dur.inSeconds % 60).toString().padLeft(2, '0')}',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        );
+                      }
+                      final isSelected = selectedEventIds.contains(
+                        member.eventId,
+                      );
+                      return Material(
+                        color: Colors.black,
+                        clipBehavior: Clip.hardEdge,
+                        borderRadius: BorderRadius.circular(
+                          AppConfig.borderRadius / 3,
+                        ),
+                        child: InkWell(
+                          onTap: longPressSelect
+                              ? () => onSelect?.call(member)
+                              : () => showDialog(
+                                  context: context,
+                                  builder: (_) => ImageViewer(
+                                    member,
+                                    timeline: timeline,
+                                    outerContext: context,
+                                  ),
+                                ),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              tile,
+                              // Статус отправки ЭТОГО члена: прогресс / «Ожидание
+                              // сети» / ↻. Раньше плитка статуса не несла вовсе —
+                              // упавшее видео выглядело отправленным (2026-09-25).
+                              if (_isOwn(member))
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    ignoring: longPressSelect,
+                                    child: UploadStatusOverlay(
+                                      event: member,
+                                      compact: true,
+                                      fallback: const SizedBox.shrink(),
+                                    ),
+                                  ),
+                                ),
+                              if (longPressSelect)
+                                Positioned(
+                                  top: 4,
+                                  right: 4,
+                                  child: Icon(
+                                    isSelected
+                                        ? Icons.check_circle
+                                        : Icons.circle_outlined,
+                                    color: isSelected
+                                        ? Colors.blue
+                                        : Colors.white70,
+                                    size: 22,
+                                    shadows: const [
+                                      Shadow(
+                                        blurRadius: 4,
+                                        color: Colors.black54,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              if (isSelected)
+                                Container(color: Colors.blue.withAlpha(50)),
+                            ],
                           ),
-                        if (longPressSelect)
-                          Positioned(
-                            top: 4,
-                            right: 4,
-                            child: Icon(
-                              isSelected
-                                  ? Icons.check_circle
-                                  : Icons.circle_outlined,
-                              color: isSelected
-                                  ? Colors.blue
-                                  : Colors.white70,
-                              size: 22,
-                              shadows: const [
-                                Shadow(blurRadius: 4, color: Colors.black54),
-                              ],
-                            ),
-                          ),
-                        if (isSelected)
-                          Container(
-                            color: Colors.blue.withAlpha(50),
-                          ),
-                      ],
-                    ),
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
-            ),
-          ),
-          ),
+                ),
+              ),
               if (timeOverlay != null)
                 Positioned(bottom: 6, right: 6, child: timeOverlay!),
             ],
@@ -708,8 +720,8 @@ class GalleryBubble extends StatelessWidget {
 }
 
 /// Кадр видео-члена альбома, пока отправка идёт или упала: серверного
-/// thumbnail ещё нет. Сначала — постер в памяти SDK
-/// (`sendingFileThumbnails`, есть с момента `sendFileEvent` и живёт у
+/// thumbnail ещё нет. Сначала — постер в реестре отправки
+/// (`pendingSendThumbnails`, есть с момента `sendFileEvent` и живёт у
 /// упавшего), затем — дисковый кэш постера по txid (`VideoPosterCache`,
 /// пишется на подготовке, до передачи SDK), иначе [placeholder].
 class PendingVideoPoster extends StatefulWidget {
@@ -742,7 +754,7 @@ class _PendingVideoPosterState extends State<PendingVideoPoster> {
   @override
   Widget build(BuildContext context) {
     final event = widget.event;
-    final inMemory = event.room.sendingFileThumbnails[event.eventId];
+    final inMemory = event.room.pendingSendThumbnails[event.eventId];
     if (inMemory != null) {
       return Image.memory(
         inMemory.bytes,

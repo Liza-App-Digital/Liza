@@ -268,10 +268,10 @@ void main() {
         kick: user.canKick,
         ban: user.canBan,
         transfer: canTransferOwnershipTo(
-          ownPowerLevel: room.ownPowerLevel,
+          ownPowerLevel: room.ownPowerLevel.level,
           callerId: me,
           targetId: target,
-          targetPowerLevel: user.powerLevel,
+          targetPowerLevel: user.powerLevel.level,
           targetJoined: true,
           isDirectChat: room.isDirectChat,
         ),
@@ -313,7 +313,7 @@ void main() {
         expect(m.role && m.kick && m.ban, isTrue, reason: '$entity: модератор');
         expect(m.transfer, isFalse, reason: 'админ не передаёт владение');
         // Админ-99 — админ для всех клиентских гейтов.
-        expect(room.ownPowerLevel >= adminPowerLevel, isTrue);
+        expect(room.ownPowerLevel.level >= adminPowerLevel, isTrue);
         expect(room.canHideMembers, isTrue);
       });
     }
@@ -408,7 +408,8 @@ void main() {
   test('AC:RL-room-owner-transfer/8 в lib/ нет предиката «админ» по '
       'литералу 100', () {
     final bad = RegExp(
-      r'(owerLevel|getPowerLevelByUserId\([^)]*\))\s*(>=|<)\s*100\b',
+      // `.level` — граница extension type PowerLevel (matrix ≥7.0).
+      r'(owerLevel|getPowerLevelByUserId\([^)]*\))(\.level)?\s*(>=|<)\s*100\b',
     );
     final offenders = <String>[];
     for (final f in Directory('lib').listSync(recursive: true)) {

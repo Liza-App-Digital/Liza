@@ -18,6 +18,7 @@ import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/pages/chat/events/audio_player.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/transcription_service.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -130,6 +131,9 @@ void main() {
     );
     await tester.pump();
     await drain(tester);
+    // Журнал «Эталона» здесь не предмет проверки: его отложенная отправка
+    // оставила бы живой таймер после теста.
+    Journey.sink = null;
     matrix.transcriptionService.debugFetch =
         fetch ??
         (e) async {

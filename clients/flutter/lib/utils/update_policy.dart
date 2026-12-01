@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:liza/utils/journey.dart';
 
 /// Поэтапное обязательное обновление. Этап считает version-gate
 /// (`GET /policy`), клиент только показывает и помнит, что пользователь уже
@@ -175,10 +178,12 @@ class UpdatePolicyController {
   Future<void> _publish(UpdatePolicy policy) async {
     current.value = policy;
     await _prefs.setBool(readOnlyKey, policy.readOnly);
+    if (policy.readOnly) _journeyBlocked();
   }
 
   /// Свежий ответ сервера для сборки [build].
   Future<void> applyFetched(UpdatePolicy policy, int build) async {
+    _journeyBuild(build);
     await _prefs.setString(
       cacheKey,
       jsonEncode({
@@ -193,6 +198,7 @@ class UpdatePolicyController {
   /// Сервер недоступен: берём кэш ЭТОЙ сборки. Кэш другой сборки (человек
   /// обновился) недействителен; без кэша экраны не показываются.
   Future<void> applyUnavailable(int? build) async {
+    _journeyBuild(build);
     var cached = _read();
     if (build == null || cached.build != build) {
       await _publish(UpdatePolicy.none);
@@ -264,4 +270,116 @@ class UpdatePolicyController {
 
   Future<void> dismissBanner() =>
       _prefs.setInt(_bannerDismissedKey, serverNow().millisecondsSinceEpoch);
+
+  // ── «Эталон», тип app_update (record-only: у типа нет abandoned_unknown) ──
+
+  /// Показанное обновление ждёт установки: `{from, to, at}`. Переживает
+  /// перезапуск — иначе `updated` не увидеть: он наступает в НОВОЙ сборке.
+  static const journeyPendingKey = 'update_policy.etalon_pending.v1';
+
+  int? _build;
+
+  /// Режим чтения и плашка пишутся раз за запуск, а не на каждый опрос.
+  static bool _blockedRecorded = false;
+  static final _bannerPrompted = <String>{};
+
+  @visibleForTesting
+  static void resetJourneyForTest() {
+    _blockedRecorded = false;
+    _bannerPrompted.clear();
+  }
+
+  Map<String, Object> _journeyFields({required bool mandatory}) {
+    final to = current.value.latestBuild;
+    return {'from_build': ?_build, 'to_build': ?to, 'mandatory': mandatory};
+  }
+
+  void _journeyBuild(int? build) {
+    try {
+      if (build == null) return;
+      _build = build;
+      final raw = _prefs.getString(journeyPendingKey);
+      if (raw == null) return;
+      final pending = jsonDecode(raw) as Map<String, dynamic>;
+      final to = pending['to'] as int?;
+      if (to == null) {
+        unawaited(_prefs.remove(journeyPendingKey));
+        return;
+      }
+      if (build < to) return;
+      final from = pending['from'] as int?;
+      final at = pending['at'] as int?;
+      final age = at == null ? null : _clock().millisecondsSinceEpoch - at;
+      Journey.record('app_update', 'updated', {
+        'from_build': ?from,
+        'to_build': to,
+        'prompt_age_ms': ?(age == null || age < 0 ? null : age),
+      });
+      unawaited(_prefs.remove(journeyPendingKey));
+    } catch (_) {}
+  }
+
+  /// Экран или плашка обновления стали видимы (зовётся один раз на показ).
+  void journeyPrompted({required bool mandatory}) {
+    try {
+      final policy = current.value;
+      final since = policy.softAt ?? policy.announceAt;
+      final age = since == null
+          ? null
+          : serverNow().difference(since).inMilliseconds;
+      Journey.record('app_update', 'prompted', {
+        ..._journeyFields(mandatory: mandatory),
+        'prompt_age_ms': ?(age == null || age < 0 ? null : age),
+      });
+      final to = policy.latestBuild;
+      final from = _build;
+      if (to == null || (from != null && to <= from)) return;
+      final raw = _prefs.getString(journeyPendingKey);
+      final old = raw == null
+          ? const <String, dynamic>{}
+          : jsonDecode(raw) as Map<String, dynamic>;
+      final oldTo = old['to'] as int?;
+      unawaited(
+        _prefs.setString(
+          journeyPendingKey,
+          jsonEncode({
+            'from': old['from'] ?? from,
+            'to': oldTo != null && oldTo > to ? oldTo : to,
+            // Возраст считаем от ПЕРВОГО показа: повторы его не обнуляют.
+            'at': old['at'] ?? _clock().millisecondsSinceEpoch,
+          }),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  /// Плашка в списке чатов: один `prompted` за запуск на этап и сборку —
+  /// список чатов пересоздаёт её при каждой навигации.
+  void journeyBannerPrompted() {
+    try {
+      final policy = current.value;
+      if (!_bannerPrompted.add('${policy.stage.name}:${policy.latestBuild}')) {
+        return;
+      }
+      journeyPrompted(mandatory: policy.stage == UpdateStage.hard);
+    } catch (_) {}
+  }
+
+  void journeyDeferred({required bool mandatory}) {
+    try {
+      Journey.record(
+        'app_update',
+        'deferred',
+        _journeyFields(mandatory: mandatory),
+      );
+    } catch (_) {}
+  }
+
+  void _journeyBlocked() {
+    try {
+      if (_blockedRecorded) return;
+      _blockedRecorded = true;
+      Journey.record('app_update', 'blocked', _journeyFields(mandatory: true));
+    } catch (_) {}
+  }
 }

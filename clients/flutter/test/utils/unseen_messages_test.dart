@@ -57,15 +57,12 @@ void main() {
   );
 
   void setReceipt(Room room, {required String eventId, required int ts}) {
-    room.roomAccountData[LatestReceiptState.eventType] = BasicEvent(
-      type: LatestReceiptState.eventType,
-      content: {
-        'global': {
-          'latest': {'e': eventId, 'ts': ts},
-          'others': <String, dynamic>{},
-        },
+    room.receiptState = LatestReceiptState.fromJson({
+      'global': {
+        'latest': {'e': eventId, 'ts': ts},
+        'others': <String, dynamic>{},
       },
-    );
+    });
   }
 
   void setFullyRead(Room room, String eventId) {

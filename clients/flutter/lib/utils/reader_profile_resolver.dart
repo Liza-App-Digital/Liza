@@ -135,7 +135,7 @@ class ReaderProfileResolver {
   }
 
   static bool _valid(String id) =>
-      id.isValidMatrixId && id.sigil == '@' && id.localpart!.isNotEmpty;
+      id.isValidMatrixIdStrict() && id.sigil == '@' && id.localpart!.isNotEmpty;
 
   /// Запустить догрузку, если она нужна: профиль ещё не получен, нет запроса в
   /// полёте и не действует отрицательный кэш. Идемпотентно — вызывать можно

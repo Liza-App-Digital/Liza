@@ -173,6 +173,57 @@ void main() {
     },
   );
 
+  test('разбор зеркала и статуса', () {
+    final data = capsules([
+      {
+        'id': 'm1',
+        'title': 'Из папки',
+        'status': 'ready',
+        'mirror': true,
+        'origin': {'type': 'folder', 'name': 'Prodamus ID'},
+        'published': true,
+        'actions': <String, bool>{},
+      },
+      {'id': 'p1', 'title': 'В обработке', 'status': 'processing'},
+    ]);
+    expect(data.items[0].mirror, isTrue);
+    expect(data.items[0].originType, 'folder');
+    expect(data.items[0].originName, 'Prodamus ID');
+    expect(data.items[1].mirror, isFalse);
+    expect(data.items[1].ready, isFalse);
+    expect(data.items[1].actions, isEmpty);
+  });
+
+  testWidgets(
+    'зеркало подписано источником и без меню; капсула в обработке не открывается',
+    (tester) async {
+      final data = ChatCapsules('capsules', [
+        const ChatCapsule(
+          id: 'm1',
+          title: 'Из папки',
+          mirror: true,
+          originType: 'folder',
+          originName: 'Prodamus ID',
+          published: true,
+        ),
+        const ChatCapsule(id: 'p1', title: 'В обработке', status: 'processing'),
+      ]);
+      await tester.pumpWidget(wrap((_) async => data));
+      // Спиннер «в обработке» крутится вечно — pumpAndSettle не завершится.
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.text('Prodamus ID'), findsOneWidget);
+      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      final processing = tester.widget<ListTile>(
+        find.widgetWithText(ListTile, 'В обработке'),
+      );
+      expect(processing.onTap, isNull);
+    },
+  );
+
   testWidgets(
     'меню капсулы показывает ровно разрешённые действия [AC:RL-chat-details-capsules/5]',
     (tester) async {
@@ -231,8 +282,6 @@ void main() {
     'действие шлёт POST на путь с room_id, после 2xx список перезапрошен [AC:RL-chat-details-capsules/6]',
     (tester) async {
       for (final (label, action, status) in [
-        ('Опубликовать', 'publish', 204),
-        ('Снять с публикации', 'unpublish', 200),
         ('Вернуть из архива', 'restore', 204),
       ]) {
         var loads = 0;
@@ -362,10 +411,10 @@ void main() {
         wrap(
           (_) async => capsules([
             row('a', {
-              'publish': true,
+              'publish': false,
               'unpublish': false,
               'archive': false,
-              'restore': false,
+              'restore': true,
             }),
           ]),
           runAction: (_, _, _) {
@@ -376,7 +425,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       await openMenu(tester, 'Капсула a');
-      await tester.tap(find.text('Опубликовать'));
+      await tester.tap(find.text('Вернуть из архива'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byIcon(Icons.more_horiz), findsNothing);
@@ -408,10 +457,10 @@ void main() {
               loads++;
               return capsules([
                 row('a', {
-                  'publish': true,
+                  'publish': false,
                   'unpublish': false,
                   'archive': false,
-                  'restore': false,
+                  'restore': true,
                 }),
               ]);
             },
@@ -423,7 +472,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         await openMenu(tester, 'Капсула a');
-        await tester.tap(find.text('Опубликовать'));
+        await tester.tap(find.text('Вернуть из архива'));
         await tester.pumpAndSettle();
         expect(find.text(text), findsOneWidget, reason: '$status');
         expect(loads, 1, reason: 'на ошибке список не перезапрашиваем');
@@ -456,10 +505,10 @@ void main() {
               loads++;
               return capsules([
                 row('a', {
-                  'publish': true,
+                  'publish': false,
                   'unpublish': false,
                   'archive': false,
-                  'restore': false,
+                  'restore': true,
                 }),
               ]);
             },
@@ -471,7 +520,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         await openMenu(tester, 'Капсула a');
-        await tester.tap(find.text('Опубликовать'));
+        await tester.tap(find.text('Вернуть из архива'));
         await tester.pumpAndSettle();
         expect(find.text(text), findsOneWidget, reason: body);
         expect(loads, 1, reason: 'на ошибке список не перезапрашиваем');
@@ -503,14 +552,7 @@ void main() {
       expect(parsed.items.single.actions, ChatCapsuleAction.values.toSet());
 
       for (final (label, body) in [
-        (
-          'Опубликовать',
-          '{"capsule_id":"a","published":true,"folders":["f1"],"changed":true}',
-        ),
-        (
-          'Снять с публикации',
-          '{"capsule_id":"a","published":false,"folders":[],"changed":false}',
-        ),
+        // «Опубликовать»/«Снять с публикации» открывают мини-апп, не POST.
         (
           'В архив',
           '{"id":"a","archived":true,"archived_at":"2026-11-13T10:00:00Z","purge_at":"2026-12-13T10:00:00Z"}',

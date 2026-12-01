@@ -10,6 +10,10 @@
 // предикат — полный mxid через геттер `MatrixState.lizaMxid` (не литерал:
 // на локальном стенде mxid другой).
 //
+// С 2026-11-26 (600e740e, liza-skills-registry) витрины MCP в клиенте нет: пункта
+// нет ни в одном чате и ни у одной роли. Кейсы с чужими ботами оставлены — они
+// ловят возврат пункта с наивным гейтом `isAiUser`.
+//
 // С 2026-10-19 (Надежда, В5 18.10) витрина — только developer: роль ставится
 // через РЕАЛЬНЫЙ кэш UserRoleService (applyOwnAccountData), без подмены
 // геттера isCurrentUserDeveloper. Чужие кейсы гоняются ПОД developer — иначе
@@ -28,7 +32,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
-import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../utils/test_client.dart';
@@ -186,50 +189,37 @@ void main() {
     await tester.pump(const Duration(minutes: 1));
   }
 
-  testWidgets(
-    'AC:RL-mcp-showcase-entry-points/11 — пункт есть в DM с Лизой ИИ '
-    'у developer, с меткой «Р»',
-    (tester) async {
-      final room = buildDirectChat(MatrixState.lizaMxid);
-      await openMenu(tester, room);
+  testWidgets('AC:RL-mcp-showcase-entry-points/11 — пункта НЕТ в DM с Лизой ИИ '
+      'и у developer', (tester) async {
+    final room = buildDirectChat(MatrixState.lizaMxid);
+    await openMenu(tester, room);
 
-      final item = find.text('MCP-подключения');
-      expect(
-        item,
-        findsOneWidget,
-        reason:
-            'в DM с живым ассистентом у developer пункт обязан быть — это '
-            'одна из трёх точек входа в витрину',
-      );
-      expect(
-        find.descendant(
-          of: find.ancestor(of: item, matching: find.byType(Row)).first,
-          matching: find.byType(DeveloperMark),
-        ),
-        findsOneWidget,
-        reason: 'скрытый за ролью пункт обязан нести метку «Р»',
-      );
-      await teardownTree(tester);
-    },
-  );
+    // Меню действительно открыто — иначе отсутствие пункта ничего не значит.
+    expect(find.byType(PopupMenuItem<ChatPopupMenuActions>), findsWidgets);
+    expect(
+      find.text('MCP-подключения'),
+      findsNothing,
+      reason:
+          'витрина MCP убрана из клиента (600e740e) — пункт вёл бы на '
+          'несуществующий маршрут /rooms/mcp',
+    );
+    await teardownTree(tester);
+  });
 
-  testWidgets(
-    'AC:RL-mcp-showcase-entry-points/11 — пункта НЕТ в DM с Лизой ИИ '
-    'у обычного пользователя',
-    (tester) async {
-      final room = buildDirectChat(MatrixState.lizaMxid);
-      await openMenu(tester, room, developer: false);
+  testWidgets('AC:RL-mcp-showcase-entry-points/11 — пункта НЕТ в DM с Лизой ИИ '
+      'у обычного пользователя', (tester) async {
+    final room = buildDirectChat(MatrixState.lizaMxid);
+    await openMenu(tester, room, developer: false);
 
-      expect(
-        find.text('MCP-подключения'),
-        findsNothing,
-        reason:
-            'витрина MCP только для developer (Надежда, В5 18.10) — у '
-            'обычного пользователя пункт вёл бы в скрытый раздел',
-      );
-      await teardownTree(tester);
-    },
-  );
+    expect(
+      find.text('MCP-подключения'),
+      findsNothing,
+      reason:
+          'витрина MCP только для developer (Надежда, В5 18.10) — у '
+          'обычного пользователя пункт вёл бы в скрытый раздел',
+    );
+    await teardownTree(tester);
+  });
 
   // ∀ кейсы, где пункта быть НЕ должно. Квантор из требования «в Лиза ИИ»:
   // мультикейс, а не один пример — именно на этих mxid ломается наивный

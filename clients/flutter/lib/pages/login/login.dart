@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/journey_login.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
@@ -53,6 +55,12 @@ class LoginController extends State<Login> {
 
     _coolDown?.cancel();
 
+    LoginAttempt.begin(
+      AppConfig.isLocal || AppConfig.isLocalHost(widget.client.homeserver?.host)
+          ? 'local'
+          : 'password',
+    );
+
     try {
       final username = usernameController.text;
       AuthenticationIdentifier identifier;
@@ -82,9 +90,11 @@ class LoginController extends State<Login> {
         initialDeviceDisplayName: PlatformInfos.clientName,
       );
     } on MatrixException catch (exception) {
+      LoginAttempt.failedWith(exception);
       setState(() => passwordError = exception.errorMessage);
       return setState(() => loading = false);
     } catch (exception) {
+      LoginAttempt.failedWith(exception);
       setState(() => passwordError = exception.toString());
       return setState(() => loading = false);
     }
@@ -104,7 +114,7 @@ class LoginController extends State<Login> {
 
   void _checkWellKnown(String userId) async {
     if (mounted) setState(() => usernameError = null);
-    if (!userId.isValidMatrixId) return;
+    if (!userId.isValidMatrixIdStrict()) return;
     final oldHomeserver = widget.client.homeserver;
     try {
       var newDomain = Uri.https(userId.domain!, '');

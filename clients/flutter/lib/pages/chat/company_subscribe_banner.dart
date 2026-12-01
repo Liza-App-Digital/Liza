@@ -57,7 +57,7 @@ class _CompanySubscribeBannerState extends State<CompanySubscribeBanner> {
     try {
       await widget.room.client.joinRoom(
         company.roomId,
-        serverName: company.via.isEmpty ? null : company.via,
+        via: company.via.isEmpty ? null : company.via,
       );
       if (!mounted) return;
       setState(() => _hidden = true);

@@ -722,8 +722,10 @@ extension LizaChatTopology on Room {
 
   /// Действует ли запрет на ТЕКУЩЕГО пользователя. В комнате без state
   /// `com.liza.channel.no_forwards` — всегда `false`.
-  bool get isContentProtected =>
-      contentProtected(noForwards: noForwards, ownPowerLevel: ownPowerLevel);
+  bool get isContentProtected => contentProtected(
+    noForwards: noForwards,
+    ownPowerLevel: ownPowerLevel.level,
+  );
 
   /// Доступен ли поимённый список участников (база юзеров пространства либо
   /// состав подписчиков канала).
@@ -733,7 +735,7 @@ extension LizaChatTopology on Room {
   bool get canSeeSpaceMembers => canSeeMembersAt(
     isSpace: isSpace,
     isChannel: isChannel,
-    ownPowerLevel: ownPowerLevel,
+    ownPowerLevel: ownPowerLevel.level,
   );
 
   /// Множество user_id, скрытых из витрины списка участников (room state
@@ -748,7 +750,7 @@ extension LizaChatTopology on Room {
   /// Вправе ли ТЕКУЩИЙ пользователь скрывать/возвращать участников
   /// (владелец/админ). Серверный порог записи ниже (`state_default`=50), но
   /// кнопку показываем только админу (PL>=99) — по тексту тикета «функция админа».
-  bool get canHideMembers => ownPowerLevel >= adminPowerLevel;
+  bool get canHideMembers => ownPowerLevel.level >= adminPowerLevel;
 
   /// Скрыт ли [memberId] из витрины списка для ТЕКУЩЕГО пользователя.
   bool isMemberHiddenForMe(String memberId) => isMemberHiddenFor(
@@ -798,7 +800,7 @@ extension LizaChatTopology on Room {
   /// Разрешено ли ТЕКУЩЕМУ пользователю ставить реакции в этой комнате.
   /// Считает порог именно для `m.reaction`, а не для обычного сообщения.
   bool get canSendReaction => canReactAt(
-    ownPowerLevel: ownPowerLevel,
+    ownPowerLevel: ownPowerLevel.level,
     reactionThreshold:
         getState(EventTypes.RoomPowerLevels)?.content
             .tryGetMap<String, Object?>('events')
@@ -820,7 +822,7 @@ extension LizaChatTopology on Room {
   /// на таких каналах реакция не выглядела снимаемой и пользователь не ловил
   /// диалог «Нет прав доступа».
   bool get canRedactOwnReaction => canRedactOwnAt(
-    ownPowerLevel: ownPowerLevel,
+    ownPowerLevel: ownPowerLevel.level,
     redactionThreshold:
         getState(EventTypes.RoomPowerLevels)?.content
             .tryGetMap<String, Object?>('events')

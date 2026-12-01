@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 
 import 'package:liza/pages/chat/events/gallery.dart';
+import 'package:liza/utils/journey_screens.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 
@@ -69,15 +70,19 @@ const int _dividerAlignAttempts = 3;
 /// прочитанное сообщение по центру уводило отсечку за нижний край (Саша Н.,
 /// 2026-10-28). Строка могла ещё не разложиться за один кадр (ленивая сборка
 /// длинной ленты) — несколько попыток. [isAlive] — экран ещё открыт.
-Future<void> alignRowBottomToDivider(
+///
+/// Возвращает, где оказался низ строки после доводки (для «Эталона»), либо
+/// null — строка не разложилась.
+Future<DividerAlignment?> alignRowBottomToDivider(
   AutoScrollController controller,
   String rowId, {
   required bool Function() isAlive,
 }) async {
   var found = false;
+  DividerAlignment? result;
   for (var attempt = 0; attempt < _dividerAlignAttempts; attempt++) {
     await WidgetsBinding.instance.endOfFrame;
-    if (!isAlive() || !controller.hasClients) return;
+    if (!isAlive() || !controller.hasClients) return result;
     final geometry = collectTagGeometry(controller);
     final row = geometry?.tags.firstWhereOrNull((t) => t.eventId == rowId);
     if (geometry == null || row == null) continue;
@@ -90,7 +95,12 @@ Future<void> alignRowBottomToDivider(
       minScrollExtent: position.minScrollExtent,
       maxScrollExtent: position.maxScrollExtent,
     );
-    if ((target - position.pixels).abs() < 1) return;
+    // Прыжок сдвигает строку ровно на разницу пикселей (dividerScrollPixels).
+    result = (
+      dividerBottom: row.rect.bottom + (target - position.pixels),
+      viewportHeight: geometry.viewport.height,
+    );
+    if ((target - position.pixels).abs() < 1) return result;
     controller.jumpTo(target);
   }
   if (!found) {
@@ -99,4 +109,5 @@ Future<void> alignRowBottomToDivider(
       '$_dividerAlignAttempts кадра — отсечка там, где оставил scrollToIndex',
     );
   }
+  return result;
 }

@@ -4,7 +4,6 @@ import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
-import 'package:liza/config/routes.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/liza_share.dart';
@@ -29,12 +28,7 @@ class SettingsView extends StatelessWidget {
     final activeRoute = GoRouter.of(
       context,
     ).routeInformationProvider.value.uri.path;
-    final accountManageUrl = Matrix.of(context)
-        .client
-        .wellKnown
-        ?.additionalProperties
-        .tryGetMap<String, Object?>('org.matrix.msc2965.authentication')
-        ?.tryGet<String>('account');
+    final accountManageUrl = controller.accountManageUrl;
     return Row(
       children: [
         if (LizaThemes.isColumnMode(context)) ...[
@@ -249,14 +243,6 @@ class SettingsView extends StatelessWidget {
                   // Витрина MCP — только developer и отдельным окном вне
                   // настроек (Надежда, В5 18.10): подсветки активного пункта
                   // нет, экран не открывается в колонке настроек.
-                  IfDeveloper(
-                    child: ListTile(
-                      leading: const Icon(Icons.extension_outlined),
-                      title: Text(L10n.of(context).settingsMcpTitle),
-                      trailing: const DeveloperMark(),
-                      onTap: () => context.go(AppRoutes.mcp),
-                    ),
-                  ),
                   IfDeveloper(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,

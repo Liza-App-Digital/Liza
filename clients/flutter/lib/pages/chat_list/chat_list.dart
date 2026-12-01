@@ -411,7 +411,7 @@ class ChatListController extends State<ChatList>
         limit: 20,
       );
 
-      if (searchQuery.isValidMatrixId &&
+      if (searchQuery.isValidMatrixIdStrict() &&
           searchQuery.sigil == '#' &&
           roomSearchResult.chunk.any(
                 (room) => room.canonicalAlias == searchQuery,
@@ -482,7 +482,7 @@ class ChatListController extends State<ChatList>
       // одном источнике — подставляем как есть, тем же паттерном, что и для
       // алиаса комнаты (#) выше. Существование резолвится позже, при старте
       // чата (createRoom/invite), который обязан сходить в federation.
-      if (searchQuery.isValidMatrixId &&
+      if (searchQuery.isValidMatrixIdStrict() &&
           searchQuery.sigil == '@' &&
           merged.any((profile) => profile.userId == searchQuery) == false) {
         merged.add(Profile(userId: searchQuery));

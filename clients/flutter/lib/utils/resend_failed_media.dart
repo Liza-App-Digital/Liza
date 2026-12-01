@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 /// Итог попытки повторить упавшее сообщение.
 enum ResendOutcome {
@@ -73,7 +74,7 @@ class FailedMediaResender {
 
   static Future<void> _run(Event event) async {
     try {
-      await event.sendAgain();
+      await resendPendingFile(event);
     } catch (e) {
       Logs().w('[resend] повтор ${event.eventId} не удался: ${e.runtimeType}');
     } finally {

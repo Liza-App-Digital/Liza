@@ -22,6 +22,7 @@ import 'package:liza/pages/chat/events/message_time.dart';
 import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
+import 'package:liza/utils/pending_send_echo.dart';
 
 import '../../utils/test_client.dart';
 
@@ -202,7 +203,7 @@ void main() {
     (tester) async {
       final failed = member(1, EventStatus.error);
       await pumpAlbum(tester, [member(0, EventStatus.synced), failed]);
-      expect(room.sendingFilePlaceholders[failed.eventId], isNull);
+      expect(room.pendingSendFiles[failed.eventId], isNull);
 
       await tester.tap(find.byKey(const ValueKey('upload-retry-txn-album-1')));
       await tester.pump();
@@ -225,7 +226,7 @@ void main() {
     'повтора: второй тап при повторе в полёте ничего не запускает',
     (tester) async {
       final failed = member(1, EventStatus.error);
-      room.sendingFilePlaceholders[failed.eventId] = MatrixVideoFile(
+      room.pendingSendFiles[failed.eventId] = MatrixVideoFile(
         bytes: Uint8List.fromList([0, 0, 0, 1]),
         name: 'IMG_701.mov',
       );
@@ -240,7 +241,7 @@ void main() {
       expect(FailedMediaResender.isInFlight(failed.eventId), isTrue);
       expect(find.byType(SnackBar), findsNothing);
       expect(
-        room.sendingFilePlaceholders[failed.eventId],
+        room.pendingSendFiles[failed.eventId],
         isNotNull,
         reason: 'байты для повтора не тронуты',
       );

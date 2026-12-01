@@ -32,26 +32,26 @@ Future<Client> _client(String name, String userId) {
 }
 
 Future<void> _join(Client c, String roomId) => c.handleSync(
-      SyncUpdate(
-        nextBatch: 'b-${c.clientName}-$roomId',
-        rooms: RoomsUpdate(
-          join: {
-            roomId: JoinedRoomUpdate(
-              state: [
-                MatrixEvent(
-                  type: EventTypes.RoomCreate,
-                  eventId: '\$c-$roomId',
-                  senderId: c.userID!,
-                  originServerTs: DateTime.now(),
-                  content: const {},
-                  stateKey: '',
-                ),
-              ],
+  SyncUpdate(
+    nextBatch: 'b-${c.clientName}-$roomId',
+    rooms: RoomsUpdate(
+      join: {
+        roomId: JoinedRoomUpdate(
+          state: [
+            MatrixEvent(
+              type: EventTypes.RoomCreate,
+              eventId: '\$c-$roomId',
+              senderId: c.userID!,
+              originServerTs: DateTime.now(),
+              content: const {},
+              stateKey: '',
             ),
-          },
+          ],
         ),
-      ),
-    );
+      },
+    ),
+  ),
+);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -82,7 +82,8 @@ void main() {
           expect(
             clientForPush(clients: order, clientName: target.clientName),
             same(target),
-            reason: 'порядок ${order.map((x) => x.clientName)} → '
+            reason:
+                'порядок ${order.map((x) => x.clientName)} → '
                 '${target.clientName}',
           );
         }
@@ -93,8 +94,10 @@ void main() {
     test('client_name → клиент независимо от типа пуша (комната может не '
         'быть у клиента)', () {
       // clearing без room_id, сторис/сообщение с чужой комнатой — ключ решает.
-      expect(clientForPush(clients: [a, b, c], clientName: b.clientName),
-          same(b));
+      expect(
+        clientForPush(clients: [a, b, c], clientName: b.clientName),
+        same(b),
+      );
       expect(
         clientForPush(
           clients: [a, b, c],
@@ -106,22 +109,24 @@ void main() {
     });
 
     // AC:RL-push-multiaccount-routing/2
-    test('без client_name: единственный клиент с комнатой; sender исключён',
-        () async {
-      const room = '!dm:nadezhda.liza.ru';
-      await _join(b, room);
-      expect(
-        clientForPush(clients: [a, b, c], roomId: room),
-        same(b),
-        reason: 'комната есть только у b',
-      );
-      // Личный чат №2↔№1: комната у a и b, отправитель — b → адресат a.
-      await _join(a, room);
-      expect(
-        clientForPush(clients: [a, b, c], roomId: room, senderId: b.userID),
-        same(a),
-      );
-    });
+    test(
+      'без client_name: единственный клиент с комнатой; sender исключён',
+      () async {
+        const room = '!dm:nadezhda.liza.ru';
+        await _join(b, room);
+        expect(
+          clientForPush(clients: [a, b, c], roomId: room),
+          same(b),
+          reason: 'комната есть только у b',
+        );
+        // Личный чат №2↔№1: комната у a и b, отправитель — b → адресат a.
+        await _join(a, room);
+        expect(
+          clientForPush(clients: [a, b, c], roomId: room, senderId: b.userID),
+          same(a),
+        );
+      },
+    );
 
     // AC:RL-push-multiaccount-routing/3
     test('без client_name и ≥2 кандидатов → детерминированно первый', () async {
@@ -141,25 +146,24 @@ void main() {
     // AC:RL-push-multiaccount-routing/3
     test('ни ключа, ни комнаты → первый клиент (совместимость)', () {
       expect(clientForPush(clients: [b, a]), same(b));
-      expect(
-        clientForPush(clients: [b, a], clientName: 'нет такого'),
-        same(b),
-      );
+      expect(clientForPush(clients: [b, a], clientName: 'нет такого'), same(b));
     });
   });
 
   group('pushNotificationId', () {
     // AC:RL-push-multiaccount-routing/6
-    test('два аккаунта в одной комнате → два разных id; тот же аккаунт → тот же',
-        () {
-      const room = '!r:nadezhda.liza.ru';
-      final idB = pushNotificationId(b.clientName, room);
-      final idC = pushNotificationId(c.clientName, room);
-      expect(idB, isNot(equals(idC)));
-      expect(pushNotificationId(b.clientName, room), idB);
-      // старый одноклиентный id (roomId.hashCode) не совпадает с новым
-      expect(idB, isNot(equals(room.hashCode)));
-    });
+    test(
+      'два аккаунта в одной комнате → два разных id; тот же аккаунт → тот же',
+      () {
+        const room = '!r:nadezhda.liza.ru';
+        final idB = pushNotificationId(b.clientName, room);
+        final idC = pushNotificationId(c.clientName, room);
+        expect(idB, isNot(equals(idC)));
+        expect(pushNotificationId(b.clientName, room), idB);
+        // старый одноклиентный id (roomId.hashCode) не совпадает с новым
+        expect(idB, isNot(equals(room.hashCode)));
+      },
+    );
   });
 
   // ledger:RL-push-active-room-native-suppress
@@ -173,7 +177,11 @@ void main() {
           foreground: true,
           clientCount: 1,
         ),
-        {'roomId': '!support:s', 'clientName': 'Liza macos', 'singleClient': true},
+        {
+          'roomId': '!support:s',
+          'clientName': 'Liza macos',
+          'singleClient': true,
+        },
       );
       expect(
         nativeActiveRoomPayload(
@@ -212,23 +220,31 @@ void main() {
     // AC:RL-push-multiaccount-routing/5
     test('гасит баннер только если активная комната принадлежит адресату', () {
       const room = '!dm:nadezhda.liza.ru';
-      bool f({required String clientName, String? active, String? activeClient,
-          bool resumed = true}) =>
-          pushInActiveRoomFor(
-            roomId: room,
-            activeRoomId: active,
-            activeClientName: activeClient,
-            clientName: clientName,
-            resumed: resumed,
-          );
+      bool f({
+        required String clientName,
+        String? active,
+        String? activeClient,
+        bool resumed = true,
+      }) => pushInActiveRoomFor(
+        roomId: room,
+        activeRoomId: active,
+        activeClientName: activeClient,
+        clientName: clientName,
+        resumed: resumed,
+      );
       // активен b в этой комнате, пуш адресован b → haptic-only
       expect(f(clientName: 'b', active: room, activeClient: 'b'), isTrue);
       // активен b в этой комнате, пуш адресован a (та же общая комната) → баннер
       expect(f(clientName: 'a', active: room, activeClient: 'b'), isFalse);
       // другая комната / не resumed → баннер
-      expect(f(clientName: 'b', active: '!other:x', activeClient: 'b'), isFalse);
-      expect(f(clientName: 'b', active: room, activeClient: 'b', resumed: false),
-          isFalse);
+      expect(
+        f(clientName: 'b', active: '!other:x', activeClient: 'b'),
+        isFalse,
+      );
+      expect(
+        f(clientName: 'b', active: room, activeClient: 'b', resumed: false),
+        isFalse,
+      );
       // одноклиентная совместимость: activeClientName == null → как раньше
       expect(f(clientName: 'b', active: room), isTrue);
     });
@@ -256,19 +272,24 @@ void main() {
 
   group('pushClientNameFromRaw', () {
     // AC:RL-push-multiaccount-routing/1
-    test('ключ читается из сырой карты; PushNotification.fromJson его теряет',
-        () {
-      final raw = <String, dynamic>{
-        'room_id': '!r:x',
-        'event_id': r'$e',
-        'client_name': 'Liza-1786629781847',
-      };
-      expect(pushClientNameFromRaw(raw), 'Liza-1786629781847');
-      expect(pushClientNameFromRaw({'client_name': ''}), isNull);
-      expect(pushClientNameFromRaw(null), isNull);
-      // red-proof: типизированный объект ключ не несёт — читать надо сырьё
-      expect(PushNotification.fromJson(raw).toJson().containsKey('client_name'),
-          isFalse);
-    });
+    test(
+      'ключ читается из сырой карты; в PushNotification поля под него нет',
+      () {
+        final raw = <String, dynamic>{
+          'room_id': '!r:x',
+          'event_id': r'$e',
+          'client_name': 'Liza-1786629781847',
+        };
+        expect(pushClientNameFromRaw(raw), 'Liza-1786629781847');
+        expect(pushClientNameFromRaw({'client_name': ''}), isNull);
+        expect(pushClientNameFromRaw(null), isNull);
+        // Типизированного поля нет: до matrix 14.1 fromJson ключ терял, с 14.1
+        // кладёт в additionalProperties — источник по-прежнему сырая карта.
+        expect(
+          PushNotification.fromJson(raw).additionalProperties['client_name'],
+          'Liza-1786629781847',
+        );
+      },
+    );
   });
 }

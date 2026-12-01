@@ -1,17 +1,41 @@
 #!/bin/sh -ve
 
-version=$(yq ".dependencies.flutter_vodozemac" < pubspec.yaml)
-version=$(expr "$version" : '\^*\(.*\)')
-git clone https://github.com/famedly/dart-vodozemac.git -b ${version} .vodozemac
+flutter pub get
+
+# WASM собираем из того же релиза dart-vodozemac, что и Dart-пакет `vodozemac`
+# (dart/ в том же репо), который реально стоит в pubspec.lock. Тег из диапазона
+# `flutter_vodozemac: ^0.7.0` в pubspec.yaml промахивается: lock берёт 0.7.1, а
+# с 0.9.1 теги пишутся как `v0.9.1` — `git clone -b 0.9.1` падает.
+version=$(yq '.packages.vodozemac.version' < pubspec.lock)
+rm -rf .vodozemac
+git clone --depth 1 https://github.com/famedly/dart-vodozemac.git -b "${version}" .vodozemac \
+  || git clone --depth 1 https://github.com/famedly/dart-vodozemac.git -b "v${version}" .vodozemac
+
+# Гейт: биндинги, собранные не из того исходника, грузятся, но в рантайме
+# flutter_rust_bridge падает на несовпадении content hash — E2EE на Web мёртв,
+# а сборка «зелёная». Сверяем хэш клона с хэшем Dart-пакета из pub-cache.
+pkg_dir=$(python3 -c 'import json,sys
+from urllib.parse import urlparse, unquote
+for p in json.load(open(".dart_tool/package_config.json"))["packages"]:
+    if p["name"] == "vodozemac":
+        print(unquote(urlparse(p["rootUri"]).path))' )
+want=$(grep -o 'rustContentHash => -*[0-9]*' "$pkg_dir/lib/src/generated/frb_generated.dart")
+got=$(grep -o 'rustContentHash => -*[0-9]*' .vodozemac/dart/lib/src/generated/frb_generated.dart)
+if [ -z "$want" ] || [ "$want" != "$got" ]; then
+  echo "✗ vodozemac ${version}: rustContentHash клона ($got) ≠ pub-пакета ($want)" >&2
+  exit 1
+fi
+
 cd .vodozemac
-cargo install flutter_rust_bridge_codegen
+# Уже установленный codegen не переустанавливаем: `cargo install` и тогда идёт в
+# индекс crates.io, а без сети (или в кэше CI) это лишний отказ/10 минут.
+command -v flutter_rust_bridge_codegen >/dev/null || cargo install flutter_rust_bridge_codegen
 flutter_rust_bridge_codegen build-web --dart-root dart --rust-root $(readlink -f rust) --release
 cd ..
 rm -f ./assets/vodozemac/vodozemac_bindings_dart*
 mv .vodozemac/dart/web/pkg/vodozemac_bindings_dart* ./assets/vodozemac/
 rm -rf .vodozemac
 
-flutter pub get
 flutter gen-l10n
 
 dart compile js ./web/native_executor.dart -o ./web/native_executor.js -m

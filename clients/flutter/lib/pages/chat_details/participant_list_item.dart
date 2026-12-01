@@ -71,7 +71,7 @@ class ParticipantListItem extends StatelessWidget {
     if (member == null) return null;
     final l10n = L10n.of(context);
     final inSpace = member.membershipInSpace != null;
-    final ownPl = user.powerLevel;
+    final ownPl = user.powerLevel.level;
 
     // Владелец (100) — отдельная роль механики ВК: «Админ компании» под ним
     // путал бы, кто может снимать админов. Не голое «Владелец» — его уже
@@ -116,7 +116,10 @@ class ParticipantListItem extends StatelessWidget {
             : L10n.of(context).leftTheChat,
     };
 
-    final permissionBatch = memberRoleLabel(L10n.of(context), user.powerLevel);
+    final permissionBatch = memberRoleLabel(
+      L10n.of(context),
+      user.powerLevel.level,
+    );
 
     // Баг №4 (Android): используем ОДНУ переменную и для условия тапа, и
     // для Avatar.storyRing ниже - конфликт двух GestureDetector решаем
@@ -212,7 +215,7 @@ class ParticipantListItem extends StatelessWidget {
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: user.powerLevel >= adminPowerLevel
+                    color: user.powerLevel.level >= adminPowerLevel
                         ? theme.colorScheme.tertiary
                         : theme.colorScheme.tertiaryContainer,
                     borderRadius: BorderRadius.circular(6),
@@ -221,7 +224,7 @@ class ParticipantListItem extends StatelessWidget {
                     permissionBatch,
                     style: theme.textTheme.labelSmall?.copyWith(
                       fontSize: 10,
-                      color: user.powerLevel >= adminPowerLevel
+                      color: user.powerLevel.level >= adminPowerLevel
                           ? theme.colorScheme.onTertiary
                           : theme.colorScheme.onTertiaryContainer,
                     ),

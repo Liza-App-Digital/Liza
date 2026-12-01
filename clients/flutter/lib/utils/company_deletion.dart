@@ -27,7 +27,7 @@ LeaveActionKind leaveActionKindFor(BuildContext context, Room room) =>
           room.id == Matrix.of(context).singleSpaceService.mainRootSpaceId,
       isChannel: room.isChannel,
       isSpace: room.isSpace,
-      isAdmin: room.ownPowerLevel >= adminPowerLevel,
+      isAdmin: room.ownPowerLevel.level >= adminPowerLevel,
     );
 
 /// «Удалить компанию через поддержку» (LABA-2533): подтверждение → DM с

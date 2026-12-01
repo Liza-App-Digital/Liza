@@ -652,7 +652,7 @@ void main() {
         () => L10n.delegate.load(const Locale('ru')),
       ))!;
       expect(
-        e.calcLocalizedBodyFallback(MatrixLocals(l10n)),
+        e.calcLocalizedBody(MatrixLocals(l10n)),
         'Корзина: 3 товара',
       );
     });

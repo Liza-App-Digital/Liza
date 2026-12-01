@@ -203,7 +203,7 @@ Future<DeepLinkTarget> resolveInviteTarget({
         opened: outcome.opened,
       );
     }
-    return resolveInviteTargetFromResult(
+    return await resolveInviteTargetFromResult(
       result: result,
       code: code,
       awaitRoom: (roomId, {required expectSpace}) => waitForRoomInSync(

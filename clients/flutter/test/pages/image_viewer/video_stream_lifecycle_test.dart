@@ -19,6 +19,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/image_viewer/carousel_video_controls.dart';
 import 'package:liza/pages/image_viewer/video_player.dart';
 import 'package:liza/utils/e2ee_media_proxy.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import '../../utils/test_client.dart';
 
 class _Backend extends PlatformPlayer {
@@ -916,7 +917,7 @@ void main() {
   ) async {
     final event = video();
     (event.content['file'] as Map).remove('url');
-    room.sendingFilePlaceholders[event.eventId] = MatrixFile(
+    room.pendingSendFiles[event.eventId] = MatrixFile(
       bytes: Uint8List.fromList(List.generate(32, (i) => i)),
       name: 'initial.mp4',
     );

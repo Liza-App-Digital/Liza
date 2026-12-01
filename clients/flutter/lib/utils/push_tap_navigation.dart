@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
 import '../pages/stories/story_viewer.dart';
+import 'journey_screens.dart';
 import 'push_probe_api.dart';
 import 'push_tap_target.dart';
 
@@ -33,6 +34,8 @@ void navigatePushTap({
   final target = resolvePushTapTarget(client, roomId, eventId);
   switch (target) {
     case RoomTapTarget(:final routePath):
+      // «Эталон» room_open: экран чата отметит открытие как пришедшее из пуша.
+      RoomOpenPushMark.mark(roomId);
       router.go(routePath);
     case StoryTapTarget(
         :final roomIds,

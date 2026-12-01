@@ -99,4 +99,35 @@ void main() {
     expect(calls, 1);
     expect(CallLink.urlOf(room), 'https://keep.example/j/2');
   });
+
+  // AC:RL-call-link-copy/7 — ledger:RL-call-link-copy
+  test('не-http(s) ссылку из state не показываем; пробелы обрезаем', () async {
+    for (final bad in [
+      'file:///etc/hosts',
+      'intent:#Intent;end',
+      'tel:+7',
+      '   ',
+      '@x:y',
+    ]) {
+      final (_, room, _) = await _setup(localUrl: bad);
+      expect(CallLink.urlOf(room), isNull, reason: bad);
+    }
+    final (_, room, _) = await _setup(localUrl: '  HTTPS://t.example/j/1 ');
+    expect(CallLink.urlOf(room), 'HTTPS://t.example/j/1');
+  });
+
+  // AC:RL-call-link-copy/9 — ledger:RL-call-link-copy
+  test(
+    'сверка с сервером нормализует так же, как urlOf: нет ложного расхождения',
+    () async {
+      final (_, room, api) = await _setup(localUrl: 'https://x.example/j/1');
+      api.api['GET']![_path] = (_) => {'url': '  https://x.example/j/1 '};
+      expect(await CallLink.sync(room, force: true), isFalse);
+
+      final (_, room2, api2) = await _setup();
+      api2.api['GET']![_path] = (_) => {'url': 'file:///etc/hosts'};
+      expect(await CallLink.sync(room2, force: true), isFalse);
+      expect(CallLink.urlOf(room2), isNull);
+    },
+  );
 }

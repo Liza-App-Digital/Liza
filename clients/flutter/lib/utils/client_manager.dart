@@ -2,7 +2,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import 'package:collection/collection.dart';
 import 'package:desktop_notifications/desktop_notifications.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_vodozemac/flutter_vodozemac.dart' as vod;
@@ -22,6 +21,7 @@ import 'package:liza/utils/mcp_connections.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/init_with_restore.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/share_keys_with.dart';
 import 'matrix_sdk_extensions/flutter_matrix_dart_sdk_database/builder.dart';
 
 abstract class ClientManager {
@@ -270,11 +270,7 @@ abstract class ClientManager {
       // идемпотентны по txnId — дублей не будет.
       sendTimelineEventTimeout: const Duration(seconds: 30),
       enableDehydratedDevices: true,
-      shareKeysWith:
-          ShareKeysWith.values.singleWhereOrNull(
-            (share) => share.name == shareKeysWith,
-          ) ??
-          ShareKeysWith.all,
+      shareKeysWith: shareKeysWithFromName(shareKeysWith),
       convertLinebreaksInFormatting: false,
       onSoftLogout: enableSoftLogout
           ? (client) async {

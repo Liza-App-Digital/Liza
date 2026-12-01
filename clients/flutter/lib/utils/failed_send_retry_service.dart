@@ -6,6 +6,7 @@ import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 
 /// Досылает упавшие голосовые/медиа-сообщения, когда связь с сервером
 /// возвращается.
@@ -19,7 +20,7 @@ import 'package:liza/utils/upload_progress_tracker.dart';
 /// Живёт на уровне `MatrixState` (НЕ `ChatController`): целевой сценарий —
 /// «отправил голосовое → упало → УШЁЛ из чата → связь вернулась». Подписка,
 /// привязанная к экрану чата, умерла бы вместе с ним. Событие в `error` и его
-/// байты (`room.sendingFilePlaceholders`) живут на `Room` независимо от
+/// байты (`room.pendingSendFiles`) живут на `Room` независимо от
 /// открытости чата.
 ///
 /// Логика инъектируема (поток статуса, поставщик комнат, флаг foreground,
@@ -39,14 +40,14 @@ class FailedSendRetryService {
         _debounce = debounce;
 
   /// Production-обёртка: собрать упавшее медиа со всех комнат по ключам
-  /// `sendingFilePlaceholders` (= txid'ы медиа с ЖИВЫМИ байтами; по построению
+  /// `pendingSendFiles` (= txid'ы медиа с ЖИВЫМИ байтами; по построению
   /// `!isUnresendableMissingMedia`). Переживает закрытие чата — данные на `Room`.
   static Future<List<Event>> collectFailedMediaEvents(
     List<Room> Function() rooms,
   ) async {
     final events = <Event>[];
     for (final room in rooms()) {
-      for (final txid in room.sendingFilePlaceholders.keys.toList()) {
+      for (final txid in room.pendingSendFiles.keys.toList()) {
         // getEventById при отсутствии события в БД уходит в СЕТЬ
         // (client.getOneRoomEvent) — а мы зовём его сразу на возврате связи,
         // когда сеть ещё нестабильна. Необработанное исключение прервало бы

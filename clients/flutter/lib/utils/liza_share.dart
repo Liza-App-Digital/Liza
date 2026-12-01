@@ -32,9 +32,12 @@ abstract class LizaShare {
     }
     await Clipboard.setData(ClipboardData(text: text));
     if (!context.mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(L10n.of(context).copiedToClipboard)));
+    // Повторный тап не копит очередь одинаковых снекбаров.
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(L10n.of(context).copiedToClipboard)),
+      );
     return;
   }
 
