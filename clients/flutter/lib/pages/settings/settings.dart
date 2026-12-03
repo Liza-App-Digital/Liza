@@ -230,12 +230,12 @@ class SettingsController extends State<Settings> {
 
   void checkHandleGate() async {
     final matrix = Matrix.of(context);
-    final service = widget.handleService ??
+    final service =
+        widget.handleService ??
         (_ownHandleService ??= UserHandleService(
           baseUrl: AppConfig.authProxyBaseUrl,
           accessTokenProvider: () => matrix.client.accessToken,
-          serverNameProvider: () =>
-              matrix.client.userID?.split(':').last ?? '',
+          serverNameProvider: () => matrix.client.userID?.split(':').last ?? '',
         ));
     HandleState state;
     try {
@@ -277,9 +277,6 @@ class SettingsController extends State<Settings> {
   bool? showChatBackupBanner;
 
   void firstRunBootstrapAction([dynamic _]) async {
-    // Defence-in-depth: the toggle that triggers this is wrapped in
-    // IfDeveloper, but never trust UI to be the only gate.
-    if (!Matrix.of(context).isCurrentUserDeveloper) return;
     if (showChatBackupBanner != true) {
       showOkAlertDialog(
         context: context,

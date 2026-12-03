@@ -5,8 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
-import 'package:liza/utils/news_audience.dart';
-import 'package:liza/utils/unseen_messages.dart';
+import 'package:liza/utils/unread_dot.dart';
 
 class UnreadBubble extends StatelessWidget {
   final Room room;
@@ -25,14 +24,13 @@ class UnreadBubble extends StatelessWidget {
 
   Widget _build(BuildContext context) {
     final theme = Theme.of(context);
-    // Хвост — пост Liza News для других платформ: серверный счётчик вырос, но
-    // на этом устройстве читать нечего (см. hasNewsAudienceHiddenTail).
-    final newsHiddenTail = room.hasNewsAudienceHiddenTail;
-    final unread = room.isUnread && !newsHiddenTail;
-    final hasNotifications = room.notificationCount > 0 && !newsHiddenTail;
-    // Порядковый hasUnseenMessages, а не SDK-hasNewMessages: тот сравнивает ts
-    // КВИТАНЦИИ с ts события и залипает точкой у прочитанной комнаты.
-    final hasNewMessages = room.hasUnseenMessages && !newsHiddenTail;
+    // Единый предикат с датчиком `unread_dot` Эталона (utils/unread_dot.dart):
+    // порядковый hasUnseenMessages, а не SDK-hasNewMessages, и скрытый хвост
+    // Liza News (см. hasNewsAudienceHiddenTail).
+    final dot = UnreadDotState.of(room);
+    final unread = dot.unread;
+    final hasNotifications = dot.hasNotifications;
+    final hasNewMessages = dot.hasNewMessages;
     final displayCount = hasNotifications ? room.notificationCount : null;
     final unreadBubbleSize = unread || hasNewMessages
         ? room.notificationCount > 0

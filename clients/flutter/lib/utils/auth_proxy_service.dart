@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -28,6 +29,7 @@ class AuthTokenResponse {
   final String loginToken;
   final String serverName;
   final String userId;
+
   /// Возвращается backend'ом при polling invite-сессии (inviteCode),
   /// чтобы клиент мог вызвать redeemInvite после логина.
   final String? inviteCode;
@@ -61,19 +63,17 @@ class AuthAccount {
   });
 
   factory AuthAccount.fromJson(Map<String, dynamic> json) => AuthAccount(
-        serverName: json['server_name'] as String,
-        localpart: json['localpart'] as String,
-        isDefault: json['is_default'] as bool? ?? false,
-      );
+    serverName: json['server_name'] as String,
+    localpart: json['localpart'] as String,
+    isDefault: json['is_default'] as bool? ?? false,
+  );
 }
 
 /// Response from GET /api/auth/select
 class AuthSelectListResponse {
   final List<AuthAccount> accounts;
 
-  const AuthSelectListResponse({
-    required this.accounts,
-  });
+  const AuthSelectListResponse({required this.accounts});
 
   factory AuthSelectListResponse.fromJson(Map<String, dynamic> json) =>
       AuthSelectListResponse(
@@ -98,11 +98,11 @@ class InviteLinkInfo {
   });
 
   factory InviteLinkInfo.fromJson(Map<String, dynamic> j) => InviteLinkInfo(
-        code: j['code'] as String,
-        url: j['url'] as String,
-        createdAt: DateTime.parse(j['created_at'] as String),
-        createdByMxid: j['created_by_mxid'] as String,
-      );
+    code: j['code'] as String,
+    url: j['url'] as String,
+    createdAt: DateTime.parse(j['created_at'] as String),
+    createdByMxid: j['created_by_mxid'] as String,
+  );
 }
 
 /// Ответ PUT /invite/v1/channels/handle
@@ -178,15 +178,15 @@ class MemberBlockInfo {
   });
 
   factory MemberBlockInfo.fromJson(Map<String, dynamic> j) => MemberBlockInfo(
-        mxid: j['mxid'] as String,
-        status: j['status'] as String? ?? 'removed',
-        reason: j['reason'] as String?,
-        displayName: j['display_name'] as String?,
-        blockedByMxid: j['blocked_by_mxid'] as String?,
-        createdAt: j['created_at'] != null
-            ? DateTime.tryParse(j['created_at'] as String)
-            : null,
-      );
+    mxid: j['mxid'] as String,
+    status: j['status'] as String? ?? 'removed',
+    reason: j['reason'] as String?,
+    displayName: j['display_name'] as String?,
+    blockedByMxid: j['blocked_by_mxid'] as String?,
+    createdAt: j['created_at'] != null
+        ? DateTime.tryParse(j['created_at'] as String)
+        : null,
+  );
 }
 
 /// Response from POST /invite/v1/links/<code>/redeem
@@ -258,6 +258,7 @@ class AuthCallbackData {
   final String? userId;
   final String? sessionState;
   final String? error;
+
   /// room_id из invite_action — приходит только для invite-сессий
   /// через deep-link (camelCase inviteRoomId или snake_case invite_room_id).
   final String? inviteRoomId;
@@ -334,10 +335,7 @@ class AuthProxyServerException implements Exception {
   final String serverError;
   final int? statusCode;
 
-  const AuthProxyServerException({
-    required this.serverError,
-    this.statusCode,
-  });
+  const AuthProxyServerException({required this.serverError, this.statusCode});
 
   @override
   String toString() =>
@@ -351,7 +349,21 @@ class AuthProxyService {
   static final Uri _baseUri = Uri.https(AppConfig.authProxyBaseUrl, '');
 
   AuthProxyService({http.Client? httpClient})
-      : _httpClient = httpClient ?? CustomHttpClient.createHTTPClient();
+    : _httpClient = httpClient ?? CustomHttpClient.createHTTPClient();
+
+  /// Дедлайн на ответ идемпотентных GET. У `CustomHttpClient` только
+  /// connect/idle-таймауты сокета, а SDK-дедлайн 30 мин сюда не доходит —
+  /// молчащий сервер держал экран входа спиннером. POST не ограничиваем:
+  /// `.timeout` не отменяет запрос, повторный тап дал бы дубль побочного эффекта.
+  static const Duration _getDeadline = Duration(seconds: 30);
+
+  Future<http.Response> _get(Uri url, {Map<String, String>? headers}) async {
+    try {
+      return await _httpClient.get(url, headers: headers).timeout(_getDeadline);
+    } on TimeoutException {
+      throw AuthProxyException('Request timed out: ${url.path}');
+    }
+  }
 
   Map<String, dynamic> _decodeResponse(http.Response response) {
     Map<String, dynamic> body;
@@ -393,7 +405,7 @@ class AuthProxyService {
     );
     Logs().i('[AuthProxy] Initiating login: $url');
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(url);
+    final response = await _get(url);
     Logs().i(
       '[AuthProxy] initiateLogin: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -424,7 +436,7 @@ class AuthProxyService {
     );
     Logs().i('[AuthProxy] Initiating registration: $url');
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(url);
+    final response = await _get(url);
     Logs().i(
       '[AuthProxy] initiateRegistration: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -444,7 +456,7 @@ class AuthProxyService {
     );
     Logs().i('[AuthProxy] Fetching accounts');
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(url);
+    final response = await _get(url);
     Logs().i(
       '[AuthProxy] getAccounts: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -455,15 +467,13 @@ class AuthProxyService {
 
   /// Poll session status. Returns raw JSON map.
   /// GET /api/auth/status?session_state=...
-  Future<Map<String, dynamic>> getStatus({
-    required String sessionState,
-  }) async {
+  Future<Map<String, dynamic>> getStatus({required String sessionState}) async {
     final url = _baseUri.replace(
       path: '/api/auth/status',
       queryParameters: {'session_state': sessionState},
     );
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(url);
+    final response = await _get(url);
     Logs().v(
       '[AuthProxy] getStatus: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -473,9 +483,7 @@ class AuthProxyService {
 
   /// Request a fresh login token for an already-completed session.
   /// POST /api/auth/refresh_token
-  Future<AuthTokenResponse> refreshToken({
-    required String sessionState,
-  }) async {
+  Future<AuthTokenResponse> refreshToken({required String sessionState}) async {
     final url = _baseUri.replace(path: '/api/auth/refresh_token');
     Logs().i('[AuthProxy] Refreshing token for session');
     final sw = Stopwatch()..start();
@@ -725,7 +733,7 @@ class AuthProxyService {
   Future<ChannelHandleResolved?> resolveChannelHandle(String handle) async {
     final url = _baseUri.replace(path: '/invite/v1/channels/$handle');
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(url);
+    final response = await _get(url);
     Logs().v(
       '[AuthProxy] resolveChannelHandle: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -750,7 +758,7 @@ class AuthProxyService {
     );
     Logs().i('[AuthProxy] resolveChannelHandleForRoom: room=$roomId');
     final sw = Stopwatch()..start();
-    final response = await _httpClient.get(
+    final response = await _get(
       url,
       headers: {'Authorization': 'Bearer $accessToken'},
     );
@@ -774,7 +782,7 @@ class AuthProxyService {
       path: '/invite/v1/rooms/${Uri.encodeComponent(roomId)}/blocks',
       queryParameters: {'server_name': serverName},
     );
-    final response = await _httpClient.get(
+    final response = await _get(
       url,
       headers: {'Authorization': 'Bearer $accessToken'},
     );

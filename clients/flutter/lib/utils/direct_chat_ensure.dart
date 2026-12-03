@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/dm_encryption_policy.dart';
+
 /// In-flight вызовы `startDirectChat` per Client → mxid. Expando GC-ится вместе
 /// с клиентом — централизованной точки «клиент удалён» в MatrixState нет.
 final _inFlight = Expando<Map<String, Future<String>>>('ensureDirectChat');
@@ -39,22 +41,44 @@ Duration ensureDirectChatTimeout = const Duration(seconds: 30);
 /// запрос» во время фонового `_ensureLizaDm` получил бы основной DM, а не новый.
 /// Двойной тап по-прежнему даёт одну комнату, последовательные вызовы — новые.
 extension EnsureDirectChat on Client {
+  /// Шифрование нового DM решает [decider] (по умолчанию — глобальный слот
+  /// [DmEncryption.decider], LABA-3049): боты, неизвестная роль, нет ключей
+  /// собеседника ⇒ нешифрованный DM. Решение считается ОДИН раз внутри
+  /// мемо-future — параллельный вызов получит ту же комнату, ключ мемо прежний.
+  /// Для уже существующего DM решение не запрашивается (SDK вернёт его как есть).
   Future<String> ensureDirectChat(
     String mxid, {
     List<StateEvent>? initialState,
     bool forceNew = false,
+    DmEncryptionDecider? decider,
   }) {
     final map = _inFlight[this] ??= {};
     final key = forceNew ? '$mxid#new' : mxid;
     final pending = map[key] ??=
-        startDirectChat(
+        _startDirectChat(
           mxid,
-          enableEncryption: false,
           initialState: initialState,
-          skipExistingChat: forceNew,
+          forceNew: forceNew,
+          decider: decider ?? DmEncryption.decider,
         ).whenComplete(() {
           map.remove(key);
         });
     return pending.timeout(ensureDirectChatTimeout);
+  }
+
+  Future<String> _startDirectChat(
+    String mxid, {
+    required List<StateEvent>? initialState,
+    required bool forceNew,
+    required DmEncryptionDecider? decider,
+  }) async {
+    final isNew = forceNew || getDirectChatFromUserId(mxid) == null;
+    final encrypt = decider != null && isNew && await decider(this, mxid);
+    return startDirectChat(
+      mxid,
+      enableEncryption: encrypt,
+      initialState: initialState,
+      skipExistingChat: forceNew,
+    );
   }
 }

@@ -19,7 +19,6 @@ import 'package:liza/pages/chat/mini_app_contact.dart';
 import 'package:liza/pages/chat/mini_app_frame_messages.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_permissions.dart';
-import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/utils/journey_screens.dart';
 import 'package:liza/utils/miniapp_start_path.dart';

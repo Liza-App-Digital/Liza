@@ -43,12 +43,27 @@ void main() {
     expect(stuck().first.containsKey('surface'), isFalse);
   });
 
-  test('потолок avatar = 50 на запуск', () {
+  test('потолок avatar на запуск', () {
     // AC:RL-etalon-client-points/8
-    for (var i = 0; i < 80; i++) {
+    for (var i = 0; i < 200; i++) {
       MxcImage.recordAvatarStuck('mxc://a.org/$i');
     }
     expect(stuck(), hasLength(Journey.sessionCaps['avatar']));
+  });
+
+  test('удачные показы фото не вытесняют сбои из общего потолка', () {
+    // AC:RL-etalon-client-points/8
+    for (var i = 0; i < 300; i++) {
+      MxcImage.recordAvatarPhoto('mxc://a.org/p$i', loadMs: 100);
+    }
+    final photos = sink.finishes.where((e) => e['outcome'] == 'photo');
+    expect(photos, hasLength(80));
+    expect(photos.first['load_ms'], 100);
+    MxcImage.recordAvatarPhoto('mxc://a.org/p0');
+    for (var i = 0; i < 60; i++) {
+      MxcImage.recordAvatarStuck('mxc://a.org/s$i');
+    }
+    expect(stuck(), hasLength(60));
   });
 
   test('дедуп-набор ограничен 512: вытесненный mxc пишется снова', () {

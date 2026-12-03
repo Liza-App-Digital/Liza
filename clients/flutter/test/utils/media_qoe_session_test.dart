@@ -1,3 +1,4 @@
+// ledger:RL-etalon-sensor-coverage
 // ledger:RL-media-qoe-beacon
 import 'dart:convert';
 
@@ -225,6 +226,29 @@ void main() {
     test('без приёмника — молча ничего', () {
       MediaQoe.sink = null;
       expect(() => session().finishError(), returnsNormally);
+    });
+  });
+
+  group('AC:RL-etalon-sensor-coverage/6 — класс провала просмотра в маяке', () {
+    for (final (reason, wire) in const [
+      ('io-error', 'io_error'),
+      ('swap-failed', 'swap_failed'),
+      ('http-5xx', 'http_server'),
+      ('http-4xx', 'http_client'),
+      ('libmpv-fatal', 'libmpv_fatal'),
+    ]) {
+      test('$reason → error_kind=$wire', () {
+        session().finishError(errorKind: reason);
+        expect(sink.finishes.last['error_kind'], wire);
+      });
+    }
+    test('без причины и при успехе error_kind нет', () {
+      session().finishError();
+      expect(sink.finishes.last.containsKey('error_kind'), isFalse);
+      session()
+        ..markFirstFrame(byDeadline: false)
+        ..finishExit();
+      expect(sink.finishes.last.containsKey('error_kind'), isFalse);
     });
   });
 }

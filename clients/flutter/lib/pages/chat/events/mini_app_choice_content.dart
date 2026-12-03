@@ -397,6 +397,13 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
       case 'start_task':
         if (!mounted || (button.taskId ?? '').isEmpty) return;
         final title = button.taskTitle ?? L10n.of(context).skillKeyTitle;
+        for (final existing in widget.event.room.client.rooms) {
+          final marker = existing.getState('com.liza.skill.task')?.content;
+          if (marker?.tryGet<String>('task_id') == button.taskId) {
+            context.go('/rooms/${Uri.encodeComponent(existing.id)}');
+            return;
+          }
+        }
         final roomId = await createLizaRequestRoom(
           widget.event.room.client,
           MatrixState.lizaMxid,

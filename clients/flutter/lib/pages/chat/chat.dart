@@ -15,6 +15,7 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:matrix/matrix.dart';
 import 'package:http/http.dart' as http;
+import 'package:liza/utils/backup_nudge.dart';
 import 'package:liza/utils/push_contract_session.dart';
 import 'package:liza/utils/confirmed_read_state.dart';
 import 'package:liza/utils/app_badge.dart';
@@ -747,6 +748,9 @@ class ChatController extends State<ChatPageWithRoom>
 
     _loadDraft();
     WidgetsBinding.instance.addPostFrameCallback(_shareItems);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) BackupNudge.maybeShow(context, room);
+    });
     super.initState();
     _displayChatDetailsColumn = ValueNotifier(
       AppSettings.displayChatDetailsColumn.value,

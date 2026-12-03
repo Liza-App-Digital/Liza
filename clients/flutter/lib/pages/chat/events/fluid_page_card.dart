@@ -6,7 +6,6 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
-import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/platform_infos.dart';

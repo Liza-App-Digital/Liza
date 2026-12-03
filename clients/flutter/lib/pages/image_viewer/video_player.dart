@@ -512,6 +512,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   // mpv-сообщения вроде "force it with --force-seekable=yes" бесполезны
   // и пугают.
   String? _lastErrorDetails;
+  // Класс последнего провала для QoE-маяка (закрытый набор причин, без текста ошибки).
+  String? _lastFailureReason;
 
   // --- Адаптивный монитор буферизации (Фаза 1 video-streaming-optimization) ---
   // Пауза-за-буфером сейчас: честный индикатор «Буферизация…» поверх видео
@@ -566,7 +568,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   /// плашка (например, от соседней страницы карусели) не дожила поверх оверлея.
   void _enterErrorState([String? details]) {
     if (!_current(_attempt)) return;
-    _qoe?.finishError();
+    _qoe?.finishError(errorKind: _lastFailureReason);
     _lastErrorDetails = details ?? _lastErrorDetails;
     _retire(_attempt);
     _scaffoldMessenger?.clearSnackBars();
@@ -1877,6 +1879,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     final msg = 'libmpv ${event.prefix}: $text';
     if (widget.event.isAttachmentEncrypted || kIsWeb) {
       Logs().e('Fatal libmpv error on E2EE/Web video: $msg');
+      _lastFailureReason = fatalReason;
       Monitoring.capture(
         VideoPlaybackException(
           '$msg; ${_videoFailureDiag(fatalReason)}',
@@ -1900,6 +1903,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   /// VideoPlaybackException обходит фильтр `_ignoredTypes` (IOException/
   /// ClientException туда не попадут). eventId в сигнал НЕ уходит (см. класс).
   void _reportVideoFailure(String reason, {Object? cause, StackTrace? stack}) {
+    _lastFailureReason = reason;
     Monitoring.capture(
       VideoPlaybackException(
         'Unable to play video',

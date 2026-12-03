@@ -23,6 +23,7 @@ import 'package:liza/utils/emoji_history_store.dart';
 import 'package:liza/utils/journey_census.dart';
 import 'package:liza/utils/journey_login.dart';
 import 'package:liza/utils/journey_points.dart';
+import 'package:liza/utils/unread_dot.dart';
 import 'package:liza/utils/log_pull.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
 import 'package:liza/utils/push_contract.dart';
@@ -36,6 +37,7 @@ import 'package:liza/utils/push_rule_defaults.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/device_capability_service.dart';
+import 'package:liza/utils/dm_encryption_policy.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/init_with_restore.dart';
 import 'package:liza/utils/liza_dm.dart';
@@ -620,6 +622,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) => checkClientVersion());
     UpdateReadOnlyHttpClient.isCallActive = () =>
         voipPlugin?.hasActiveCall ?? false;
+    DmEncryption.decider = (client, peer) =>
+        shouldEncryptDm(client: client, peer: peer, roles: userRoleService);
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => webUpdateChecker.start(),
     );
@@ -676,6 +680,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         });
     SessionHealthMetrics.attach(c);
     JourneyClientPoints.attach(c);
+    JourneyUnreadDot.activeRoomId = () => activeRoomId;
+    JourneyUnreadDot.attach(c);
     Future<void> handleLoginStateChange(LoginState state) async {
       SessionHealthMetrics.noteLoginState(
         c,
@@ -734,7 +740,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         var newClientIsDeveloper = false;
         if (state == LoginState.loggedIn && c.userID != null) {
           try {
-            await userRoleService.fetchRoles([c.userID!], client: c);
+            await userRoleService.fetchRoles([c.userID!], client: c, retries: 0);
             newClientIsDeveloper = userRoleService.isDeveloper(c.userID!);
           } catch (_) {
             // Falling back to default "user" role hides developer-only UI
@@ -956,6 +962,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
   void _cancelSubs(String name) {
     JourneyClientPoints.detach(name);
+    JourneyUnreadDot.detach(name);
     _unseenProjections.remove(name)?.dispose();
     onRoomKeyRequestSub[name]?.cancel();
     onRoomKeyRequestSub.remove(name);
@@ -1503,6 +1510,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       projection.dispose();
     }
     _unseenProjections.clear();
+    DmEncryption.decider = null;
     _pushContract?.dispose();
     AppBadge.unbindPrimary(this);
     WidgetsBinding.instance.removeObserver(this);

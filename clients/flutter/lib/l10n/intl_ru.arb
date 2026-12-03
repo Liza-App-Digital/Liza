@@ -391,6 +391,16 @@
     "type": "String",
     "placeholders": {}
   },
+  "backupNudgeBody": "Сохраните ключ восстановления — без него зашифрованные чаты не прочитать на новом устройстве.",
+  "@backupNudgeBody": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "backupNudgeAction": "Сохранить ключ",
+  "@backupNudgeAction": {
+    "type": "String",
+    "placeholders": {}
+  },
   "chatBackupDescription": "Ваши сообщения защищены ключом восстановления. Пожалуйста, не потеряйте его.",
   "@chatBackupDescription": {
     "type": "String",

@@ -197,7 +197,6 @@ abstract class AppConfig {
   static const String oauthClientId = '52';
 
   static const String supportUrl = 'https://liza.laba.pro/support';
-  static const String changelogUrl = 'https://liza.laba.pro/changelog';
 
   /// Фолбэк-ссылка формы заявки на доступ (кнопка «Оставить заявку» на экране
   /// входа без инвайта). Version-gate (`VersionGateService.fetchRequestAccessUrl`)

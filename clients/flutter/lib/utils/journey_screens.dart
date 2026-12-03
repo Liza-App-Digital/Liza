@@ -88,7 +88,11 @@ typedef DividerAlignment = ({double dividerBottom, double viewportHeight});
 String unreadJumpOutcome({
   required bool markerFound,
   required DividerAlignment? alignment,
+  int unread = 1,
 }) {
+  // Чат без непрочитанного отсечки не рисует — норма, а не промах: 02.12 такие
+  // открытия давали 74% «плохих». Событие остаётся (знаменатель), класс нейтральный.
+  if (unread <= 0) return 'no_unread';
   if (!markerFound) return 'missing';
   if (alignment == null) return 'off_screen';
   final bottom = alignment.dividerBottom;
@@ -114,7 +118,11 @@ void recordUnreadJump({
     final offset = markerFound ? unreadJumpOffsetPx(alignment) : null;
     Journey.record(
       'unread_jump',
-      unreadJumpOutcome(markerFound: markerFound, alignment: alignment),
+      unreadJumpOutcome(
+        markerFound: markerFound,
+        alignment: alignment,
+        unread: unread,
+      ),
       {'unread': unread < 0 ? 0 : unread, 'offset_px': ?offset},
     );
   } catch (_) {}

@@ -215,7 +215,7 @@ void main() {
       // а показ ленты обходится peek-таймлайном.
       final initIndex = chatSource.indexOf('void initState()');
       expect(initIndex, isNot(-1));
-      final initBody = chatSource.substring(initIndex, initIndex + 3000);
+      final initBody = chatSource.substring(initIndex, initIndex + 5000);
       expect(
         initBody.contains('ensureDiscussionMembership'),
         isFalse,
@@ -299,7 +299,7 @@ void main() {
       // initState обязан звать именно перевызываемый метод — иначе повторный
       // вызов после join некому сделать.
       final initIndex = chatSource.indexOf('void initState()');
-      final initBody = chatSource.substring(initIndex, initIndex + 3000);
+      final initBody = chatSource.substring(initIndex, initIndex + 5000);
       expect(initBody.contains('reloadDiscussionEvents()'), isTrue);
     });
   });

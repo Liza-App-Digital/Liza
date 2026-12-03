@@ -53,7 +53,9 @@ class StoryLinkService {
     required String accessToken,
   }) async {
     final url = _baseUri.replace(path: '/invite/v1/story-links/$code');
-    final response = await _httpClient.get(url, headers: _headers(accessToken));
+    final response = await _httpClient
+        .get(url, headers: _headers(accessToken))
+        .timeout(const Duration(seconds: 20));
     if (response.statusCode == 404 || response.statusCode == 410) return null;
     if (response.statusCode != 200) {
       throw Exception(

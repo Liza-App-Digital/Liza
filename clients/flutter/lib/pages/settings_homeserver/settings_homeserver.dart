@@ -25,7 +25,7 @@ class SettingsHomeserverController extends State<SettingsHomeserver> {
     try {
       final serverWellKnownResult = await httpClient.get(
         Uri.https(domain, '/.well-known/matrix/server'),
-      );
+      ).timeout(const Duration(seconds: 15));
       final serverWellKnown = jsonDecode(serverWellKnownResult.body);
       federationBaseUrl = Uri.https(serverWellKnown['m.server']);
     } catch (e, s) {
@@ -38,7 +38,7 @@ class SettingsHomeserverController extends State<SettingsHomeserver> {
 
     final serverVersionResult = await http.get(
       federationBaseUrl.resolveUri(Uri(path: '/_matrix/federation/v1/version')),
-    );
+    ).timeout(const Duration(seconds: 15));
     final {
       'server': {'name': String name, 'version': String version},
     } = Map<String, Map<String, dynamic>>.from(

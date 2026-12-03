@@ -625,7 +625,7 @@ class _MiniAppPanelBodyState extends State<_MiniAppPanelBody> {
               onDragEnd: scope.onDragEnd,
               onDetach:
                   miniAppDetachAllowed(context) &&
-                      _manager.activeApp?.kind == MiniAppKind.miniApp
+                      _manager.activeApp?.kind != MiniAppKind.html
                   ? _detachActiveApp
                   : null,
             ),

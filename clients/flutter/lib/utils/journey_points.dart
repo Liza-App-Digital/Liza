@@ -172,13 +172,25 @@ abstract final class JourneyClientPoints {
     );
   }
 
+  /// Событие не «живое» для человека: старше суток (история после
+  /// clearCache/initial sync, а не новое сообщение), из чата, где он не
+  /// участник (вышел, приглашение, чат-призрак) или раньше его входа. Такие
+  /// сбои — не дефект расшифровки: вешать их на 1% стандарта нельзя.
   static bool _beforeJoin(Event event) {
-    final userId = event.room.client.userID;
+    final room = event.room;
+    if (room.membership != Membership.join) return true;
+    if (Journey.clock() - event.originServerTs.millisecondsSinceEpoch >
+        historyAgeMs) {
+      return true;
+    }
+    final userId = room.client.userID;
     if (userId == null) return false;
-    final member = event.room.getState(EventTypes.RoomMember, userId);
+    final member = room.getState(EventTypes.RoomMember, userId);
     return member is Event &&
         event.originServerTs.isBefore(member.originServerTs);
   }
+
+  static const historyAgeMs = 24 * 60 * 60 * 1000;
 }
 
 /// Текст `DecryptException` → закрытое перечисление причин сервера.
@@ -243,7 +255,7 @@ class _Utd {
           : 'unexpected',
       {
         'cause': beforeJoin && !late ? 'before_join' : cause,
-        if (!late) 'wait_ms': (Journey.clock() - started).clamp(0, 86400000),
+        'wait_ms': (Journey.clock() - started).clamp(0, 86400000),
         ...MediaQoe.tags(roomId: roomId, eventId: eventId),
       },
     );

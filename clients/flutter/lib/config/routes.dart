@@ -179,15 +179,19 @@ abstract class AppRoutes {
       redirect: (context, state) {
         final loggedOut = loggedOutRedirect(context, state);
         if (loggedOut is String) return loggedOut;
-        // Bootstrap / recovery key flow is hidden from regular users — only
-        // accounts with the "developer" role get to see and manage E2EE keys.
-        if (!Matrix.of(context).isCurrentUserDeveloper) return '/rooms';
         return null;
       },
       pageBuilder: (context, state) => defaultPageBuilder(
         context,
         state,
-        BootstrapDialog(wipe: state.uri.queryParameters['wipe'] == 'true'),
+        // `?wipe=true` (сброс ключа без подтверждения) — только developer:
+        // обычному пользователю сброс доступен лишь внутри диалога, с
+        // подтверждением (LABA-3049).
+        BootstrapDialog(
+          wipe:
+              state.uri.queryParameters['wipe'] == 'true' &&
+              Matrix.of(context).isCurrentUserDeveloper,
+        ),
       ),
     ),
     GoRoute(

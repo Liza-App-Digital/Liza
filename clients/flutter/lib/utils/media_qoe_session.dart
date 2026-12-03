@@ -212,11 +212,23 @@ class MediaQoeViewSession {
 
   /// Провал (error-overlay): до кадра — VSF, после — VPF, после свапа —
   /// swapped_failed.
-  void finishError() => _finish(
-    _swapped
-        ? MediaQoeViewOutcome.swappedFailed
-        : (frameShown ? MediaQoeViewOutcome.vpf : MediaQoeViewOutcome.vsf),
-  );
+  void finishError({String? errorKind}) {
+    final kind = errorKind
+        ?.toLowerCase()
+        .replaceAll('5xx', 'server')
+        .replaceAll('4xx', 'client')
+        .replaceAll('-', '_');
+    if (kind != null && RegExp(r'^[a-z_]{1,32}$').hasMatch(kind)) {
+      _errorKind = kind;
+    }
+    _finish(
+      _swapped
+          ? MediaQoeViewOutcome.swappedFailed
+          : (frameShown ? MediaQoeViewOutcome.vpf : MediaQoeViewOutcome.vsf),
+    );
+  }
+
+  String? _errorKind;
 
   /// Пользователь ушёл (закрыл просмотрщик, свайпнул карусель, сменил
   /// событие): до кадра без ошибки — EBVS, иначе успех.
@@ -254,6 +266,7 @@ class MediaQoeViewSession {
       'stall_ms': stallMs,
       'bg_ms': bgMs,
       'path': ?_path,
+      'error_kind': ?_errorKind,
       if (_netSamples > 0) 'net_bytes_per_s': _netSum ~/ _netSamples,
     };
   }

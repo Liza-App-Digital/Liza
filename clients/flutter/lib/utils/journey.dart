@@ -57,7 +57,8 @@ abstract final class Journey {
       'canceled',
       'abandoned_unknown',
     },
-    'unread_jump': {'on_screen', 'off_screen', 'missing'},
+    'unread_jump': {'on_screen', 'off_screen', 'missing', 'no_unread'},
+    'unread_dot': {'stale', 'cleared', 'ambiguous'},
     'census': {'ok'},
   };
 
@@ -72,11 +73,12 @@ abstract final class Journey {
   /// длинном списке чатов, UTD на новом устройстве) не должны залить очередь.
   static const sessionCaps = <String, int>{
     'utd': 20,
-    'avatar': 50,
+    'avatar': 150,
     'msg_send': 500,
     'room_open': 300,
     'audio_play': 300,
     'push_ack': 300,
+    'unread_dot': 100,
   };
 
   static final _counts = <String, int>{};

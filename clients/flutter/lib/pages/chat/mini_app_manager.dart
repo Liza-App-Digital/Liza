@@ -1,10 +1,23 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/pages/chat/mini_app_interactive.dart';
+import 'package:liza/widgets/app_lock.dart';
+
+/// Можно ли сейчас открепить mini App в окно ОС: окна поддержаны и не включён
+/// пин-код (окно ОС живёт вне экрана блокировки Лизы).
+bool miniAppDetachAllowed(BuildContext context) {
+  if (!MiniAppManager.instance.windowsSupported) return false;
+  try {
+    return !AppLock.of(context).isActive;
+  } catch (_) {
+    // Нет AppLockWidget выше (тесты) — блокировки нет.
+    return true;
+  }
+}
 
 /// Сколько ширины боковая панель оставляет приложению при ПОЛНОМ списке чатов:
 /// порог двух колонок.
@@ -95,8 +108,9 @@ class MiniAppInstance {
 
   String get contentKey => '$appId#$generation';
 
-  /// Панель живёт как страница: занимает панель целиком, сворачивает список
-  /// чатов и не открепляется в окно ОС.
+  /// Панель живёт как страница: занимает панель целиком и сворачивает список
+  /// чатов. Место (окно ОС или панель) выбирается на каждый разворот, а не
+  /// здесь: см. [open].
   bool get isPageLike => kind != MiniAppKind.miniApp;
 
   bool get sessionCurrent =>
@@ -264,14 +278,12 @@ class MiniAppManager extends ChangeNotifier {
     final index = _apps.indexWhere((a) => a.appId == appId);
     if (index >= 0) {
       final existing = _apps[index];
-      // Страница выбирает место на каждом клике: окно, открытое до пин-кода,
-      // после его включения уходит в панель, и наоборот. mini App остаётся,
-      // где его оставили (открепил/прикрепил руками).
-      final detached = kind == MiniAppKind.html
-          ? windowsSupported && allowDetach
-          : kind == MiniAppKind.widget
-          ? false
-          : existing.detached;
+      // Страница и развёрнутый виджет выбирают место на каждом клике: окно,
+      // открытое до пин-кода, после его включения уходит в панель, и наоборот.
+      // mini App остаётся, где его оставили (открепил/прикрепил руками).
+      final detached = kind == MiniAppKind.miniApp
+          ? existing.detached
+          : windowsSupported && allowDetach;
       if ((appStartPath.isNotEmpty && appStartPath != existing.appStartPath) ||
           startParam != existing.startParam ||
           botMxid != existing.botMxid ||
@@ -338,20 +350,24 @@ class MiniAppManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Открыть развёрнутый виджет из сообщения [event]. Развёрнутый виджет —
-  /// живой виджет в панели мини-аппа; в v1 он не открепляется в окно ОС
-  /// (окно без Matrix-клиента не может вести сессию виджета).
-  void openWidget(Event event, {Timeline? timeline, required String title}) =>
-      open(
-        appUrl: event.eventId,
-        appId: kWidgetExpandedAppId,
-        appName: title,
-        room: event.room,
-        allowDetach: false,
-        kind: MiniAppKind.widget,
-        widgetEvent: event,
-        widgetTimeline: timeline,
-      );
+  /// Открыть развёрнутый виджет из сообщения [event] — тот же живой виджет,
+  /// но на весь экран. [allowDetach] = true (окна поддержаны и пин-код не
+  /// включён) — отдельным окном ОС, как мини-апп и страница; иначе панелью.
+  void openWidget(
+    Event event, {
+    Timeline? timeline,
+    required String title,
+    bool allowDetach = true,
+  }) => open(
+    appUrl: event.eventId,
+    appId: kWidgetExpandedAppId,
+    appName: title,
+    room: event.room,
+    allowDetach: allowDetach,
+    kind: MiniAppKind.widget,
+    widgetEvent: event,
+    widgetTimeline: timeline,
+  );
 
   /// Открепить app из панели в отдельное окно ОС. [startPath] — страница, на
   /// которой он сейчас (окно откроется на ней же).

@@ -40,6 +40,28 @@ void main() {
       expect(tester.widget<IgnorePointer>(ignored.first).ignoring, isTrue);
     },
   );
+  // AC:RL-widget-expanded-window/11 — шапка окна: «Прикрепить к Лизе» есть у
+  // mini App и у живого виджета, у статичной страницы её нет.
+  for (final kind in MiniAppKind.values) {
+    testWidgets('шапка окна: прикрепление для ${kind.name}', (tester) async {
+      final harness = _GeometryWindowHarness(tester);
+      addTearDown(harness.dispose);
+      await harness.mount(_geometryConfig(kind: kind));
+      final attach = find.byKey(const ValueKey('miniapp-window-attach'));
+      expect(
+        attach,
+        kind == MiniAppKind.html ? findsNothing : findsOneWidget,
+      );
+      if (kind == MiniAppKind.widget) {
+        // Содержимое живёт в отдельном движке: документ просит у главного окна.
+        expect(
+          find.byKey(const ValueKey('tg-widget-window-note')),
+          findsOneWidget,
+        );
+      }
+    });
+  }
+
   for (final account in ['@alice:example.invalid', '', null]) {
     for (final kind in [MiniAppKind.miniApp, MiniAppKind.html]) {
       testWidgets('geometry present: $account/${kind.name}', (tester) async {

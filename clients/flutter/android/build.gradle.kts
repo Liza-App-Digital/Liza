@@ -38,6 +38,10 @@ subprojects {
             if (android.compileSdk == null || android.compileSdk!! < 34) {
                 android.compileSdk = 34
             }
+            // Google Play с 01.02.2027: нативные .so обязаны быть выровнены под страницы 16 КБ.
+            // NDK r28+ линкует так по умолчанию; плагины (webcrypto) берут NDK из flutter.ndkVersion
+            // (r27 → 4 КБ), поэтому форсируем r28 для всех плагинов, как и в app/build.gradle.kts.
+            android.ndkVersion = "28.2.13676358"
         }
     }
     if (project.state.executed) {

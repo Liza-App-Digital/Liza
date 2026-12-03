@@ -59,7 +59,7 @@ class MiniAppRegistry {
         // хотя список listed-приложений публичен.
         'Authorization': 'Bearer ${client.accessToken}',
       },
-    );
+    ).timeout(const Duration(seconds: 20));
 
     if (response.statusCode != 200) {
       throw Exception('miniapp registry returned ${response.statusCode}');

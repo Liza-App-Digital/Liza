@@ -4,7 +4,7 @@ publish_to: none
 # On version bump please also increase:
 # 1. The build number (for F-Droid)
 # 2. The version in /snap/snapcraft.yaml
-version: 2.4.1+3822
+version: 2.4.1+3823
 environment:
   # matrix ≥7.5 требует Dart 3.11 (Flutter 3.41) — нижняя граница не ниже SDK.
   sdk: ">=3.11.0 <4.0.0"

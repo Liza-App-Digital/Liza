@@ -179,28 +179,25 @@ class SettingsView extends StatelessWidget {
                       title: Text(L10n.of(context).handleSettingsTitle),
                       onTap: () => context.go('/rooms/settings/handle'),
                     ),
-                  IfDeveloper(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Divider(color: theme.dividerColor),
-                        if (showChatBackupBanner == null)
-                          ListTile(
-                            leading: const Icon(Icons.backup_outlined),
-                            title: _developerTitle(L10n.of(context).chatBackup),
-                            trailing:
-                                const CircularProgressIndicator.adaptive(),
-                          )
-                        else
-                          SwitchListTile.adaptive(
-                            controlAffinity: ListTileControlAffinity.trailing,
-                            value: controller.showChatBackupBanner == false,
-                            secondary: const Icon(Icons.backup_outlined),
-                            title: _developerTitle(L10n.of(context).chatBackup),
-                            onChanged: controller.firstRunBootstrapAction,
-                          ),
-                      ],
-                    ),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Divider(color: theme.dividerColor),
+                      if (showChatBackupBanner == null)
+                        ListTile(
+                          leading: const Icon(Icons.backup_outlined),
+                          title: Text(L10n.of(context).chatBackup),
+                          trailing: const CircularProgressIndicator.adaptive(),
+                        )
+                      else
+                        SwitchListTile.adaptive(
+                          controlAffinity: ListTileControlAffinity.trailing,
+                          value: controller.showChatBackupBanner == false,
+                          secondary: const Icon(Icons.backup_outlined),
+                          title: Text(L10n.of(context).chatBackup),
+                          onChanged: controller.firstRunBootstrapAction,
+                        ),
+                    ],
                   ),
                   Divider(color: theme.dividerColor),
                   ListTile(

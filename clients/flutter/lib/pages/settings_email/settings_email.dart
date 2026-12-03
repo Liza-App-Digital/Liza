@@ -62,11 +62,8 @@ class SettingsEmailController extends State<SettingsEmailPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => loadState());
   }
 
-  Uri _uri(String path, [Map<String, String>? query]) => Uri.https(
-        AppConfig.authProxyBaseUrl,
-        '/api/account/email$path',
-        query,
-      );
+  Uri _uri(String path, [Map<String, String>? query]) =>
+      Uri.https(AppConfig.authProxyBaseUrl, '/api/account/email$path', query);
 
   String? get _token => Matrix.of(context).client.accessToken;
 
@@ -74,14 +71,13 @@ class SettingsEmailController extends State<SettingsEmailPage> {
       Matrix.of(context).client.userID?.split(':').last ?? '';
 
   Map<String, String> _headers() => {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ${_token ?? ''}',
-      };
+    'Content-Type': 'application/json',
+    'Authorization': 'Bearer ${_token ?? ''}',
+  };
 
-  Map<String, dynamic> _decode(http.Response response) =>
-      response.body.isEmpty
-          ? <String, dynamic>{}
-          : jsonDecode(response.body) as Map<String, dynamic>;
+  Map<String, dynamic> _decode(http.Response response) => response.body.isEmpty
+      ? <String, dynamic>{}
+      : jsonDecode(response.body) as Map<String, dynamic>;
 
   Map<String, dynamic> _checkStatus(
     http.Response response,
@@ -99,10 +95,9 @@ class SettingsEmailController extends State<SettingsEmailPage> {
   Future<void> loadState() async {
     setState(() => isLoading = true);
     try {
-      final response = await _http.get(
-        _uri('', {'server_name': _serverName}),
-        headers: _headers(),
-      );
+      final response = await _http
+          .get(_uri('', {'server_name': _serverName}), headers: _headers())
+          .timeout(const Duration(seconds: 20));
       final decoded = _checkStatus(response, _decode(response));
       if (!mounted) return;
       setState(() {
@@ -200,9 +195,9 @@ class SettingsEmailController extends State<SettingsEmailPage> {
   }
 
   void startChange() => setState(() {
-        step = SettingsEmailStep.enterEmail;
-        error = null;
-      });
+    step = SettingsEmailStep.enterEmail;
+    error = null;
+  });
 
   @override
   Widget build(BuildContext context) => SettingsEmailView(this);

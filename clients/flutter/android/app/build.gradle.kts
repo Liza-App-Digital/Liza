@@ -39,7 +39,8 @@ configurations.all {
 android {
     namespace = "com.prodamus.laba.liza.android"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    // r28+ — 16 КБ выравнивание .so по умолчанию (требование Google Play с 01.02.2027)
+    ndkVersion = "28.2.13676358"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -77,7 +78,8 @@ android {
     defaultConfig {
         applicationId = "com.prodamus.laba.liza.android"
         minSdk = flutter.minSdkVersion
-        targetSdk = flutter.targetSdkVersion
+        // Явный пин: Google Play требует targetSdk 36 (с 31.08.2026). Совпадает с дефолтом Flutter 3.47.
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk { // Workaround for https://github.com/flutter/flutter/issues/162153#issuecomment-2612443642

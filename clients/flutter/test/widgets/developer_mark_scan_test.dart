@@ -12,7 +12,6 @@ final _gate = RegExp(r'IfDeveloper\(|isCurrentUserDeveloper');
 // Гейты, за которыми нет пункта интерфейса (редирект, проверка, сам сервис).
 const _notUi = {
   'lib/config/routes.dart',
-  'lib/pages/settings/settings.dart',
   'lib/pages/auth_select/auth_select.dart',
   // Роль фильтрует список чатов (чип «Каналы», скрытые комнаты); метку рисует
   // сам чип в chat_list_filter_row.dart.

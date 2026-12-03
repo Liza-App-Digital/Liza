@@ -27,7 +27,6 @@ import 'package:liza/utils/invite_link_parser.dart';
 import 'package:liza/utils/bot_deep_link.dart';
 import 'package:liza/utils/pending_deep_link.dart';
 import 'package:liza/utils/pending_invite_code.dart';
-import 'package:liza/utils/show_update_snackbar.dart';
 import 'package:liza/utils/voice_recording_guard.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
@@ -866,7 +865,6 @@ class ChatListController extends State<ChatList>
           context,
         ).store.getString(_serverStoreNamespace);
         Matrix.of(context).backgroundPush?.setupPush();
-        UpdateNotifier.showUpdateSnackBar(context);
       }
 
       // Workaround for system UI overlay style not applied on app start

@@ -92,6 +92,27 @@ void main() {
       expect(unreadJumpOffsetPx(null), isNull);
     });
 
+    test('AC:RL-etalon-sensor-coverage/3 — чат без непрочитанного: no_unread', () {
+      for (final unread in [0, -1]) {
+        for (final found in [true, false]) {
+          expect(
+            unreadJumpOutcome(
+              markerFound: found,
+              alignment: (dividerBottom: 900, viewportHeight: 800),
+              unread: unread,
+            ),
+            'no_unread',
+          );
+        }
+      }
+      recordUnreadJump(markerFound: false, alignment: null, unread: 0);
+      expect(sink.finishes.last['outcome'], 'no_unread');
+      expect(
+        unreadJumpOutcome(markerFound: false, alignment: null, unread: 1),
+        'missing',
+      );
+    });
+
     test(
       'AC:RL-etalon-client-points/1 — только record, без открытой записи',
       () {

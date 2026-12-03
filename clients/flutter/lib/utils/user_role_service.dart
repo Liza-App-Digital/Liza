@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -44,6 +45,8 @@ class UserRoleService {
   static const String _batchPath = '/_synapse/client/roles/v1/batch';
   static const Duration _requestTimeout = Duration(seconds: 10);
   static const int _maxBatchSize = 100;
+  @visibleForTesting
+  static Duration retryDelay = const Duration(seconds: 1);
 
   // Микро-маппинг для legacy account_data, в которых сервер не записал role_v2.
   // Используется ТОЛЬКО на переходный период между деплоем бэка и раскаткой
@@ -57,8 +60,8 @@ class UserRoleService {
     'admin': 'Администратор',
   };
 
-  UserRoleService(this.activeClient)
-      : _httpClient = CustomHttpClient.createHTTPClient();
+  UserRoleService(this.activeClient, {http.Client? httpClient})
+    : _httpClient = httpClient ?? CustomHttpClient.createHTTPClient();
 
   bool _isStale(String userId, Duration ttl) {
     final fetched = _fetchedAt[userId];
@@ -123,10 +126,7 @@ class UserRoleService {
     Duration ttl = const Duration(minutes: 5),
     Client? client,
   }) async {
-    final stale = userIds
-        .where((id) => _isStale(id, ttl))
-        .take(200)
-        .toList();
+    final stale = userIds.where((id) => _isStale(id, ttl)).take(200).toList();
     if (stale.isEmpty) return;
     await fetchRoles(stale, client: client);
   }
@@ -171,9 +171,15 @@ class UserRoleService {
   /// Optionally pass [client] to fetch via a specific account (e.g. when
   /// pre-loading a freshly-logged-in client whose role isn't visible from the
   /// previously active account's homeserver). Defaults to the active client.
+  ///
+  /// [retries] — сколько раз повторить батч при сетевой ошибке, таймауте или
+  /// 5xx (4xx не повторяем). Провал не бросает: роль остаётся не загруженной,
+  /// UI показывает безопасный дефолт «user». В цепочке входа ставь 0, чтобы
+  /// не удлинять ожидание.
   Future<void> fetchRoles(
     Iterable<String> userIds, {
     Client? client,
+    int retries = 1,
   }) async {
     final c = client ?? activeClient();
     final homeserver = c.homeserver;
@@ -184,16 +190,18 @@ class UserRoleService {
 
     // Respect batch size limit
     for (var i = 0; i < ids.length; i += _maxBatchSize) {
-      final batch = ids.sublist(
-        i,
-        min(i + _maxBatchSize, ids.length),
-      );
-      await _fetchBatch(c, homeserver, batch);
+      final batch = ids.sublist(i, min(i + _maxBatchSize, ids.length));
+      for (var attempt = 0; attempt <= retries; attempt++) {
+        if (attempt > 0) await Future<void>.delayed(retryDelay);
+        if (await _fetchBatch(c, homeserver, batch)) break;
+      }
     }
     rolesVersion.value++;
   }
 
-  Future<void> _fetchBatch(
+  /// true — батч обработан (в т.ч. ответ 4xx, повтор бессмысленен);
+  /// false — временный сбой (сеть/таймаут/5xx), можно повторить.
+  Future<bool> _fetchBatch(
     Client client,
     Uri homeserver,
     List<String> userIds,
@@ -235,12 +243,15 @@ class UserRoleService {
           });
           Logs().i('[UserRoleService] Loaded ${roles.length} roles');
         }
-      } else {
-        Logs().w(
-            '[UserRoleService] Batch returned ${response.statusCode}: ${response.body}');
+        return true;
       }
+      Logs().w(
+        '[UserRoleService] Batch returned ${response.statusCode}: ${response.body}',
+      );
+      return response.statusCode < 500;
     } catch (e) {
       Logs().w('[UserRoleService] Failed to fetch roles batch', e);
+      return false;
     }
   }
 

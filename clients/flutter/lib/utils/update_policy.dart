@@ -26,6 +26,7 @@ class UpdatePolicy {
     this.softIntervalH = 24,
     this.bannerIntervalH = 72,
     this.readOnlyEnabled = true,
+    this.dmEncryption = false,
   });
 
   final UpdateStage stage;
@@ -41,6 +42,11 @@ class UpdatePolicy {
   final int softIntervalH;
   final int bannerIntervalH;
   final bool readOnlyEnabled;
+
+  /// Шифровать ли НОВЫЕ личные чаты с людьми (LABA-3049). Решает сервер
+  /// (`dm_encryption` в `/policy`), по умолчанию выключено: старый сервер и
+  /// пустой кэш не меняют поведение клиента.
+  final bool dmEncryption;
 
   static const none = UpdatePolicy(stage: UpdateStage.none);
 
@@ -67,6 +73,7 @@ class UpdatePolicy {
       softIntervalH: (json['soft_interval_h'] as num?)?.toInt() ?? 24,
       bannerIntervalH: (json['banner_interval_h'] as num?)?.toInt() ?? 72,
       readOnlyEnabled: json['read_only_enabled'] as bool? ?? true,
+      dmEncryption: json['dm_encryption'] as bool? ?? false,
     );
   }
 
@@ -84,6 +91,7 @@ class UpdatePolicy {
     'soft_interval_h': softIntervalH,
     'banner_interval_h': bannerIntervalH,
     'read_only_enabled': readOnlyEnabled,
+    'dm_encryption': dmEncryption,
   };
 
   UpdatePolicy withStage(UpdateStage newStage) => UpdatePolicy(
@@ -100,6 +108,7 @@ class UpdatePolicy {
     softIntervalH: softIntervalH,
     bannerIntervalH: bannerIntervalH,
     readOnlyEnabled: readOnlyEnabled,
+    dmEncryption: dmEncryption,
   );
 }
 
@@ -123,6 +132,8 @@ class UpdatePolicyController {
   );
 
   static bool get readOnly => current.value.readOnly;
+
+  static bool get dmEncryptionEnabled => current.value.dmEncryption;
 
   /// Режим чтения для кода, который может бежать в ФОНОВОМ изоляте (пуши,
   /// ответ из шторки): там [current] пуст, источник — флаг в prefs. В фоне

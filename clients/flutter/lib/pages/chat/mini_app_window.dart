@@ -19,8 +19,9 @@ import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_overlay.dart';
 import 'package:liza/pages/chat/fluid_page_view.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
+import 'package:liza/pages/chat/tg_widget/tg_widget_window_bridge.dart';
+import 'package:liza/pages/chat/tg_widget/tg_widget_window_view.dart';
 import 'package:liza/utils/monitoring.dart';
-import 'package:liza/widgets/app_lock.dart';
 
 /// Первый аргумент `main`, с которым desktop_multi_window запускает движок
 /// нового окна: `['multi_window', windowId, arguments]`.
@@ -38,18 +39,6 @@ const _hostChannel = WindowMethodChannel(
 const _nativeWindow = MethodChannel('liza/miniapp_window');
 
 const _rpcTimeout = Duration(seconds: 20);
-
-/// Можно ли сейчас открепить mini App в окно ОС: окна поддержаны и не включён
-/// пин-код (окно ОС живёт вне экрана блокировки Лизы).
-bool miniAppDetachAllowed(BuildContext context) {
-  if (!MiniAppManager.instance.windowsSupported) return false;
-  try {
-    return !AppLock.of(context).isActive;
-  } catch (_) {
-    // Нет AppLockWidget выше (тесты) — блокировки нет.
-    return true;
-  }
-}
 
 /// Всё, что окну ОС нужно знать о своём mini App и о внешнем виде Лизы.
 @immutable
@@ -163,6 +152,10 @@ class _MiniAppWindow {
   /// Какой контент окну уже отправлен (при создании или `navigate`).
   String? sentKey;
   WindowController? controller;
+
+  /// Сессия живого виджета этого окна (только `MiniAppKind.widget`). Живёт в
+  /// главном движке: Matrix-клиента в окне нет.
+  WidgetWindowBridge? bridge;
 }
 
 /// Окна ОС открепленных mini App — живёт в главном движке.
@@ -212,6 +205,31 @@ class MiniAppWindows {
       app.contentKey,
       app.interactiveSessionId,
     );
+    // Живой виджет в окне возможен, только если и в ленте он был бы живым:
+    // подпись сошлась, бот проверен, «Запустить» нажато (или бот проверен).
+    // Иначе окно не открываем — остаёмся панелью, как до этой фичи.
+    if (app.kind == MiniAppKind.widget) {
+      final event = app.widgetEvent;
+      if (event == null) {
+        _fallbackToPanel(app.appId, window);
+        return;
+      }
+      final bridge = window.bridge = WidgetWindowBridge(
+        event: event,
+        timeline: app.widgetTimeline,
+        theme: theme ?? ThemeData(),
+        onSend: (json) => _sendToWindow(app.appId, json),
+      );
+      final document = await bridge.document();
+      if (_windows[app.appId] != window) {
+        bridge.dispose();
+        return;
+      }
+      if (document == null) {
+        _fallbackToPanel(app.appId, window);
+        return;
+      }
+    }
     final config = MiniAppWindowConfig.of(app, theme);
     try {
       final controller = await WindowController.create(
@@ -270,7 +288,46 @@ class MiniAppWindows {
     if (controller != null && window!.ready) _invoke(controller, 'focus');
   }
 
+  /// Окно для этого инстанса не открылось (виджет нельзя показать живым) —
+  /// не теряем приложение: показываем его панелью, как до этой фичи.
+  void _fallbackToPanel(String appId, _MiniAppWindow window) {
+    if (_windows[appId] == window) _windows.remove(appId);
+    window.bridge?.dispose();
+    window.bridge = null;
+    _manager.attach(appId);
+  }
+
+  /// Отправить сообщение в WebView окна (сессия виджета живёт здесь).
+  Future<void> _sendToWindow(String appId, String json) async {
+    final controller = _windows[appId]?.controller;
+    if (controller == null) return;
+    await controller.invokeMethod<void>('widgetSend', json);
+  }
+
+  /// Мост виджета этого окна: создаётся лениво, если документ ещё не просили.
+  WidgetWindowBridge _widgetBridge(String appId) {
+    final window = _windows[appId];
+    if (window == null) throw StateError('нет окна $appId');
+    final existing = window.bridge;
+    if (existing != null) return existing;
+    final app = _manager.detachedApps
+        .where((a) => a.appId == appId)
+        .firstOrNull;
+    final event = app?.widgetEvent;
+    if (app == null || event == null) {
+      throw StateError('нет виджета для окна $appId');
+    }
+    return window.bridge = WidgetWindowBridge(
+      event: event,
+      timeline: app.widgetTimeline,
+      theme: theme ?? ThemeData(),
+      onSend: (json) => _sendToWindow(appId, json),
+    );
+  }
+
   void _close(_MiniAppWindow window) {
+    window.bridge?.dispose();
+    window.bridge = null;
     final controller = window.controller;
     // Ещё создаётся — закроем, когда create вернётся (см. _create).
     if (controller != null && window.ready) _invoke(controller, 'close');
@@ -480,6 +537,23 @@ class MiniAppWindows {
       case 'close':
         _manager.close(appId);
         return null;
+      case 'widgetDocument':
+        return _widgetBridge(appId).document();
+      case 'widgetEngineReady':
+        _widgetBridge(
+          appId,
+        ).attachEngine(RemoteWidgetEngineHandle((json) => _sendToWindow(appId, json)));
+        return null;
+      case 'widgetMessage':
+        _widgetBridge(appId).handleRaw(args['raw'] as String);
+        return null;
+      case 'widgetPointer':
+        final pointer = tgWidgetPointerFrom(args);
+        if (pointer != null) _widgetBridge(appId).pointer(pointer);
+        return null;
+      case 'widgetStage':
+        _widgetBridge(appId).stage(args['stage'] as String);
+        return null;
       case 'reportError':
         final error = Exception('[mini App window] ${args['error']}');
         final stack = args['stack'] as String?;
@@ -500,7 +574,10 @@ class MiniAppWindows {
 
 /// Хост контента в окне ОС: каждый вызов — RPC к главному движку.
 class RemoteMiniAppHostApi
-    implements MiniAppHostApi, MiniAppInteractiveHostApi {
+    implements
+        MiniAppHostApi,
+        MiniAppInteractiveHostApi,
+        TgWidgetWindowHost {
   final String appId;
   final String contentKey;
   final String sessionId;
@@ -542,6 +619,8 @@ class RemoteMiniAppHostApi
             'interactive' => const Duration(seconds: 100),
             // Скачать и расшифровать до 1,5 МБ — дольше обычного RPC.
             'fetchPageDocument' => const Duration(seconds: 45),
+            // Проверка подписи, бота и viewer — сеть, но с кэшем.
+            'widgetDocument' => const Duration(seconds: 45),
             _ => _rpcTimeout,
           });
 
@@ -561,6 +640,31 @@ class RemoteMiniAppHostApi
   /// скачивает и расшифровывает главное окно.
   Future<String> fetchPageDocument() async =>
       (await _call<String>('fetchPageDocument'))!;
+
+  /// Документ живого виджета. Подпись, Web Storage и запросы боту остаются в
+  /// главном окне; окно получает готовый и уже проверенный документ.
+  @override
+  Future<String?> fetchWidgetDocument() =>
+      _call<String>('widgetDocument');
+
+  /// Движок окна создан: главное окно может слать в него сообщения.
+  @override
+  Future<void> widgetEngineReady() => _call<void>('widgetEngineReady');
+
+  /// Сырое сообщение шима (JSON-строка) — в сессию главного окна.
+  @override
+  Future<void> widgetMessage(String raw) =>
+      _call<void>('widgetMessage', {'raw': raw});
+
+  /// Касание поверх виджета: гейт тапа живёт в главном окне.
+  @override
+  Future<void> widgetPointer(Map<String, Object?> pointer) =>
+      _call<void>('widgetPointer', pointer);
+
+  /// Стадия загрузки документа (`created`, `loadStarted`, …).
+  @override
+  Future<void> widgetStage(String stage) =>
+      _call<void>('widgetStage', {'stage': stage});
 
   Future<void> attach(String? startPath) =>
       _call<void>('attach', {'start_path': startPath});
@@ -832,6 +936,8 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
   late RemoteMiniAppHostApi _host = RemoteMiniAppHostApi.fromConfig(_config);
   // Новый ключ на каждый `navigate`: контент пересоздаётся на новом пути.
   var _contentKey = GlobalKey<MiniAppWebViewContentState>();
+  // Рукоятка живого виджета: сессия в главном окне шлёт сюда `widgetSend`.
+  var _widgetController = TgWidgetWindowController();
 
   String? _toast;
   int _toastGen = 0;
@@ -951,6 +1057,7 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
           _config = config;
           _host = RemoteMiniAppHostApi.fromConfig(config);
           _contentKey = GlobalKey<MiniAppWebViewContentState>();
+          _widgetController = TgWidgetWindowController();
         });
         await _nativeWindow.invokeMethod<void>(
           'setTitle',
@@ -959,6 +1066,9 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
         if (_presented && !_closing && mounted) {
           await _nativeWindow.invokeMethod<void>('focus');
         }
+      case 'widgetSend':
+        final json = call.arguments;
+        if (json is String) await _widgetController.send(json);
       case 'focus':
         if (_presented && !_closing && mounted) {
           await _nativeWindow.invokeMethod<void>('focus');
@@ -982,6 +1092,37 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
         };
     }
     return null;
+  }
+
+  /// Содержимое окна по типу: mini App по URL, статичная страница, живой
+  /// виджет (сессия — в главном движке, здесь только движок и пересылка).
+  Widget _buildContent() {
+    switch (_config.kind) {
+      case MiniAppKind.html:
+        return FluidPageView(
+          key: ValueKey(_config.contentKey),
+          pageKey: _config.contentKey,
+          loadDocument: _host.fetchPageDocument,
+        );
+      case MiniAppKind.widget:
+        return TgWidgetWindowView(
+          key: ValueKey(_config.contentKey),
+          host: _host,
+          controller: _widgetController,
+        );
+      case MiniAppKind.miniApp:
+        return MiniAppWebViewContent(
+          key: _contentKey,
+          appUrl: _config.appUrl,
+          appId: _config.appId,
+          appName: _config.appName,
+          host: _host,
+          roomId: _config.roomId,
+          appType: _config.appType,
+          appStartPath: _config.appStartPath,
+          onClose: _close,
+        );
+    }
   }
 
   void _showToast(String message, {bool autoHide = true}) {
@@ -1096,25 +1237,7 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
                           : null,
                     ),
                     Divider(height: 1, color: colorScheme.outlineVariant),
-                    Expanded(
-                      child: _config.kind == MiniAppKind.html
-                          ? FluidPageView(
-                              key: ValueKey(_config.contentKey),
-                              pageKey: _config.contentKey,
-                              loadDocument: _host.fetchPageDocument,
-                            )
-                          : MiniAppWebViewContent(
-                              key: _contentKey,
-                              appUrl: _config.appUrl,
-                              appId: _config.appId,
-                              appName: _config.appName,
-                              host: _host,
-                              roomId: _config.roomId,
-                              appType: _config.appType,
-                              appStartPath: _config.appStartPath,
-                              onClose: _close,
-                            ),
-                    ),
+                    Expanded(child: _buildContent()),
                   ],
                 ),
                 // Индикатор системного края изменения ширины, без перехвата мыши.

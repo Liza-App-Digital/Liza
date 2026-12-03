@@ -105,8 +105,31 @@ class MxcImage extends StatefulWidget {
     } catch (_) {}
   }
 
+  // Знаменатель для доли «залипшей буквы»: удачные показы фото. Пишем не
+  // больше раза на mxc и не больше [_avatarPhotoPerRunMax] за запуск — общий
+  // потолок `Journey.sessionCaps['avatar']` делится с letter_stuck, и поток
+  // удачных показов не должен вытеснить редкие сбои.
+  static const int _avatarPhotoPerRunMax = 80;
+  static final Set<String> _avatarPhotoSeen = <String>{};
+
+  /// Записать `avatar/photo` (фото показано) не чаще раза на [key] за запуск.
   @visibleForTesting
-  static void resetAvatarStuckForTest() => _avatarStuckSeen.clear();
+  static void recordAvatarPhoto(String key, {int? loadMs}) {
+    try {
+      if (_avatarPhotoSeen.length >= _avatarPhotoPerRunMax) return;
+      if (!_avatarPhotoSeen.add(key)) return;
+      Journey.record('avatar', 'photo', {
+        'cached': loadMs == null,
+        if (loadMs != null) 'load_ms': loadMs.clamp(0, 86400000),
+      });
+    } catch (_) {}
+  }
+
+  @visibleForTesting
+  static void resetAvatarStuckForTest() {
+    _avatarStuckSeen.clear();
+    _avatarPhotoSeen.clear();
+  }
 
   // Sniff по сигнатурам реальных форматов с камер/мессенджеров. Нужен как
   // fallback к MIME-детекту: пакет `mime` по headerBytes знает не все форматы
@@ -365,6 +388,16 @@ class _MxcImageState extends State<MxcImage> {
     );
   }
 
+  void _journeyAvatarPhoto() {
+    final uri = widget.uri;
+    if (!widget.isAvatar || uri == null || uri.host.isEmpty) return;
+    final started = _loadStartedMs;
+    MxcImage.recordAvatarPhoto(
+      uri.toString(),
+      loadMs: started == null ? null : Journey.clock() - started,
+    );
+  }
+
   Uint8List? get _imageData {
     final cacheKey = widget.cacheKey;
     if (cacheKey == null) return _imageDataNoCache;
@@ -384,6 +417,7 @@ class _MxcImageState extends State<MxcImage> {
 
   set _imageData(Uint8List? data) {
     if (data == null) return;
+    _journeyAvatarPhoto();
     final cacheKey = widget.cacheKey;
     if (cacheKey == null) {
       _imageDataNoCache = data;

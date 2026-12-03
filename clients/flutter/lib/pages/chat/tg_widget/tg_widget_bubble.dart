@@ -14,10 +14,12 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/html_message.dart';
 import 'package:liza/pages/chat/events/linkified_span.dart';
 import 'package:liza/pages/chat/events/media_caption.dart';
+import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_api.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_engine.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_expanded_opener.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_model.dart';
+import 'package:liza/pages/chat/tg_widget/tg_widget_prepare.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_runtime.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_session.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_storage.dart';
@@ -200,6 +202,7 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
       widget.event,
       widget.timeline,
       title,
+      allowDetach: miniAppDetachAllowed(context),
     );
   }
 
@@ -265,65 +268,38 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
     return 'group';
   }
 
-  bool get _mayQuery =>
-      !widget.isPreview &&
-      _b.allowQueries &&
-      (_trust == TgWidgetTrustKind.original ||
-          (_trust == TgWidgetTrustKind.forwarded && _b.isShared));
-
   /// Всё асинхронное — ДО первого показа: подпись, проверенность бота,
   /// viewer, Web Storage, «Запустить». Тогда выдача слота создаёт WebView
   /// синхронно, без гонок с прокруткой.
   Future<void> _evaluate() async {
-    final block = _b;
     final event = widget.event;
-    final keys = await _api.widgetKeys(needKid: block.kid);
-    if (!mounted) return;
-    final trust = evaluateTgWidgetTrust(
-      block: block,
-      eventSender: event.senderId,
-      eventRoomId: event.room.id,
-      keys: keys,
+    final prepared = await prepareTgWidget(
+      block: _b,
+      event: event,
+      api: _api,
       verifier: TgWidgetBubble.verifier,
+      isPreview: widget.isPreview,
     );
-    if (trust == TgWidgetTrustKind.captionOnly) {
+    if (!mounted) return;
+    if (prepared == null) {
       setState(() => _phase = TgWidgetPhase.captionOnly);
       return;
     }
-    _trust = trust;
-    final verified = await _api.botVerified(block.botId);
-    if (!mounted) return;
+    _trust = prepared.trust;
+    _verifiedBot = prepared.verifiedBot;
     // Web: самонавигацию iframe не предотвратить — непроверенным ботам
     // живого виджета там нет вовсе, только «откройте в приложении».
-    if (!verified && TgWidgetEngines.liveOnlyForVerified) {
-      setState(() {
-        _verifiedBot = false;
-        _phase = TgWidgetPhase.appOnly;
-      });
+    if (!prepared.verifiedBot && TgWidgetEngines.liveOnlyForVerified) {
+      setState(() => _phase = TgWidgetPhase.appOnly);
       return;
     }
-    final started = verified || await TgWidgetStorage.wasStarted(event.eventId);
-    final local = widget.isPreview
-        ? const <String, String>{}
-        : await TgWidgetStorage.loadLocal(_storageKey);
-    final viewer = _mayQuery
-        ? await _api.viewer(
-            accountId: _client.userID ?? '',
-            openId: TgWidgetOpenIdCache.forClient(_client),
-            widgetId: block.widgetId,
-            roomId: trust == TgWidgetTrustKind.original ? event.room.id : null,
-            eventId: trust == TgWidgetTrustKind.original ? event.eventId : null,
-          )
-        : null;
-    if (!mounted) return;
     setState(() {
-      _verifiedBot = verified;
-      _localStorage = local;
-      _viewer = viewer;
+      _localStorage = prepared.localStorage;
+      _viewer = prepared.viewer;
       final stops = TgWidgetBubble._stops[event.eventId] ?? 0;
       if (stops >= 2) {
         _phase = TgWidgetPhase.stopped;
-      } else if (started) {
+      } else if (prepared.started) {
         _phase = TgWidgetPhase.idle;
       } else {
         _phase = TgWidgetPhase.awaitingStart;

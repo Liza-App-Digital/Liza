@@ -81,12 +81,12 @@ void main() {
   );
 
   test('AC:RL-etalon-client-points/8 — потолки массовых типов на запуск', () {
-    for (var i = 0; i < 100; i++) {
+    for (var i = 0; i < 200; i++) {
       Journey.record('utd', 'unexpected');
       Journey.record('avatar', 'letter_stuck');
     }
     expect(sink.finishes.where((e) => e['kind'] == 'utd'), hasLength(20));
-    expect(sink.finishes.where((e) => e['kind'] == 'avatar'), hasLength(50));
+    expect(sink.finishes.where((e) => e['kind'] == 'avatar'), hasLength(150));
   });
 
   test('push_ack с тем же attempt_id — один и тот же ключ дедупа', () {

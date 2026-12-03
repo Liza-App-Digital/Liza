@@ -29,22 +29,26 @@ Event _own(
   status: status,
 );
 
-Event _encrypted(Room room, String session, {String id = '\$e1'}) =>
-    Event.fromMatrixEvent(
-      MatrixEvent(
-        content: {
-          'algorithm': AlgorithmTypes.megolmV1AesSha2,
-          'session_id': session,
-          'ciphertext': 'x',
-          'body': DecryptException.unknownSession,
-        },
-        type: EventTypes.Encrypted,
-        eventId: id,
-        senderId: '@other:fakeserver.notexisting',
-        originServerTs: DateTime.now(),
-      ),
-      room,
-    );
+Event _encrypted(
+  Room room,
+  String session, {
+  String id = '\$e1',
+  DateTime? ts,
+}) => Event.fromMatrixEvent(
+  MatrixEvent(
+    content: {
+      'algorithm': AlgorithmTypes.megolmV1AesSha2,
+      'session_id': session,
+      'ciphertext': 'x',
+      'body': DecryptException.unknownSession,
+    },
+    type: EventTypes.Encrypted,
+    eventId: id,
+    senderId: '@other:fakeserver.notexisting',
+    originServerTs: ts ?? DateTime.now(),
+  ),
+  room,
+);
 
 void main() {
   late Client client;
@@ -168,6 +172,41 @@ void main() {
         expect(sink.opens, isEmpty, reason: 'record-only');
       });
     });
+
+    test(
+      'AC:RL-etalon-client-points/9 — не «живые» события — expected, не unexpected',
+      () {
+        fakeAsync((fa) {
+          Journey.clock = () =>
+              DateTime.now().millisecondsSinceEpoch + fa.elapsed.inMilliseconds;
+          final old = DateTime.now().subtract(const Duration(days: 3));
+          feed(_encrypted(room, 'live', id: r'$l1'));
+          feed(_encrypted(room, 'hist', id: r'$h1', ts: old));
+          final left = Room(
+            id: '!left:fakeserver.notexisting',
+            client: client,
+            membership: Membership.leave,
+          );
+          feed(_encrypted(left, 'gone', id: r'$g1'));
+          fa.elapse(const Duration(seconds: 70));
+          final byOutcome = {
+            for (final e in sink.finishes)
+              e['wait_ms'].toString(): e['outcome'],
+          };
+          expect(sink.finishes, hasLength(3));
+          expect(
+            sink.finishes.where((e) => e['outcome'] == 'unexpected'),
+            hasLength(1),
+            reason:
+                'только свежее в чате-участнике — настоящий сбой: $byOutcome',
+          );
+          expect(
+            sink.finishes.where((e) => e['cause'] == 'before_join'),
+            hasLength(2),
+          );
+        });
+      },
+    );
 
     test('потолок 20 на сессию', () {
       fakeAsync((fa) {

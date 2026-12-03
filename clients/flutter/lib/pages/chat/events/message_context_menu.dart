@@ -12,8 +12,8 @@ import 'package:liza/utils/news_poll.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/chat.dart';
-import 'package:liza/pages/chat/events/message_content.dart';
-import 'package:liza/pages/chat/events/reply_content.dart';
+import 'package:liza/pages/chat/mini_app_manager.dart';
+import 'package:liza/pages/chat/events/message_content.dart';import 'package:liza/pages/chat/events/reply_content.dart';
 import 'package:liza/pages/chat/events/xl_buttons_content.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/chat_topology.dart';
@@ -263,6 +263,7 @@ class _MessageContextMenu extends StatelessWidget {
               event,
               timeline,
               caption.isEmpty ? l10n.widgetExpandedTitle : caption,
+              allowDetach: miniAppDetachAllowed(context),
             );
           },
         ),

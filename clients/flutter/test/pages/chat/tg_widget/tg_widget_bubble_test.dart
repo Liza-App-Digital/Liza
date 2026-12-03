@@ -923,9 +923,10 @@ void main() {
 
     setUp(() {
       opened.clear();
-      TgWidgetBubble.debugOpenExpanded = (event, timeline, title) {
-        opened.add((event.eventId, title));
-      };
+      TgWidgetBubble.debugOpenExpanded =
+          (event, timeline, title, {bool allowDetach = true}) {
+            opened.add((event.eventId, title));
+          };
     });
 
     tearDown(() {

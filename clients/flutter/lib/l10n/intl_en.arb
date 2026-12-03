@@ -510,6 +510,16 @@
     "type": "String",
     "placeholders": {}
   },
+  "backupNudgeBody": "Save your recovery key — without it, encrypted chats can’t be read on a new device.",
+  "@backupNudgeBody": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "backupNudgeAction": "Save key",
+  "@backupNudgeAction": {
+    "type": "String",
+    "placeholders": {}
+  },
   "chatBackupDescription": "Your messages are secured with a recovery key. Please make sure you don't lose it.",
   "@chatBackupDescription": {
     "type": "String",

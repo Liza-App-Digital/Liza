@@ -103,7 +103,7 @@ class SingleSpaceService {
       final response = await http.get(
         uri,
         headers: {'Authorization': 'Bearer $accessToken'},
-      );
+      ).timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) {
         // Synapse отвечает 404 M_UNRECOGNIZED на путь незарегистрированного модуля.
         if (response.statusCode == 404 &&

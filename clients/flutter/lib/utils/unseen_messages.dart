@@ -24,6 +24,26 @@ extension UnseenMessages on Room {
     return ids.toList();
   }
 
+  /// Какая ветка [unseenWithOverlay] держит «непрочитано» — для датчика точки
+  /// Эталона (`unread_dot`). Зеркалит порядок проверок; на результат не влияет.
+  String get unseenBranch {
+    final localRead = ConfirmedReadState.forClient(client);
+    if (localRead.covers(this) == true) return 'none';
+    final last = lastEvent;
+    if (last?.isHiddenByNewsAudience == true) return 'none';
+    if (localRead.hasUnknownCoverage(this) == true && notificationCount > 0) {
+      return 'unknown_coverage';
+    }
+    if (last == null || !client.roomPreviewLastEvents.contains(last.type)) {
+      return 'none';
+    }
+    if (last.senderId == client.userID) return 'none';
+    final own = _ownReadEventIds;
+    if (own.isEmpty) return 'own_empty';
+    if (own.contains(last.eventId) || fullyRead == last.eventId) return 'none';
+    return UnseenOrderCache.lookup(this) == null ? 'sdk_fallback' : 'ordinal';
+  }
+
   bool get hasUnseenMessages =>
       unseenWithOverlay(ConfirmedReadState.forClient(client));
 

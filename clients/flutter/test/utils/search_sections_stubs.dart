@@ -61,7 +61,11 @@ class StubRoleService extends UserRoleService {
   int calls = 0;
 
   @override
-  Future<void> fetchRoles(Iterable<String> userIds, {Client? client}) async {
+  Future<void> fetchRoles(
+    Iterable<String> userIds, {
+    Client? client,
+    int retries = 1,
+  }) async {
     calls++;
     final ids = userIds.toList();
     if (hold) {
