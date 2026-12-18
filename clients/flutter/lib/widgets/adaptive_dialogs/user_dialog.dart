@@ -7,6 +7,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/widgets/member_room_role.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
 import 'package:liza/utils/stories/active_stories_provider.dart';
@@ -26,18 +27,25 @@ class UserDialog extends StatelessWidget {
   static Future<void> show({
     required BuildContext context,
     required Profile profile,
+    Room? room,
     bool noProfileWarning = false,
   }) => showAdaptiveDialog(
     context: context,
     barrierDismissible: true,
     builder: (context) =>
-        UserDialog(profile, noProfileWarning: noProfileWarning),
+        UserDialog(profile, room: room, noProfileWarning: noProfileWarning),
   );
 
   final Profile profile;
+  final Room? room;
   final bool noProfileWarning;
 
-  const UserDialog(this.profile, {this.noProfileWarning = false, super.key});
+  const UserDialog(
+    this.profile, {
+    this.room,
+    this.noProfileWarning = false,
+    super.key,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -68,7 +76,22 @@ class UserDialog extends StatelessWidget {
             Text(displayname, textAlign: TextAlign.center),
             Padding(
               padding: const EdgeInsets.only(top: 4),
-              child: UserRoleBadge(userId: profile.userId, fontSize: 11),
+              child: Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 6,
+                children: [
+                  UserRoleBadge(
+                    userId: profile.userId,
+                    fontSize: 11,
+                    hideRoleCodes: room == null
+                        ? const {}
+                        : const {'admin', 'moderator'},
+                  ),
+                  if (room != null)
+                    MemberRoomRole(room: room!, userId: profile.userId),
+                ],
+              ),
             ),
           ],
         ),

@@ -1,4 +1,6 @@
 // ledger:RL-create-menu-order-agent-entry
+// ledger:RL-chat-audit-december
+// AC:RL-chat-audit-december/1a
 // AC:RL-create-menu-order-agent-entry/11 AC:RL-create-menu-order-agent-entry/12
 // AC:RL-create-menu-order-agent-entry/13 AC:RL-create-menu-order-agent-entry/14
 // AC:RL-create-menu-order-agent-entry/16
@@ -25,6 +27,7 @@ Future<void> _openMenu(
   WidgetTester tester,
   Brightness brightness, {
   double textScale = 1,
+  ValueChanged<CreateMenuAction>? onSelected,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -51,6 +54,7 @@ Future<void> _openMenu(
       home: Scaffold(
         body: PopupMenuButton<CreateMenuAction>(
           key: const ValueKey('menu'),
+          onSelected: onSelected,
           itemBuilder: (_) => [
             for (final section in createMenuSections(isDeveloper: true))
               for (final action in section)
@@ -59,7 +63,7 @@ Future<void> _openMenu(
                   child: CreateMenuItemLabel(
                     key: ValueKey(action),
                     label: action.name,
-                    highlighted: highlightedActions.contains(action),
+                    action: action,
                     developerMark: developerOnlyActions.contains(action),
                   ),
                 ),
@@ -82,6 +86,30 @@ void main() {
     expect(highlightedActions, {CreateMenuAction.newRequest});
   });
 
+  testWidgets('На узком экране значок выбирает свою команду целиком', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final selected = <CreateMenuAction>[];
+    await _openMenu(
+      tester,
+      Brightness.light,
+      textScale: 1.3,
+      onSelected: selected.add,
+    );
+    for (final action in CreateMenuAction.values) {
+      if (selected.isNotEmpty) {
+        await tester.tap(find.byKey(const ValueKey('menu')));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(_in(action, find.byType(Icon)));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    expect(selected, CreateMenuAction.values);
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('AC-11/12/13/14 ∀ пункт, тема=$brightness', (tester) async {
       await _openMenu(tester, brightness);
@@ -89,7 +117,24 @@ void main() {
         tester.element(find.byKey(const ValueKey(CreateMenuAction.group))),
       ).colorScheme;
 
+      final expectedIcons = {
+        CreateMenuAction.newRequest: Icons.add,
+        CreateMenuAction.group: Icons.people_outlined,
+        CreateMenuAction.invite: Icons.adaptive.share_outlined,
+        CreateMenuAction.developers: Icons.code_rounded,
+        CreateMenuAction.channel: Icons.campaign_outlined,
+      };
+      final labelX = tester.getTopLeft(find.text('newRequest')).dx;
+      final iconX = tester.getCenter(find.byKey(_iconKey)).dx;
       for (final action in CreateMenuAction.values) {
+        final leading = _in(action, find.byIcon(expectedIcons[action]!));
+        expect(leading, findsOneWidget, reason: '$action');
+        expect(tester.getCenter(leading).dx, iconX);
+        expect(tester.getTopLeft(find.text(action.name)).dx, labelX);
+        expect(
+          find.ancestor(of: leading, matching: find.byType(ExcludeSemantics)),
+          findsWidgets,
+        );
         final text = tester.widget<Text>(_in(action, find.text(action.name)));
         final icon = _in(action, find.byKey(_iconKey));
         final mark = _in(action, find.byType(DeveloperMark));
@@ -115,11 +160,11 @@ void main() {
           // AC-12: подпись жирная.
           expect(text.style?.fontWeight, FontWeight.bold);
         } else {
-          // AC-13: у остальных ни значка, ни жирного.
+          // AC-13: обычная иконка без шестиугольника, шрифт обычный.
           expect(icon, findsNothing, reason: '$action');
           expect(text.style?.fontWeight, isNull, reason: '$action');
         }
-        // AC-14: метка разработчика — только у developer-пунктов (Канал, МСР).
+        // AC-14: метка разработчика только у создания канала.
         expect(
           mark,
           developerOnlyActions.contains(action) ? findsOneWidget : findsNothing,

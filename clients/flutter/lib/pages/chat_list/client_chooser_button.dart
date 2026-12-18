@@ -48,6 +48,17 @@ class ClientChooserButton extends StatelessWidget {
     );
     return <PopupMenuEntry<Object>>[
       PopupMenuItem(
+        value: SettingsAction.settings,
+        child: Row(
+          children: [
+            const Icon(Icons.settings_outlined),
+            const SizedBox(width: 18),
+            Text(L10n.of(context).settings),
+          ],
+        ),
+      ),
+      const PopupMenuDivider(),
+      PopupMenuItem(
         value: SettingsAction.invite,
         child: Row(
           children: [
@@ -80,6 +91,17 @@ class ClientChooserButton extends StatelessWidget {
           ],
         ),
       ),
+      PopupMenuItem(
+        value: SettingsAction.support,
+        child: Row(
+          children: [
+            const Icon(Icons.support_agent_outlined),
+            const SizedBox(width: 18),
+            Text(L10n.of(context).supportPage),
+          ],
+        ),
+      ),
+      if (block.divider) const PopupMenuDivider(),
       if (matrix.isCurrentUserDeveloper)
         PopupMenuItem(
           value: SettingsAction.apps,
@@ -93,27 +115,6 @@ class ClientChooserButton extends StatelessWidget {
             ],
           ),
         ),
-      PopupMenuItem(
-        value: SettingsAction.settings,
-        child: Row(
-          children: [
-            const Icon(Icons.settings_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).settings),
-          ],
-        ),
-      ),
-      PopupMenuItem(
-        value: SettingsAction.support,
-        child: Row(
-          children: [
-            const Icon(Icons.support_agent_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).supportPage),
-          ],
-        ),
-      ),
-      if (block.divider) const PopupMenuDivider(),
       if (block.accounts)
         for (final bundle in bundles) ...[
           if (matrix.accountBundles[bundle]!.length != 1 ||

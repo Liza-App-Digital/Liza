@@ -66,6 +66,8 @@ class ChatListViewBody extends StatelessWidget {
         spaceId: activeSpace,
         onBack: controller.clearActiveSpace,
         onChatTab: (room) => controller.onChatTap(room),
+        onChatContext: (room, ctx, manage) =>
+            controller.chatContextAction(room, ctx, null, manage),
         activeChat: controller.activeChat,
       );
     }
@@ -232,7 +234,7 @@ class ChatListViewBody extends StatelessWidget {
                         onSelected: controller.setActiveFilter,
                         store: Matrix.of(context).store,
                         userId: Matrix.of(context).client.userID,
-                        showChannels: Matrix.of(context).isCurrentUserDeveloper,
+                        showChannels: ownIsDeveloper(Matrix.of(context).client),
                         developerMark: true,
                       ),
                     // На пустых «Компаниях» заглушку «чатов больше нет» не

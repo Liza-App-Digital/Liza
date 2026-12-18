@@ -60,6 +60,7 @@ from .events_forward_extremities import EventForwardExtremitiesStore
 from .experimental_features import ExperimentalFeaturesStore
 from .filtering import FilteringWorkerStore
 from .keys import KeyStore
+from .liza_scheduled_messages import LizaScheduledMessagesStore
 from .lock import LockStore
 from .media_repository import MediaRepositoryStore
 from .metrics import ServerMetricsStore
@@ -165,6 +166,7 @@ class DataStore(
     TaskSchedulerWorkerStore,
     SlidingSyncStore,
     DelayedEventsStore,
+    LizaScheduledMessagesStore,
 ):
     def __init__(
         self,

@@ -137,7 +137,9 @@ void main() {
     'а не проверкой client.commands впереди',
     () {
       // AC:RL-bot-commands-safety-menu/1
-      final chat = File('lib/pages/chat/chat.dart').readAsStringSync();
+      final chat = File(
+        'lib/pages/chat/chat.dart',
+      ).readAsStringSync().replaceAll('\r\n', '\n');
       final body = chat.substring(
         chat.indexOf('  Future<void> send() async {'),
       );

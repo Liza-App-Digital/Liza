@@ -1,6 +1,7 @@
 import UIKit
 import Flutter
 import BackgroundTasks
+import Sentry
 import UserNotifications
 import flutter_foreground_task
 import receive_sharing_intent
@@ -85,6 +86,53 @@ enum LizaShareMedia {
   }
 }
 
+/// `flutter_foreground_task` не должен получать события жизненного цикла вовсе
+/// (LABA-3005, `No launch handler registered` на iOS 15/16). Заглушка выше
+/// отрезает только fallback-пути движка: `register` в `didFinishLaunching`
+/// плагин не получает, а `applicationDidEnterBackground` по уведомлению — да,
+/// если в этот момент нет сцены с делегатом, и `submit` уходит без регистрации.
+/// Поэтому плагину отдаётся регистратор, молча игнорирующий
+/// `addApplicationDelegate`; остальное проксируется в настоящий.
+final class LizaPluginRegistry: NSObject, FlutterPluginRegistry {
+  private static let muted = "FlutterForegroundTaskPlugin"
+  private let target: FlutterPluginRegistry
+
+  init(_ target: FlutterPluginRegistry) {
+    self.target = target
+  }
+
+  func registrar(forPlugin pluginKey: String) -> FlutterPluginRegistrar? {
+    guard let real = target.registrar(forPlugin: pluginKey) else { return nil }
+    guard pluginKey == Self.muted, let object = real as? NSObject else { return real }
+    return unsafeBitCast(LifecycleMutedRegistrar(object), to: FlutterPluginRegistrar.self)
+  }
+
+  func hasPlugin(_ pluginKey: String) -> Bool {
+    target.hasPlugin(pluginKey)
+  }
+
+  func valuePublished(byPlugin pluginKey: String) -> NSObject? {
+    target.valuePublished(byPlugin: pluginKey)
+  }
+}
+
+private final class LifecycleMutedRegistrar: NSObject {
+  private let target: NSObject
+
+  init(_ target: NSObject) {
+    self.target = target
+  }
+
+  override func forwardingTarget(for aSelector: Selector!) -> Any? { target }
+
+  override func responds(to aSelector: Selector!) -> Bool {
+    super.responds(to: aSelector) || target.responds(to: aSelector)
+  }
+
+  @objc(addApplicationDelegate:)
+  func addApplicationDelegate(_ delegate: AnyObject) {}
+}
+
 /// Регистрация плагинов. Живёт здесь, а не в `didInitializeImplicitFlutterEngine`,
 /// из-за порядка запуска под сценами: на момент того колбэка окон не существует
 /// вовсе (замер на симуляторе iOS 27: `scenes=1 windows=0`), а `flutter_contacts`
@@ -104,7 +152,16 @@ enum LizaShareMedia {
       (UIApplication.shared.delegate as? AppDelegate)?.adoptWindow(for: viewController)
     }
 
-    GeneratedPluginRegistrant.register(with: registry)
+    GeneratedPluginRegistrant.register(with: LizaPluginRegistry(registry))
+
+    // Падал ли прошлый запуск (LABA-3005) — знает только нативный Sentry.
+    if let registrar = registry.registrar(forPlugin: "LizaNativeCrash") {
+      FlutterMethodChannel(name: "liza/native_crash", binaryMessenger: registrar.messenger())
+        .setMethodCallHandler { call, result in
+          result(call.method == "crashedLastRun"
+            ? SentrySDK.crashedLastRun : FlutterMethodNotImplemented)
+        }
+    }
 
     // Register our native APNs plugin
     if let registrar = registry.registrar(forPlugin: "ApnsPushPlugin") {
@@ -157,6 +214,13 @@ enum LizaShareMedia {
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     pluginRegistrant = LizaPluginRegistrant()
+
+    // Заявки `flutter_foreground_task`, поставленные прошлыми сборками, могут
+    // ещё лежать в системе: без обработчика запуск по ним уронит приложение.
+    // Сам плагин этот id не регистрирует (см. `LizaPluginRegistry`).
+    BGTaskScheduler.shared.register(
+      forTaskWithIdentifier: "com.pravera.flutter_foreground_task.refresh", using: nil
+    ) { $0.setTaskCompleted(success: false) }
 
     let result = super.application(application, didFinishLaunchingWithOptions: launchOptions)
 
@@ -272,11 +336,15 @@ enum LizaShareMedia {
       completionHandler([])
       return
     case .show:
-      // Remote push from NSE — explicitly show with sound, banner, badge.
+      // Remote push from NSE — banner, sound, list. БЕЗ .badge: willPresent
+      // зовётся только на переднем плане, где число на иконке пишет живой Dart
+      // (`AppBadge.refreshFrom`). Иначе NSE-шный `content.badge` ставил «1»
+      // поверх уже записанного нуля, когда пуш приходил по прочитанному
+      // (GlitchTip #1907, LABA-3009).
       if #available(iOS 14.0, *) {
-        completionHandler([.banner, .sound, .badge, .list])
+        completionHandler([.banner, .sound, .list])
       } else {
-        completionHandler([.alert, .sound, .badge])
+        completionHandler([.alert, .sound])
       }
       return
     case .plugin:

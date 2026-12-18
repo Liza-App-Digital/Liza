@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/bandwidth_estimator.dart';
 import 'package:liza/utils/video_prefetch_cache.dart';
 
@@ -102,7 +103,7 @@ class VideoPrefetchManager {
     final sw = Stopwatch()..start();
     try {
       Logs().v('VideoPrefetch: начало загрузки $mxc');
-      final videoFile = await event.downloadAndDecryptAttachment();
+      final videoFile = await event.downloadAndDecryptAttachmentHealed();
       sw.stop();
 
       BandwidthEstimator.instance.addTimedSample(
@@ -111,9 +112,11 @@ class VideoPrefetchManager {
       );
 
       await VideoPrefetchCache.instance.store(event, videoFile.bytes);
-      Logs().v('VideoPrefetch: загружено $mxc '
-          '(${videoFile.bytes.length} bytes, '
-          '${sw.elapsed.inMilliseconds} ms)');
+      Logs().v(
+        'VideoPrefetch: загружено $mxc '
+        '(${videoFile.bytes.length} bytes, '
+        '${sw.elapsed.inMilliseconds} ms)',
+      );
     } catch (e) {
       Logs().w('VideoPrefetch: ошибка загрузки $mxc: $e');
     } finally {

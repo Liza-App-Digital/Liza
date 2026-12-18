@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:alchemist/alchemist.dart';
+import 'package:liza/pages/chat/events/audio_prefetch.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
 // Конфиг Alchemist для golden-тестов (Ярус 0, см. tests/e2e.md §4а).
@@ -12,6 +13,7 @@ import 'package:liza/utils/unseen_messages.dart';
 // по ОС) отключены: они хрупки к версии ОС/рендера и дают ложные падения.
 Future<void> testExecutable(FutureOr<void> Function() testMain) {
   UnseenProjectionSubscription.initialHydration = false;
+  AudioPrefetch.enabled = false;
   return AlchemistConfig.runWithConfig(
     config: const AlchemistConfig(
       platformGoldensConfig: PlatformGoldensConfig(enabled: false),

@@ -21,8 +21,14 @@ const int kReactionAvatarsMax = 3;
 class MessageReactions extends StatelessWidget {
   final Event event;
   final Timeline timeline;
+  final bool interactive;
 
-  const MessageReactions(this.event, this.timeline, {super.key});
+  const MessageReactions(
+    this.event,
+    this.timeline, {
+    super.key,
+    this.interactive = true,
+  });
 
   /// Чипы реакций отдельными виджетами — для раскладок, которым нужно смешать
   /// их с собственным содержимым в ОДНОМ потоке (строка статистики поста
@@ -38,7 +44,12 @@ class MessageReactions extends StatelessWidget {
   /// [BubbleWithUnderRow], здесь только чипы подряд.
   @override
   Widget build(BuildContext context) {
-    final chips = _buildChips(context, event, timeline);
+    final chips = _buildChips(
+      context,
+      event,
+      timeline,
+      interactive: interactive,
+    );
     if (chips.isEmpty) return const SizedBox.shrink();
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -52,7 +63,12 @@ class MessageReactions extends StatelessWidget {
   }
 }
 
-List<Widget> _buildChips(BuildContext context, Event event, Timeline timeline) {
+List<Widget> _buildChips(
+  BuildContext context,
+  Event event,
+  Timeline timeline, {
+  bool interactive = true,
+}) {
   final allReactionEvents = event.aggregatedEvents(
     timeline,
     RelationshipTypes.reaction,
@@ -87,6 +103,7 @@ List<Widget> _buildChips(BuildContext context, Event event, Timeline timeline) {
   // получал диалог «Нет прав доступа» вместо снятия.
   final canRedactOwnReaction = event.room.canRedactOwnReaction;
   final canInteract =
+      interactive &&
       canInteractWithReactionsAt(membership: event.room.membership) &&
       !UpdatePolicyController.readOnly;
   return [
@@ -250,7 +267,8 @@ class _Reaction extends StatelessWidget {
     }
     return InkWell(
       onTap: () => onTap != null ? onTap!() : null,
-      onLongPress: () => onLongPress != null ? onLongPress!() : null,
+      onLongPress: onLongPress,
+      onSecondaryTap: onLongPress,
       borderRadius: BorderRadius.circular(AppConfig.borderRadius / 2),
       child: Container(
         decoration: BoxDecoration(

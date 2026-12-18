@@ -24,7 +24,9 @@
 
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
@@ -34,7 +36,12 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/config/setting_keys.dart';
+import 'package:liza/pages/chat_list/chat_list.dart';
+import 'package:liza/pages/chat_list/chat_list_item.dart';
+import 'package:liza/utils/composer_draft.dart';
 import 'package:liza/pages/chat_list/space_view.dart';
+import 'package:liza/pages/chat_list/unread_bubble.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/knock_requests.dart';
@@ -78,6 +85,33 @@ class _TestMatrixState extends liza_matrix.MatrixState {
 
   @override
   SharedPreferences get store => _store;
+}
+
+class _ChatListActions extends ChatListController {
+  _ChatListActions(this._context);
+  final BuildContext _context;
+  @override
+  BuildContext get context => _context;
+  @override
+  bool get mounted => _context.mounted;
+}
+
+class _CompanyChat extends Room {
+  _CompanyChat({required super.id, required super.client})
+    : super(membership: Membership.join);
+  final receipts = <String>[];
+  @override
+  PushRuleState get pushRuleState => PushRuleState.mentionsOnly;
+
+  @override
+  Future<void> setReadMarker(
+    String? eventId, {
+    String? mRead,
+    bool? public,
+  }) async {
+    receipts.add(eventId!);
+    // Подтверждение сервера пришло, а обновление sync ещё нет.
+  }
 }
 
 void main() {
@@ -373,6 +407,114 @@ void main() {
       );
     }
   }
+
+  // ledger:RL-chat-refinements AC:RL-chat-refinements/16
+  testWidgets('В компании та же строка, что во всех чатах, без соседней группы', (
+    tester,
+  ) async {
+    const ownerId = '@ira:example.invalid';
+    final id = '!company:${userDomain()}';
+    await AppSettings.init(loadWebConfigFile: false);
+    final child = _CompanyChat(id: '!mychat:${userDomain()}', client: client);
+    final actions = <bool>[];
+    final other = Room(
+      id: '!other:${userDomain()}',
+      client: client,
+      membership: Membership.join,
+    );
+    addSpace(id, ownLevel: 0, children: [child.id]);
+    client.rooms.addAll([child, other]);
+    state(child, EventTypes.RoomName, {'name': 'Команда'});
+    state(other, EventTypes.RoomName, {'name': 'Чужая группа'});
+    state(child, EventTypes.RoomMember, {
+      'membership': 'join',
+      'displayname': 'Ира',
+    }, ownerId);
+    child.lastEvent = Event(
+      eventId: r'$msg',
+      type: EventTypes.Message,
+      senderId: ownerId,
+      originServerTs: DateTime(2026, 12, 14),
+      content: const {'body': 'Отчёт готов', 'msgtype': 'm.text'},
+      room: child,
+    );
+    // В чате со звуком только для упоминаний счётчик равен их числу.
+    child.notificationCount = 2;
+    child.highlightCount = 2;
+    api.api['GET']!['/client/v1/rooms/${Uri.encodeComponent(id)}/hierarchy?suggested_only=false&max_depth=2'] =
+        (_) => {'rooms': []};
+    await tester.pumpWidget(
+      app(
+        Row(
+          children: [
+            Expanded(
+              child: Scaffold(body: ChatListItem(child, onTap: () {})),
+            ),
+            Expanded(
+              child: SpaceView(
+                spaceId: id,
+                onBack: () {},
+                onChatTab: (_) {},
+                onChatContext: (room, ctx, manage) {
+                  actions.add(manage != null);
+                  _ChatListActions(
+                    ctx,
+                  ).chatContextAction(room, ctx, null, manage);
+                },
+                activeChat: null,
+              ),
+            ),
+          ],
+        ),
+        company: true,
+        mainId: id,
+      ),
+    );
+    await settle(tester);
+    final rows = find.byType(ChatListItem);
+    expect(rows, findsNWidgets(2));
+    expect(find.text('Чужая группа'), findsNothing);
+    expect(find.textContaining('Отчёт готов'), findsNWidgets(2));
+    expect(
+      find.descendant(of: rows, matching: find.byType(UnreadBubble)),
+      findsNWidgets(2),
+    );
+    expect(find.text('2'), findsNWidgets(2));
+    expect(find.byIcon(Icons.notifications_off_outlined), findsNWidgets(2));
+    final draft = RoomComposerDraft.forRoom(store, child);
+    await draft.save(child, 'Обсудим\nзавтра');
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Черновик  Обсудим завтра', findRichText: true),
+      findsNWidgets(2),
+    );
+    expect(find.text('2'), findsNWidgets(2));
+    expect(find.textContaining('Отчёт готов'), findsNothing);
+    await draft.save(child, '');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Отчёт готов'), findsNWidgets(2));
+    // AC:RL-chat-refinements/12 AC:RL-chat-refinements/14
+    await tester.longPress(rows.last);
+    await tester.pumpAndSettle();
+    expect(find.text('Отметить как прочитанное'), findsOneWidget);
+    expect(find.text('Управление чатом в компании'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(child.receipts, isEmpty);
+    await tester.tap(
+      rows.last,
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    expect(actions, [false, false]);
+    await tester.tap(find.text('Отметить как прочитанное'));
+    await settle(tester);
+    expect(child.receipts, [r'$msg']);
+    expect(find.text('2'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(minutes: 1));
+  });
 
   // Реальный SpaceView: ⋮ → «Пригласить».
   const spaceRoles = <(String, bool, int, bool, String)>[

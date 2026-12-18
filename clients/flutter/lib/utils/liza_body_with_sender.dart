@@ -1,5 +1,8 @@
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
+import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
+
 /// Типы сообщений, к которым добавляется префикс «Имя:». У медиа имя уже
 /// внутри локализованной строки («Изображение от Борис») — второй префикс
 /// дал бы «Борис: Изображение от Борис». Набор — `Event.textOnlyMessageTypes`
@@ -30,6 +33,14 @@ String lizaBodyWithSender(
   bool plaintextBody = false,
   bool removeMarkdown = false,
 }) {
+  final history = event.historyImport;
+  final locals = i18n is MatrixLocals ? i18n.l10n : null;
+  if (history != null && history.isMarker && locals != null) {
+    final source = history.sourceName;
+    return source == null || source.isEmpty
+        ? locals.historyImportLabel
+        : locals.historyImportMarker(source);
+  }
   final body = event.calcLocalizedBody(
     i18n,
     hideReply: hideReply,
@@ -43,9 +54,13 @@ String lizaBodyWithSender(
       !_prefixedMessageTypes.contains(event.messageType)) {
     return body;
   }
-  final senderNameOrYou = event.senderId == event.room.client.userID
+  final author = event.historyAuthorLabel;
+  if (author != null && locals != null) {
+    return '${locals.historyImportAuthor(author)}: $body';
+  }
+  final senderNameOrYou = event.displayAuthorId == event.room.client.userID
       ? i18n.you
-      : event.senderFromMemoryOrFallback.calcDisplayname(i18n: i18n);
+      : event.displayAuthorFromMemory.calcDisplayname(i18n: i18n);
   return '$senderNameOrYou: $body';
 }
 
@@ -68,7 +83,7 @@ Future<String> lizaBodyWithSenderFetched(
   if (withSenderNamePrefix &&
       (event.type == EventTypes.Message ||
           event.type.contains(EventTypes.Encrypted))) {
-    await event.fetchSenderUser();
+    await event.fetchDisplayAuthor();
   }
   return lizaBodyWithSender(
     event,

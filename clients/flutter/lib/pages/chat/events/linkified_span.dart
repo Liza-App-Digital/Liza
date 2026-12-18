@@ -1,12 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show SelectionRegistrar;
 import 'package:flutter/services.dart';
 
 import 'package:flutter_linkify/flutter_linkify.dart' show LinkCallback;
 import 'package:linkify/linkify.dart';
 
 import 'package:liza/l10n/l10n.dart';
-import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 
@@ -65,13 +67,12 @@ List<InlineSpan> buildLinkifiedSpans({
   required LinkCallback onOpen,
   required List<GestureRecognizer> recognizerPool,
   LinkifyOptions options = const LinkifyOptions(humanize: false),
-  // Тест-шов: выбор жеста меню. По умолчанию — по платформе (touch → long-press,
-  // pointer → правый клик). В тестах на хосте `PlatformInfos.isMobile` всегда
-  // false, поэтому мобильную ветку форсируем явно.
-  bool? touchLongPress,
 }) {
-  final isTouch = touchLongPress ?? PlatformInfos.isMobile;
-  final elements = linkify(text, options: options, linkifiers: defaultLinkifiers);
+  final elements = linkify(
+    text,
+    options: options,
+    linkifiers: defaultLinkifiers,
+  );
   return [
     for (final element in elements)
       if (element is LinkableElement)
@@ -79,12 +80,11 @@ List<InlineSpan> buildLinkifiedSpans({
           text: element.text,
           style: linkStyle,
           mouseCursor: SystemMouseCursors.click,
-          recognizer: _buildLinkRecognizer(
+          recognizer: buildLinkRecognizer(
             context: context,
             url: element.url,
             onOpen: () => onOpen(element),
             pool: recognizerPool,
-            isTouch: isTouch,
           ),
         )
       else
@@ -100,58 +100,149 @@ void disposeRecognizers(List<GestureRecognizer> pool) {
   pool.clear();
 }
 
-GestureRecognizer _buildLinkRecognizer({
+GestureRecognizer buildLinkRecognizer({
   required BuildContext context,
   required String url,
   required VoidCallback onOpen,
   required List<GestureRecognizer> pool,
-  required bool isTouch,
 }) {
+  final selection = context
+      .findAncestorStateOfType<_SelectableMessageTextState>();
   void openMenu() {
+    selection?._cancel();
     if (context.mounted) showLinkContextMenu(context, url);
   }
 
-  final GestureRecognizer recognizer;
-  if (isTouch) {
-    // Мобайл: жеста secondary нет — нужен ОДИН распознаватель, различающий тап
-    // (открыть) и удержание (меню). TapGestureRecognizer long-press не умеет,
-    // поэтому — комбинированный [_TapOrLongPressGestureRecognizer].
-    recognizer = _TapOrLongPressGestureRecognizer()
-      ..onTapCallback = onOpen
-      ..onLongPressStart = (_) => openMenu();
-  } else {
-    // Desktop/web: тап открывает, правый клик (secondaryTapDown) — меню.
-    recognizer = TapGestureRecognizer()
-      ..onTap = onOpen
-      ..onSecondaryTapDown = (_) => openMenu();
-  }
+  final recognizer = _LinkGestureRecognizer(openMenu, selection)
+    ..onTap = onOpen
+    ..onSecondaryTap = openMenu;
   pool.add(recognizer);
   return recognizer;
 }
 
-/// Комбинированный распознаватель для ссылки в тексте на mobile: короткий тап
-/// (отпуск до порога long-press) открывает ссылку, удержание — меню. Один слот
-/// `TextSpan.recognizer` не вмещает два штатных распознавателя, поэтому tap
-/// детектируем поверх [LongPressGestureRecognizer]. Протяжка (скролл) сбрасывает
-/// распознаватель по slop до PointerUp — long-press и тап не срабатывают.
-class _TapOrLongPressGestureRecognizer extends LongPressGestureRecognizer {
-  VoidCallback? onTapCallback;
-  bool _longPressFired = false;
+/// У TextSpan только один слот. Передаём первичный указатель также штатному
+/// распознавателю удержания, чтобы оба участвовали в одной арене со скроллом.
+class _LinkGestureRecognizer extends TapGestureRecognizer {
+  final LongPressGestureRecognizer _hold = LongPressGestureRecognizer();
 
-  @override
-  void didExceedDeadline() {
-    _longPressFired = true;
-    super.didExceedDeadline();
+  final _SelectableMessageTextState? selection;
+
+  _LinkGestureRecognizer(VoidCallback onHold, this.selection) {
+    _hold.onLongPress = onHold;
   }
 
   @override
-  void handlePrimaryPointer(PointerEvent event) {
-    if (event is PointerDownEvent) {
-      _longPressFired = false;
-    } else if (event is PointerUpEvent && !_longPressFired) {
-      // Отпуск до порога long-press и в пределах slop — это тап: открыть ссылку.
-      onTapCallback?.call();
+  void addAllowedPointer(PointerDownEvent event) {
+    if (event.buttons == kPrimaryButton) {
+      _hold.addPointer(event);
+      if (event.kind == PointerDeviceKind.touch && selection != null) {
+        // Оба касания нужны SelectionArea. Открываем только подтверждённый
+        // одиночный тап, не выигрывая у выделения арену первого касания.
+        selection!.linkDown(event, onTap!);
+        return;
+      }
     }
-    super.handlePrimaryPointer(event);
+    super.addAllowedPointer(event);
   }
+
+  @override
+  void dispose() {
+    _hold.dispose();
+    super.dispose();
+  }
+}
+
+/// Область выделения ровно одного сообщения. Пока пользователь выбирает
+/// фрагмент, ни первый, ни второй тап не должен запустить URL или звонок.
+class SelectableMessageText extends StatefulWidget {
+  final Widget child;
+  const SelectableMessageText({required this.child, super.key});
+
+  // В выделение включаем только текст, без имени, цитаты, реакций и времени.
+  static Widget body(BuildContext context, Widget text) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_MessageRegistrar>();
+    if (scope == null) return text;
+    return SelectionRegistrarScope(registrar: scope.registrar, child: text);
+  }
+
+  @override
+  State<SelectableMessageText> createState() => _SelectableMessageTextState();
+}
+
+class _SelectableMessageTextState extends State<SelectableMessageText> {
+  Timer? _openTimer;
+  PointerDownEvent? _down;
+  VoidCallback? _open;
+  bool _selecting = false;
+
+  void linkDown(PointerDownEvent event, VoidCallback open) {
+    _down = event;
+    _open = open;
+  }
+
+  void _cancel() {
+    _down = null;
+    _open = null;
+    _openTimer?.cancel();
+    _openTimer = null;
+  }
+
+  @override
+  void dispose() {
+    _cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    onPointerDown: (event) {
+      if (_openTimer != null || _selecting || _down?.pointer != event.pointer) {
+        _cancel();
+      }
+    },
+    onPointerMove: (event) {
+      final down = _down;
+      if (down != null &&
+          (event.position - down.position).distance > kTouchSlop) {
+        _cancel();
+      }
+    },
+    onPointerCancel: (_) => _cancel(),
+    onPointerUp: (event) {
+      final down = _down;
+      final open = _open;
+      if (down == null || open == null || down.pointer != event.pointer) return;
+      _down = null;
+      _open = null;
+      if (_selecting || event.timeStamp - down.timeStamp >= kLongPressTimeout) {
+        return;
+      }
+      _openTimer = Timer(kDoubleTapTimeout, () {
+        _openTimer = null;
+        if (mounted && !_selecting) open();
+      });
+    },
+    child: SelectionArea(
+      onSelectionChanged: (content) {
+        _selecting = content != null && content.plainText.isNotEmpty;
+        if (_selecting) _cancel();
+      },
+      child: Builder(
+        builder: (context) => _MessageRegistrar(
+          registrar: SelectionContainer.maybeOf(context)!,
+          child: SelectionContainer.disabled(child: widget.child),
+        ),
+      ),
+    ),
+  );
+}
+
+class _MessageRegistrar extends InheritedWidget {
+  final SelectionRegistrar registrar;
+  const _MessageRegistrar({required this.registrar, required super.child});
+
+  @override
+  bool updateShouldNotify(_MessageRegistrar oldWidget) =>
+      registrar != oldWidget.registrar;
 }

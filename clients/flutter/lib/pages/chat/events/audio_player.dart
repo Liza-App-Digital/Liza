@@ -13,6 +13,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/pages/chat/events/audio_autoplay_service.dart';
 import 'package:liza/pages/chat/events/audio_play_journey.dart';
+import 'package:liza/pages/chat/events/audio_prefetch.dart';
 import 'package:liza/pages/chat/events/media_caption.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/config/themes.dart';
@@ -59,6 +60,15 @@ class AudioPlayerWidget extends StatefulWidget {
   /// Старше — только ручная 🎤: открытие давнего чата не должно расшифровывать
   /// всю историю (лимит сервера — 10 запросов в минуту на человека).
   static const Duration autoTranscribeMaxAge = Duration(hours: 24);
+
+  /// Запись короче секунды без звука — ожидаемый отказ transcribe, а не сбой
+  /// (#2358). Пустое при длинном таймере остаётся сигналом: сломан рекордер
+  /// или декодер.
+  @visibleForTesting
+  static bool reportTranscriptionFailure(String kind, int? declaredMs) =>
+      kind != TranscriptionErrorKind.emptyAudio.name ||
+      declaredMs == null ||
+      declaredMs >= 1000;
 
   @override
   AudioPlayerState createState() => AudioPlayerState();
@@ -261,12 +271,14 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
 
     setState(() => status = AudioPlayerStatus.downloading);
     final prepareWatch = Stopwatch()..start();
+    final stats = AudioPrepareStats();
     try {
       // Скачивание+декрипт+CAF — общий с автозапуском путь
       // (`prepareAudioPlaybackFile`), чтобы ручной тап и авто-переход готовили
       // файл одинаково. Прогресс качания рисуем только здесь (виджет смонтирован).
       final prepared = await prepareAudioPlaybackFile(
         widget.event,
+        stats: stats,
         onProgress: (progressPercentage) {
           // mounted-гард ОБЯЗАТЕЛЕН: колбэк исполняется внутри `await for` по
           // телу ответа, и `setState` на размонтированном State бросил бы прямо
@@ -281,7 +293,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       );
       file = prepared.file;
       matrixFile = prepared.matrixFile;
-      attempt.prepared(prepareWatch.elapsedMilliseconds);
+      attempt.prepared(prepareWatch.elapsedMilliseconds, stats: stats);
 
       if (!mounted) return;
       setState(() {
@@ -293,14 +305,10 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       // (всплыл бы при возврате), но пузырь в тапабельное состояние вернуть надо.
       final suspended = e is AudioPrepareSuspendedException;
       if (!suspended) {
-        attempt.fail(
-          widget.event.isPendingMediaWithoutBytes
-              ? 'pending_media'
-              : audioPlayErrorKind(e),
-        );
+        attempt.fail(audioFailKind(widget.event, e), error: e, stats: stats);
       }
       // Копия ещё не залита и байтов нет — это не сбой сети/плеера (#2080/#237).
-      if (!suspended && !widget.event.isPendingMediaWithoutBytes) {
+      if (!suspended && !isPendingMediaFailure(widget.event, e)) {
         Monitoring.reportAudioIssue(
           prefix: Monitoring.audioFailurePrefix,
           reason: e is TimeoutException ? 'prepare-timeout' : 'download-fail',
@@ -349,6 +357,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       } else {
         await audioPlayer.setAudioSource(MatrixFileAudioSource(matrixFile));
       }
+      attempt.sourceReady();
     } catch (e, s) {
       Logs().w('[MediaDiag] audio setSource failed', e, s);
       attempt.fail('source_error');
@@ -501,12 +510,14 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
   }
 
   void _onTranscribe() async {
+    final event = widget.event;
     setState(() => _isTranscribing = true);
     try {
       final text = await Matrix.of(
         context,
-      ).transcriptionService.transcribe(widget.event);
-      if (mounted) {
+      ).transcriptionService.transcribe(event);
+      // Опрос задачи длится до минут: пузырь мог переехать на другое событие.
+      if (mounted && widget.event.eventId == event.eventId) {
         setState(() {
           _transcriptionText = text;
           _isTranscribing = false;
@@ -514,14 +525,23 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       }
     } catch (e) {
       // reason из ЗАКРЫТОГО перечня kind (не e.toString() — PII/секрет).
+      // Контекст — СВОЕГО события: за минуты опроса пузырь мог переехать.
       final kind = e is TranscriptionException ? e.kind.name : 'unknown';
-      Monitoring.reportAudioIssue(
-        prefix: Monitoring.audioTranscriptionFailurePrefix,
-        reason: 'transcription-$kind',
-        host: widget.event.room.client.homeserver?.host,
-        context: audioIssueContext(widget.event),
-      );
-      if (mounted) {
+      final declaredMs = event.content
+          .tryGetMap<String, Object?>('info')
+          ?.tryGet<int>('duration');
+      if (AudioPlayerWidget.reportTranscriptionFailure(kind, declaredMs)) {
+        Monitoring.reportAudioIssue(
+          prefix: Monitoring.audioTranscriptionFailurePrefix,
+          reason: 'transcription-$kind',
+          host: event.room.client.homeserver?.host,
+          context: audioIssueContext(event),
+        );
+      }
+      // Пузырь переиспользован под другое событие: тост о чужом голосовом
+      // человек принял бы за сбой того, что видит (`didUpdateWidget` уже
+      // сбросил спиннер новому событию).
+      if (mounted && widget.event.eventId == event.eventId) {
         setState(() => _isTranscribing = false);
         final l10n = L10n.of(context);
         String message;
@@ -586,6 +606,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       final duration = Duration(milliseconds: durationInt);
       _durationString = duration.minuteSecondString;
     }
+    AudioPrefetch.maybe(widget.event);
   }
 
   @override

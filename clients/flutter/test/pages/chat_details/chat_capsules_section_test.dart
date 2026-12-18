@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_details/chat_capsules_section.dart';
 
@@ -21,8 +22,41 @@ void main() {
     room = Room(id: '!group:example.org', client: client);
   });
 
+  test(
+    'список Капсул использует клиент комнаты для чата и обеих сторон импорта',
+    () async {
+      final server = Uri.parse('https://test.liza.local');
+      final api = FakeMatrixApi();
+      api.servers.add(AppConfig.lizaBotApiBaseForHomeserver(server.host));
+      final requests = <Map<String, String>>[];
+      api.api['GET']!['/liza/chat-capsules'] = (query) {
+        requests.add(Map<String, String>.from(query as Map));
+        return {'app_id': 'capsules', 'capsules': []};
+      };
+      final client = await prepareTestClient(
+        loggedIn: true,
+        homeserver: server,
+        httpClient: api,
+      );
+      addTearDown(() => client.dispose(closeDatabase: true));
+      final target = Room(id: '!project:test.liza.local', client: client);
+      for (final side in [null, ...CapsuleImportSide.values, null]) {
+        final data = await loadChatCapsules(target, importSide: side);
+        expect(data?.appId, 'capsules');
+      }
+      expect(requests, [
+        {'room_id': target.id},
+        {'room_id': target.id, 'import_side': 'source'},
+        {'room_id': target.id, 'import_side': 'target'},
+        {'room_id': target.id},
+      ]);
+    },
+  );
+
   Widget wrap(
     ChatCapsulesLoader loader, {
+    ChatCapsulesOpener open = openChatCapsules,
+    Room? target,
     ChatCapsuleActionRunner runAction = postChatCapsuleAction,
   }) => MaterialApp(
     localizationsDelegates: L10n.localizationsDelegates,
@@ -31,8 +65,9 @@ void main() {
     home: Scaffold(
       body: SingleChildScrollView(
         child: ChatCapsulesSection(
-          room: room,
+          room: target ?? room,
           loader: loader,
+          open: open,
           runAction: runAction,
         ),
       ),
@@ -106,14 +141,17 @@ void main() {
   );
 
   testWidgets(
-    'капсул нет — раздел есть, с пустым текстом [AC:RL-chat-details-capsules/2]',
+    'пустой список без пояснения и строки с нулём [AC:RL-chat-details-capsules/2]',
     (tester) async {
       await tester.pumpWidget(
         wrap((_) async => const ChatCapsules('capsules', [])),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Капсул в этом чате пока нет.'), findsOneWidget);
-      expect(find.text('Все капсулы чата (0)'), findsOneWidget);
+      expect(find.text('Капсулы созвонов'), findsOneWidget);
+      expect(find.text('Капсул в этом чате пока нет.'), findsNothing);
+      expect(find.text('Все капсулы чата (0)'), findsNothing);
+      expect(find.byTooltip('Все капсулы чата (0)'), findsOneWidget);
+      expect(find.text('Загрузить капсулу'), findsOneWidget);
     },
   );
 
@@ -123,8 +161,82 @@ void main() {
       await tester.pumpWidget(wrap((_) async => null));
       await tester.pumpAndSettle();
       expect(find.text('Капсулы созвонов'), findsNothing);
+      expect(find.text('Загрузить капсулу'), findsNothing);
     },
   );
+
+  for (final direct in [false, true]) {
+    for (final empty in [true, false]) {
+      testWidgets(
+        'Загрузить капсулу — ${direct ? 'личный чат' : 'группа'}, '
+        '${empty ? 'без записей' : 'с записями'} [AC:RL-chat-details-capsules/16]',
+        (tester) async {
+          final client = room.client;
+          final target = direct
+              ? Room(id: '!dm:example.org', client: client)
+              : room;
+          if (direct) {
+            final previous = client.accountData['m.direct'];
+            client.accountData['m.direct'] = BasicEvent(
+              type: 'm.direct',
+              content: {
+                '@friend:example.invalid': [target.id],
+              },
+            );
+            addTearDown(() {
+              if (previous == null) {
+                client.accountData.remove('m.direct');
+              } else {
+                client.accountData['m.direct'] = previous;
+              }
+            });
+          }
+          expect(target.isDirectChat, direct);
+          await tester.binding.setSurfaceSize(const Size(320, 760));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          final data = capsules([if (!empty) row('1')]);
+          final paths = <String>[];
+          await tester.pumpWidget(
+            wrap(
+              (_) async => data,
+              target: target,
+              open: (_, current, loaded, path) async {
+                expect(current, same(target));
+                expect(loaded, same(data));
+                paths.add(path);
+              },
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          final upload = find.text('Загрузить капсулу');
+          expect(upload, findsOneWidget);
+          if (!empty) {
+            expect(
+              tester.getRect(upload).bottom,
+              lessThan(tester.getRect(find.text('Капсула 1')).top),
+            );
+            expect(find.text('Все капсулы чата (1)'), findsOneWidget);
+          }
+          // AC:RL-chat-details-capsules/17
+          for (var i = 0; i < 2; i++) {
+            await tester.tap(upload);
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(
+            empty
+                ? find.byTooltip('Все капсулы чата (0)')
+                : find.text('Все капсулы чата (1)'),
+          );
+          await tester.pumpAndSettle();
+          expect(paths, ['?room=1&upload=1', '?room=1&upload=1', '?room=1']);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  }
 
   test('разбор ответа liza-bot-api [AC:RL-chat-details-capsules/3]', () {
     final ok = parseChatCapsules({
@@ -209,18 +321,90 @@ void main() {
         const ChatCapsule(id: 'p1', title: 'В обработке', status: 'processing'),
       ]);
       await tester.pumpWidget(wrap((_) async => data));
-      // Спиннер «в обработке» крутится вечно — pumpAndSettle не завершится.
-      for (var i = 0; i < 5; i++) {
-        await tester.pump(const Duration(milliseconds: 100));
-      }
+      await tester.pumpAndSettle();
       expect(find.text('Prodamus ID'), findsOneWidget);
       expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
       expect(find.byIcon(Icons.more_horiz), findsNothing);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Обрабатывается'), findsOneWidget);
       final processing = tester.widget<ListTile>(
         find.widgetWithText(ListTile, 'В обработке'),
       );
       expect(processing.onTap, isNull);
+    },
+  );
+
+  testWidgets(
+    'показывает части, срок повтора и свежую ошибку при открытии [AC:RL-chat-details-capsules/14]',
+    (tester) async {
+      var state = 'transcribing';
+      ChatCapsules roomRows() => capsules([
+        {
+          ...row('c1'),
+          'status': state == 'failed' ? 'error' : 'processing',
+          'processing': {
+            'stage': state,
+            'parts_done': 2,
+            'parts_total': 5,
+            'retry_at': '2026-12-07T16:24:00',
+            'error_code': 'transcription_unavailable',
+            'last_error': 'WriteTimeout',
+          },
+        },
+      ]);
+      await tester.pumpWidget(wrap((_) async => roomRows()));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 из 5 частей'), findsOneWidget);
+      expect(find.byIcon(Icons.record_voice_over_outlined), findsOneWidget);
+
+      state = 'retry_wait';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Повторим в 16:24'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      state = 'failed';
+      await tester.pumpWidget(wrap((_) async => roomRows()));
+      await tester.pumpAndSettle();
+      expect(find.text('Ошибка обработки'), findsOneWidget);
+      expect(
+        find.textContaining('Распознавание временно недоступно'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('WriteTimeout'), findsNothing);
+      expect(find.widgetWithText(TextButton, 'Повторить'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'повтор по разрешению API отправляет запрос и обновляет строку [AC:RL-chat-details-capsules/15]',
+    (tester) async {
+      final sent = <http.Request>[];
+      await tester.pumpWidget(
+        wrap(
+          (_) async => capsules([
+            {
+              ...row('denied', {'retry': false}),
+              'status': 'error',
+            },
+            {
+              ...row('c1', {'retry': sent.isEmpty}),
+              'status': sent.isEmpty ? 'error' : 'queued',
+            },
+          ]),
+          runAction: mockRunner(sent, () => http.Response('{}', 202)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final retry = find.widgetWithText(TextButton, 'Повторить');
+      expect(retry, findsOneWidget);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(sent.single.method, 'POST');
+      expect(sent.single.url.path, '/liza/chat-capsules/c1/retry');
+      expect(sent.single.url.queryParameters['room_id'], room.id);
+      expect(find.text('В очереди'), findsOneWidget);
+      expect(retry, findsNothing);
+      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -549,7 +733,12 @@ void main() {
         },
       };
       final parsed = capsules([richRow()]);
-      expect(parsed.items.single.actions, ChatCapsuleAction.values.toSet());
+      expect(parsed.items.single.actions, {
+        ChatCapsuleAction.publish,
+        ChatCapsuleAction.unpublish,
+        ChatCapsuleAction.archive,
+        ChatCapsuleAction.restore,
+      });
 
       for (final (label, body) in [
         // «Опубликовать»/«Снять с публикации» открывают мини-апп, не POST.

@@ -23,11 +23,15 @@ class InvitationSelectionView extends StatelessWidget {
     final room = Matrix.of(
       context,
     ).client.getRoomById(controller.widget.roomId);
-    if (room == null) {
+    if (room == null || room.isDirectChat) {
       return Scaffold(
         appBar: AppBar(title: Text(L10n.of(context).oopsSomethingWentWrong)),
         body: Center(
-          child: Text(L10n.of(context).youAreNoLongerParticipatingInThisChat),
+          child: Text(
+            room == null
+                ? L10n.of(context).youAreNoLongerParticipatingInThisChat
+                : L10n.of(context).noPermission,
+          ),
         ),
       );
     }

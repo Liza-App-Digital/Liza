@@ -10,7 +10,7 @@ void main() {
       expect(
         skipsLocalBannerForHiddenRoom(
           isHiddenChat: true,
-          countsTowardAppBadge: counts,
+          unreadForBanner: counts,
           isInvite: true,
         ),
         isTrue,
@@ -24,7 +24,7 @@ void main() {
       expect(
         skipsLocalBannerForHiddenRoom(
           isHiddenChat: false,
-          countsTowardAppBadge: counts,
+          unreadForBanner: counts,
           isInvite: true,
         ),
         isFalse,
@@ -37,7 +37,7 @@ void main() {
     expect(
       skipsLocalBannerForHiddenRoom(
         isHiddenChat: true,
-        countsTowardAppBadge: false,
+        unreadForBanner: false,
         isInvite: false,
       ),
       isTrue,
@@ -45,7 +45,7 @@ void main() {
     expect(
       skipsLocalBannerForHiddenRoom(
         isHiddenChat: false,
-        countsTowardAppBadge: true,
+        unreadForBanner: true,
         isInvite: false,
       ),
       isFalse,
@@ -53,7 +53,7 @@ void main() {
     expect(
       skipsLocalBannerForHiddenRoom(
         isHiddenChat: false,
-        countsTowardAppBadge: false,
+        unreadForBanner: false,
         isInvite: false,
       ),
       isTrue,

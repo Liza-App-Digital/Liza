@@ -135,13 +135,13 @@ void main() {
         ]),
       });
       final log = PushAckLog.instance;
-      for (var i = 0; i < 205; i++) {
+      for (var i = 0; i < PushAckLog.maxEntries + 5; i++) {
         log.record('\$e$i', PushAckOutcome.shown, now: now);
       }
       log.record('', PushAckOutcome.shown, now: now);
       final read = await log.read();
       expect(read, hasLength(PushAckLog.maxEntries));
-      expect(read.last['e'], pushAckHash(r'$e204'));
+      expect(read.last['e'], pushAckHash('\$e${PushAckLog.maxEntries + 4}'));
       expect(read.every((a) => (a['e'] as String).length == 32), isTrue);
     },
   );

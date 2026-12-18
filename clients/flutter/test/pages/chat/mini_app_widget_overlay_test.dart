@@ -92,4 +92,50 @@ void main() {
     expect(state.phase, isNot(TgWidgetPhase.verifying));
     expect(FakeEngines.live, isNotEmpty);
   });
+
+  Future<void> pumpWide(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: L10n.localizationsDelegates,
+        supportedLocales: L10n.supportedLocales,
+        locale: const Locale('ru'),
+        builder: (context, child) => MiniAppOverlay(child: child!),
+        home: const Scaffold(body: SizedBox.expand()),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> settlePanel(WidgetTester tester) async {
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('виджет в панели можно открепить, если окна доступны', (
+    tester,
+  ) async {
+    // AC:RL-widget-expanded-window/17
+    await pumpWide(tester);
+    manager.windowsSupported = true;
+    manager.openWidget(widgetEvent(), title: 'Карточка', allowDetach: false);
+    await settlePanel(tester);
+    expect(find.byKey(const ValueKey('miniapp-detach')), findsOneWidget);
+  });
+
+  testWidgets('без поддержки окон «Открепить» у виджета нет', (tester) async {
+    // AC:RL-widget-expanded-window/17
+    await pumpWide(tester);
+    manager.windowsSupported = false;
+    manager.openWidget(widgetEvent(), title: 'Карточка', allowDetach: false);
+    await settlePanel(tester);
+    expect(find.byKey(const ValueKey('miniapp-detach')), findsNothing);
+  });
 }

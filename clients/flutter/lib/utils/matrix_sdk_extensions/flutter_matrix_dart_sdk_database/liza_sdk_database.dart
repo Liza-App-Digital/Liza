@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:matrix/matrix.dart';
+import 'package:path/path.dart' show join;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:liza/utils/atomic_write.dart';
 import 'db_file_guard.dart';
 import 'secure_mirror.dart';
 
@@ -88,6 +92,24 @@ class LizaSdkDatabase extends MatrixSdkDatabase {
   /// Точка между очисткой и возвратом строк — для стражей обрыва и гонки.
   @visibleForTesting
   Future<void> Function()? debugAfterClear;
+
+  /// Вместо прямой записи SDK: обрубок в кэше SDK не перезаписывает никогда
+  /// (`if (await file.exists()) return`). Сбой записи не роняет операцию —
+  /// байты уже в памяти, кэш лишь ускоряет повтор.
+  @override
+  Future<void> storeFile(Uri mxcUri, Uint8List bytes, int time) async {
+    final location = fileStorageLocation;
+    if (location == null) return;
+    try {
+      final file = File(
+        join(Directory.fromUri(location).path, mediaCacheFileName(mxcUri)),
+      );
+      if (await file.exists()) return;
+      await writeFileAtomically(file, bytes);
+    } on FileSystemException catch (e) {
+      Logs().w('storeFile: кэш медиа не записан (${e.osError?.errorCode})', e);
+    }
+  }
 
   @override
   Future<void> open() async {

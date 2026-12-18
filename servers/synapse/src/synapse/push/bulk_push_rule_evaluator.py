@@ -45,6 +45,7 @@ from synapse.event_auth import auth_types_for_event, get_user_power_level
 from synapse.events import EventBase, relation_from_event
 from synapse.events.snapshot import EventContext, EventPersistencePair
 from synapse.events.utils import parse_stripped_state_event
+from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.metrics import SERVER_NAME_LABEL
 from synapse.state import CREATE_KEY, POWER_KEY
@@ -415,6 +416,10 @@ class BulkPushRuleEvaluator:
         context: EventContext,
         event_id_to_event: Mapping[str, EventBase],
     ) -> None:
+        # По служебным копиям и отметкам импорта не создаём push и счётчики.
+        if IMPORT_FIELD in event.content and self.hs.is_mine_id(event.sender):
+            return
+
         if (
             not event.internal_metadata.is_notifiable()
             or event.room_id in self.hs.config.server.rooms_to_exclude_from_sync

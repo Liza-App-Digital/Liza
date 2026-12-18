@@ -30,6 +30,84 @@ enum PowerLevelPreset {
   };
 }
 
+String permissionLabel(
+  BuildContext context,
+  String permissionKey, {
+  String? category,
+  bool isChannel = false,
+}) {
+  final l10n = L10n.of(context);
+  if (category == null) {
+    switch (permissionKey) {
+      case 'users_default':
+        return l10n.defaultPermissionLevel;
+      case 'events_default':
+        return isChannel ? l10n.postToChannel : l10n.sendMessages;
+      case 'state_default':
+        return isChannel
+            ? l10n.changeGeneralChannelSettings
+            : l10n.changeGeneralChatSettings;
+      case 'ban':
+        return isChannel ? l10n.banFromChannel : l10n.banFromChat;
+      case 'kick':
+        return isChannel ? l10n.kickFromChannel : l10n.kickFromChat;
+      case 'redact':
+        return isChannel ? l10n.deleteChannelPost : l10n.deleteMessage;
+      case 'invite':
+        return isChannel
+            ? l10n.inviteOtherUsersToChannel
+            : l10n.inviteOtherUsers;
+    }
+  } else if (category == 'notifications') {
+    switch (permissionKey) {
+      case 'rooms':
+        return l10n.sendRoomNotifications;
+    }
+  } else if (category == 'events') {
+    switch (permissionKey) {
+      case EventTypes.RoomPinnedEvents:
+        return l10n.rolePinMessages;
+      case EventTypes.RoomName:
+        return isChannel
+            ? l10n.changeTheNameOfTheChannel
+            : l10n.changeTheNameOfTheGroup;
+      case EventTypes.RoomTopic:
+        return isChannel
+            ? l10n.changeTheDescriptionOfTheChannel
+            : l10n.changeTheDescriptionOfTheGroup;
+      case EventTypes.RoomPowerLevels:
+        return isChannel
+            ? l10n.changeTheChannelPermissions
+            : l10n.changeTheChatPermissions;
+      case EventTypes.HistoryVisibility:
+        return isChannel
+            ? l10n.changeTheVisibilityOfChannelHistory
+            : l10n.changeTheVisibilityOfChatHistory;
+      case EventTypes.RoomCanonicalAlias:
+        return isChannel
+            ? l10n.changeTheCanonicalChannelAlias
+            : l10n.changeTheCanonicalRoomAlias;
+      case EventTypes.RoomAvatar:
+        return isChannel ? l10n.editChannelAvatar : l10n.editRoomAvatar;
+      case EventTypes.RoomTombstone:
+        return l10n.replaceRoomWithNewerVersion;
+      case EventTypes.Encryption:
+        return l10n.enableEncryption;
+      case 'm.room.server_acl':
+        return l10n.editBlockedServers;
+      case EventTypes.SpaceChild:
+        return l10n.addRemoveSpaceChildren;
+      case EventTypes.SpaceParent:
+        return l10n.setSpaceParent;
+      case companyCreateChatKey:
+        return l10n.createChatsInCompany;
+      case companyCreateChannelKey:
+        return l10n.createChannelsInCompany;
+    }
+  }
+  return permissionKey;
+}
+
 class PermissionsListTile extends StatelessWidget {
   final String permissionKey;
   final int permission;
@@ -56,76 +134,12 @@ class PermissionsListTile extends StatelessWidget {
     this.maxLevel = ownerPowerLevel,
   });
 
-  String getLocalizedPowerLevelString(BuildContext context) {
-    final l10n = L10n.of(context);
-    if (category == null) {
-      switch (permissionKey) {
-        case 'users_default':
-          return l10n.defaultPermissionLevel;
-        case 'events_default':
-          return isChannel ? l10n.postToChannel : l10n.sendMessages;
-        case 'state_default':
-          return isChannel
-              ? l10n.changeGeneralChannelSettings
-              : l10n.changeGeneralChatSettings;
-        case 'ban':
-          return isChannel ? l10n.banFromChannel : l10n.banFromChat;
-        case 'kick':
-          return isChannel ? l10n.kickFromChannel : l10n.kickFromChat;
-        case 'redact':
-          return isChannel ? l10n.deleteChannelPost : l10n.deleteMessage;
-        case 'invite':
-          return isChannel
-              ? l10n.inviteOtherUsersToChannel
-              : l10n.inviteOtherUsers;
-      }
-    } else if (category == 'notifications') {
-      switch (permissionKey) {
-        case 'rooms':
-          return l10n.sendRoomNotifications;
-      }
-    } else if (category == 'events') {
-      switch (permissionKey) {
-        case EventTypes.RoomName:
-          return isChannel
-              ? l10n.changeTheNameOfTheChannel
-              : l10n.changeTheNameOfTheGroup;
-        case EventTypes.RoomTopic:
-          return isChannel
-              ? l10n.changeTheDescriptionOfTheChannel
-              : l10n.changeTheDescriptionOfTheGroup;
-        case EventTypes.RoomPowerLevels:
-          return isChannel
-              ? l10n.changeTheChannelPermissions
-              : l10n.changeTheChatPermissions;
-        case EventTypes.HistoryVisibility:
-          return isChannel
-              ? l10n.changeTheVisibilityOfChannelHistory
-              : l10n.changeTheVisibilityOfChatHistory;
-        case EventTypes.RoomCanonicalAlias:
-          return isChannel
-              ? l10n.changeTheCanonicalChannelAlias
-              : l10n.changeTheCanonicalRoomAlias;
-        case EventTypes.RoomAvatar:
-          return isChannel ? l10n.editChannelAvatar : l10n.editRoomAvatar;
-        case EventTypes.RoomTombstone:
-          return l10n.replaceRoomWithNewerVersion;
-        case EventTypes.Encryption:
-          return l10n.enableEncryption;
-        case 'm.room.server_acl':
-          return l10n.editBlockedServers;
-        case EventTypes.SpaceChild:
-          return l10n.addRemoveSpaceChildren;
-        case EventTypes.SpaceParent:
-          return l10n.setSpaceParent;
-        case companyCreateChatKey:
-          return l10n.createChatsInCompany;
-        case companyCreateChannelKey:
-          return l10n.createChannelsInCompany;
-      }
-    }
-    return permissionKey;
-  }
+  String getLocalizedPowerLevelString(BuildContext context) => permissionLabel(
+    context,
+    permissionKey,
+    category: category,
+    isChannel: isChannel,
+  );
 
   @override
   Widget build(BuildContext context) {

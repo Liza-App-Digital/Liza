@@ -17,8 +17,10 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:matrix/matrix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/utils/background_push.dart';
+import 'package:liza/utils/push_acks.dart';
 import 'package:liza/utils/push_journal.dart';
 
 import 'per_user_fake_api.dart';
@@ -117,6 +119,7 @@ void main() {
   late _Probe probe;
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
     a = await _client('Liza-1786629781847', _userA);
     push = BackgroundPush.forTest([a]);
     probe = _Probe();
@@ -124,10 +127,15 @@ void main() {
 
   tearDown(() async => a.dispose());
 
-  Future<ApnsMessageOutcome> handle(Map<String, dynamic> raw, {DateTime? now}) =>
+  Future<ApnsMessageOutcome> handle(
+    Map<String, dynamic> raw, {
+    DateTime? now,
+    bool active = false,
+  }) =>
       push.handleApnsMessage(
         raw,
         now: now,
+        appActive: () async => active,
         retract: probe.retract,
         deliver: probe.deliver,
         report: probe.report,
@@ -172,6 +180,22 @@ void main() {
     expect(probe.retracted.length, 2);
   }, skip: !Platform.isMacOS);
 
+  test('активному приложению APNs-баннер не рисуется — двойным не считаем',
+      () async {
+    // AC:RL-macos-push-wait-system-banner/16
+    final reservation = push.markLocallyShown(
+      r'$active',
+      clientName: a.clientName,
+    );
+    push.markLocalSubmitted(r'$active', reservation: reservation);
+    await handle(
+      {..._push(r'$active'), 'client_name': a.clientName},
+      active: true,
+    );
+    final acks = await PushAckLog.instance.read();
+    expect(acks.where((x) => x['e'] == pushAckHash(r'$active')), isEmpty);
+  }, skip: !Platform.isMacOS);
+
   // ledger:RL-macos-push-collision-observability
   // AC:RL-macos-push-collision-observability/1
   // AC:RL-macos-push-collision-observability/2
@@ -195,6 +219,10 @@ void main() {
     await handle(raw, now: now);
     expect(out.decision, ApnsBannerDecision.suppressLocal);
     expect(out.latency, const Duration(minutes: 3));
+    // AC:RL-macos-push-wait-system-banner/8 — поздний APNs снят и посчитан.
+    final acks = await PushAckLog.instance.read();
+    expect(acks.where((a) => a['e'] == pushAckHash(r'$voice')).single['o'],
+        'doubleBanner');
     expect(probe.retracted, [r'$voice']);
     expect(probe.reports.map((r) => r.$1), [
       'apns_late_2m',

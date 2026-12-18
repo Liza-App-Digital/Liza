@@ -58,33 +58,49 @@ void main() {
       );
     });
 
-    test('200 + application/json + m.file → НЕ гейтим (легитимный JSON-файл)', () {
-      expect(
-        mediaDownloadGate(
-          msgtype: 'm.file',
-          statusCode: 200,
-          contentType: 'application/json',
-        ),
-        isNull,
-      );
-      // и 404 для m.file тоже не гейтим — только audio/video/image
-      expect(
-        mediaDownloadGate(
-          msgtype: 'm.file',
-          statusCode: 404,
-          contentType: 'application/json',
-        ),
-        isNull,
-      );
+    test(
+      '200 + application/json + m.file → НЕ гейтим (легитимный JSON-файл)',
+      () {
+        expect(
+          mediaDownloadGate(
+            msgtype: 'm.file',
+            statusCode: 200,
+            contentType: 'application/json',
+          ),
+          isNull,
+        );
+      },
+    );
+
+    // AC:RL-media-http-error-gate/9
+    test('отказ сервера + m.file → бросаем, ошибка не становится файлом', () {
+      for (final status in [403, 404, 429, 500, 502, 504]) {
+        expect(
+          mediaDownloadGate(
+            msgtype: 'm.file',
+            statusCode: status,
+            contentType: 'application/json',
+          )?.statusCode,
+          status,
+        );
+      }
     });
 
     test('m.video и m.image гейтятся так же, как m.audio', () {
       expect(
-        mediaDownloadGate(msgtype: 'm.video', statusCode: 502, contentType: null),
+        mediaDownloadGate(
+          msgtype: 'm.video',
+          statusCode: 502,
+          contentType: null,
+        ),
         isA<MediaDownloadException>(),
       );
       expect(
-        mediaDownloadGate(msgtype: 'm.image', statusCode: 403, contentType: null),
+        mediaDownloadGate(
+          msgtype: 'm.image',
+          statusCode: 403,
+          contentType: null,
+        ),
         isA<MediaDownloadException>(),
       );
     });
@@ -110,7 +126,10 @@ void main() {
 
     // AC:RL-media-http-error-gate/2  — валидное медиа НИКОГДА не error-body
     test('валидные media-magic → false (ноль ложных срабатываний)', () {
-      expect(looksLikeMediaErrorBody(b([0xFF, 0xD8, 0xFF, 0xE0])), isFalse); // JPEG
+      expect(
+        looksLikeMediaErrorBody(b([0xFF, 0xD8, 0xFF, 0xE0])),
+        isFalse,
+      ); // JPEG
       expect(
         looksLikeMediaErrorBody(b([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])),
         isFalse,

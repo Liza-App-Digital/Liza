@@ -1,4 +1,5 @@
 import 'package:liza/utils/confirmed_read_state.dart';
+import 'package:liza/utils/composer_draft.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,7 +12,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/pages/chat_list/knock_request_badge.dart';
 import 'package:liza/pages/chat_list/unread_bubble.dart';
-import 'package:liza/utils/unseen_messages.dart';
+import 'package:liza/utils/unread_dot.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/widgets/mini_app_open_pill.dart';
@@ -62,6 +63,7 @@ Event? previewEventFrom(List<Event> events) {
 class ChatListItem extends StatelessWidget {
   final Room room;
   final Room? space;
+  final String surface;
   final bool activeChat;
   final void Function(BuildContext context)? onLongPress;
   final void Function()? onForget;
@@ -76,12 +78,16 @@ class ChatListItem extends StatelessWidget {
     this.onForget,
     this.filter,
     this.space,
+    this.surface = 'room_list',
     super.key,
   });
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: ConfirmedReadState.forClient(room.client).revision,
+    listenable: Listenable.merge([
+      ConfirmedReadState.forClient(room.client).revision,
+      RoomComposerDraft.revision(room),
+    ]),
     builder: (context, _) => _build(context),
   );
 
@@ -94,7 +100,12 @@ class ChatListItem extends StatelessWidget {
     // UnreadDiagnostics.maybeLog(room);
 
     final isMuted = room.pushRuleState != PushRuleState.notify;
-    final typingText = room.getLocalizedTypingText(context);
+    final draft = room.membership == Membership.join && !room.isSpace
+        ? RoomComposerDraft.forRoom(Matrix.of(context).store, room).preview
+        : null;
+    final typingText = draft == null
+        ? room.getLocalizedTypingText(context)
+        : '';
     // В канале сырой lastEvent приносит служебный шум (смена аватара,
     // вступления) и надгробия удалённых постов — Liza показывает в превью
     // последний пост. Список чатов не подгружает таймлайн комнаты (он грузится
@@ -107,8 +118,9 @@ class ChatListItem extends StatelessWidget {
       if (room.lastEvent != null) room.lastEvent!,
     ]);
     final ownMessage = lastEvent?.senderId == room.client.userID;
-    final newsHiddenTail = room.hasNewsAudienceHiddenTail;
-    final unread = room.isUnread && !newsHiddenTail;
+    // Жирность и отступ — по тому же индикатору, что пилюля (LABA-3009).
+    final dot = UnreadDotState.of(room);
+    final unread = dot.shown;
     final directChatMatrixId = room.directChatMatrixID;
     final isDirectChat = directChatMatrixId != null;
     // Вычисляем один раз: используется и для условия тапа (баг №4 - Android
@@ -127,7 +139,7 @@ class ChatListItem extends StatelessWidget {
           )
         : null;
     final hasActiveRing = storyRing != null && storyRing != StoryRingState.none;
-    final hasNotifications = room.notificationCount > 0 && !newsHiddenTail;
+    final hasNotifications = dot.hasNotifications;
     final backgroundColor = activeChat
         ? theme.colorScheme.secondaryContainer
         : null;
@@ -284,9 +296,7 @@ class ChatListItem extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           softWrap: false,
                           style: TextStyle(
-                            fontWeight: unread || room.hasUnseenMessages
-                                ? FontWeight.w500
-                                : null,
+                            fontWeight: unread ? FontWeight.w500 : null,
                           ),
                         ),
                       ),
@@ -340,7 +350,8 @@ class ChatListItem extends StatelessWidget {
               crossAxisAlignment: .start,
               mainAxisAlignment: .center,
               children: <Widget>[
-                if (typingText.isEmpty &&
+                if (draft == null &&
+                    typingText.isEmpty &&
                     ownMessage &&
                     room.lastEvent?.status.isSending == true) ...[
                   const SizedBox(
@@ -350,54 +361,58 @@ class ChatListItem extends StatelessWidget {
                   ),
                   const SizedBox(width: 4),
                 ],
-                AnimatedSize(
-                  clipBehavior: Clip.hardEdge,
-                  duration: LizaThemes.animationDuration,
-                  curve: LizaThemes.animationCurve,
-                  child: typingText.isNotEmpty
-                      ? Padding(
-                          padding: const EdgeInsets.only(right: 4.0),
-                          child: Icon(
-                            Icons.edit_outlined,
-                            color: theme.colorScheme.secondary,
-                            size: 16,
-                          ),
-                        )
-                      // Бейдж «тред» — про то же событие, что и текст превью
-                      // ниже (`lastEvent`), а не про сырой хвост таймлайна.
-                      : lastEvent?.relationshipType == RelationshipTypes.thread
-                      ? Container(
-                          decoration: BoxDecoration(
-                            border: Border.all(
-                              color: theme.colorScheme.outline,
+                if (draft == null)
+                  AnimatedSize(
+                    clipBehavior: Clip.hardEdge,
+                    duration: LizaThemes.animationDuration,
+                    curve: LizaThemes.animationCurve,
+                    child: typingText.isNotEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.only(right: 4.0),
+                            child: Icon(
+                              Icons.edit_outlined,
+                              color: theme.colorScheme.secondary,
+                              size: 16,
                             ),
-                            borderRadius: BorderRadius.circular(
-                              AppConfig.borderRadius,
-                            ),
-                          ),
-                          padding: const EdgeInsets.symmetric(horizontal: 8.0),
-                          margin: const EdgeInsets.only(right: 4.0),
-                          child: Row(
-                            mainAxisSize: .min,
-                            children: [
-                              Icon(
-                                Icons.message_outlined,
-                                size: 12,
+                          )
+                        // Бейдж «тред» — про то же событие, что и текст превью
+                        // ниже (`lastEvent`), а не про сырой хвост таймлайна.
+                        : lastEvent?.relationshipType ==
+                              RelationshipTypes.thread
+                        ? Container(
+                            decoration: BoxDecoration(
+                              border: Border.all(
                                 color: theme.colorScheme.outline,
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                L10n.of(context).thread,
-                                style: TextStyle(
-                                  fontSize: 12,
+                              borderRadius: BorderRadius.circular(
+                                AppConfig.borderRadius,
+                              ),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8.0,
+                            ),
+                            margin: const EdgeInsets.only(right: 4.0),
+                            child: Row(
+                              mainAxisSize: .min,
+                              children: [
+                                Icon(
+                                  Icons.message_outlined,
+                                  size: 12,
                                   color: theme.colorScheme.outline,
                                 ),
-                              ),
-                            ],
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  L10n.of(context).thread,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: theme.colorScheme.outline,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
                 Expanded(
                   // Превью выравниваем по НИЗУ: когда справа стоит пилюля
                   // «Открыть» (бот с закреплённым mini App), она выше одной
@@ -408,7 +423,27 @@ class ChatListItem extends StatelessWidget {
                   // строки = высоте текста → Align — no-op (ничего не двигает).
                   child: Align(
                     alignment: Alignment.bottomLeft,
-                    child: room.isSpace && room.membership == Membership.join
+                    child: draft != null
+                        ? Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: L10n.of(context).chatDraftLabel,
+                                  style: TextStyle(
+                                    color: theme.colorScheme.error,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                TextSpan(text: '  $draft'),
+                              ],
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          )
+                        : room.isSpace && room.membership == Membership.join
                         ? Text(
                             L10n.of(context).countChats(
                               // Считаем только доступных юзеру детей (joined),
@@ -502,7 +537,7 @@ class ChatListItem extends StatelessWidget {
                               maxLines: room.notificationCount >= 1 ? 2 : 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: unread || room.hasUnseenMessages
+                                color: unread
                                     ? theme.colorScheme.onSurface
                                     : theme.colorScheme.outline,
                               ),
@@ -518,7 +553,7 @@ class ChatListItem extends StatelessWidget {
                 // после обнуления bot_mxid — нажатие открыло бы устаревший mini App).
                 if (isDirectChat && !isDeletedBot) _miniAppOpenPill(context),
                 const SizedBox(width: 8),
-                UnreadBubble(room: room),
+                UnreadBubble(room: room, surface: surface),
               ],
             ),
             onTap: onTap,

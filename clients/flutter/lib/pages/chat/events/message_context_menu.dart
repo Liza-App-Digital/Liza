@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -13,7 +14,8 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/chat.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
-import 'package:liza/pages/chat/events/message_content.dart';import 'package:liza/pages/chat/events/reply_content.dart';
+import 'package:liza/pages/chat/events/message_content.dart';
+import 'package:liza/pages/chat/events/reply_content.dart';
 import 'package:liza/pages/chat/events/xl_buttons_content.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/chat_topology.dart';
@@ -28,6 +30,14 @@ import 'package:liza/utils/message_link.dart';
 import 'package:liza/utils/stories/story_model.dart';
 import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
+
+/// Предел стороны текстуры снимка пузыря.
+const _maxSnapshotSide = 8192.0;
+
+/// Плотность пикселей снимка пузыря. Очень длинное сообщение в натуральной
+/// плотности не помещается в текстуру GPU и роняет отрисовку (#2306).
+double snapshotPixelRatio(Size size, double devicePixelRatio) =>
+    math.min(devicePixelRatio, _maxSnapshotSide / size.longestSide);
 
 /// Контекстное меню сообщения в стиле Liza: единый заякоренный поповер —
 /// затемнённый фон, «вылетающий» снимок пузыря, ряд быстрых реакций сверху и
@@ -700,6 +710,20 @@ class SelectableTextOverlay extends StatelessWidget {
     final displayEvent = event.getDisplayEvent(timeline);
     final hasReply = event.inReplyToEventId(includingFallback: false) != null;
 
+    // Слой живёт в PageRouteBuilder на корневом навигаторе, где нет Material, а
+    // внутри сообщения есть InkWell (ссылки, пилюли, спойлеры, превью): без него
+    // наведение мыши падало на `Material.of` (LABA-3005, #2006).
+    return Material(
+      type: MaterialType.transparency,
+      child: _buildSelectionArea(context, displayEvent, hasReply),
+    );
+  }
+
+  Widget _buildSelectionArea(
+    BuildContext context,
+    Event displayEvent,
+    bool hasReply,
+  ) {
     return SelectionArea(
       // Основной канал выделения — пункт «Скопировать выделенное» поповера.
       // Запоминаем только НЕПУСТОЕ значение и никогда не затираем его на null:

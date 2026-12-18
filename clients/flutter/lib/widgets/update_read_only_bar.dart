@@ -35,7 +35,7 @@ class UpdateReadOnlyBar extends StatelessWidget {
           ),
           TextButton(
             onPressed: () =>
-                openUpdateUrl(UpdatePolicyController.current.value.updateUrl),
+                openUpdateTarget(UpdatePolicyController.current.value),
             child: Text(l10n.updateNow),
           ),
         ],
@@ -61,7 +61,7 @@ bool blockedByUpdateReadOnly(BuildContext context) {
       action: SnackBarAction(
         label: l10n.updateNow,
         onPressed: () =>
-            openUpdateUrl(UpdatePolicyController.current.value.updateUrl),
+            openUpdateTarget(UpdatePolicyController.current.value),
       ),
     ),
   );

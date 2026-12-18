@@ -1,0 +1,98 @@
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'package:liza/utils/platform_infos.dart';
+import 'app_exit_tracker.dart';
+import 'minidump.dart';
+
+const _maxEnvelopeBytes = 32 * 1024 * 1024;
+
+/// Каталог базы sentry-native на Windows. Без явного пути SDK берёт
+/// `.sentry-native` от текущего каталога процесса, а он зависит от того, чем
+/// запустили приложение (ярлык, `liza://`, установщик).
+Future<String> sentryNativeDatabasePath() async =>
+    '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}sentry-native';
+
+/// Конверты с дампом от прошлого запуска. Читать ДО инициализации Sentry:
+/// она отправляет старые прогоны и удаляет их.
+Map<String, CrashEvidence> findCrashEnvelopes(List<String> directories) {
+  final found = <String, CrashEvidence>{};
+  for (final path in directories) {
+    try {
+      final dir = Directory(path);
+      if (!dir.existsSync()) continue;
+      for (final entity in dir.listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.envelope')) continue;
+        if (entity.lengthSync() > _maxEnvelopeBytes) continue;
+        final evidence = evidenceFromEnvelope(entity.readAsBytesSync());
+        if (evidence == null) continue;
+        found[entity.uri.pathSegments.last] = evidence;
+      }
+    } catch (_) {}
+  }
+  return found;
+}
+
+/// Спросить у нативного Sentry, падал ли прошлый запуск. Звать после
+/// инициализации мониторинга; без неё ответ всегда «нет».
+Future<void> confirmNativeCrash() async {
+  final tracker = AppExitTracker.instance;
+  if (tracker == null || !(PlatformInfos.isIOS || PlatformInfos.isMacOS)) {
+    return;
+  }
+  final crashed = await const MethodChannel(
+    'liza/native_crash',
+  ).invokeMethod<bool>('crashedLastRun').timeout(const Duration(seconds: 1));
+  if (crashed == true) tracker.confirmCrash();
+}
+
+/// Начать учёт запуска. Зовётся в самом начале `main()`; фоновый режим Android
+/// (без интерфейса) запуском не считается.
+Future<void> beginAppExitTracking() async {
+  // Сборки разработчиков и автотесты в знаменатель не входят: их процесс
+  // убивают снаружи на каждом перезапуске.
+  if (kIsWeb || !kReleaseMode || AppExitTracker.instance != null) return;
+  if (PlatformInfos.isAndroid &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.detached) {
+    return;
+  }
+  try {
+    final support = await getApplicationSupportDirectory();
+    final package = await PackageInfo.fromPlatform();
+    final tracker = AppExitTracker(
+      File('${support.path}${Platform.pathSeparator}liza_app_exit.json'),
+    );
+    tracker.begin(
+      build: int.tryParse(package.buildNumber) ?? 0,
+      found: PlatformInfos.isWindows
+          ? findCrashEnvelopes([
+              await sentryNativeDatabasePath(),
+              '.sentry-native',
+              '${File(Platform.resolvedExecutable).parent.path}'
+                  '${Platform.pathSeparator}.sentry-native',
+            ])
+          : const {},
+    );
+    AppExitTracker.instance = tracker;
+    AppLifecycleListener(
+      // На десктопе окно без фокуса (`inactive`) остаётся на экране.
+      onStateChange: (state) => tracker.foreground(
+        state == AppLifecycleState.resumed ||
+            (PlatformInfos.isDesktop && state == AppLifecycleState.inactive),
+        resumed: state == AppLifecycleState.resumed,
+      ),
+      onDetach: tracker.clean,
+      onExitRequested: () async {
+        tracker.clean();
+        return AppExitResponse.exit;
+      },
+    );
+  } catch (_) {}
+}

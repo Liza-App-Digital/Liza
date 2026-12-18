@@ -34,6 +34,7 @@ import synapse
 from synapse.api.constants import EduTypes, EventTypes
 from synapse.appservice import ApplicationService
 from synapse.events import EventBase
+from synapse.handlers.liza_history_access import get_imported_event_ids
 from synapse.handlers.presence import format_user_presence_state
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.metrics import (
@@ -137,9 +138,14 @@ class ApplicationServicesHandler:
                     events = await self.store.get_events_as_list(
                         event_to_received_ts.keys(), get_prev_content=True
                     )
+                    imported_event_ids = await get_imported_event_ids(
+                        self.store, events
+                    )
 
                     events_by_room: dict[str, list[EventBase]] = {}
                     for event in events:
+                        if event.event_id in imported_event_ids:
+                            continue
                         events_by_room.setdefault(event.room_id, []).append(event)
 
                     async def handle_event(event: EventBase) -> None:

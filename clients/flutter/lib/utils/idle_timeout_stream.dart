@@ -88,3 +88,64 @@ Future<Uint8List> readBytesWithIdleTimeout(
   arm();
   return done.future;
 }
+
+/// Тот же порог простоя, но потоком: куски отдаются по мере прихода, поэтому
+/// уже принятое переживает обрыв и докачивается (`downloadWithRangeResume`).
+Stream<List<int>> watchIdle(
+  Stream<List<int>> source, {
+  required Duration idleTimeout,
+  ForegroundWitness? witness,
+}) {
+  late final StreamController<List<int>> out;
+  StreamSubscription<List<int>>? sub;
+  StreamSubscription<void>? resumeSub;
+  Timer? idle;
+
+  // Отмену источника не ждём: у зависшего потока она может не завершиться
+  // никогда, и тогда вместо докачки висел бы потребитель.
+  void stop() {
+    idle?.cancel();
+    unawaited(resumeSub?.cancel());
+    unawaited(sub?.cancel());
+  }
+
+  void arm() {
+    idle?.cancel();
+    idle = Timer(idleTimeout, () {
+      if (witness?.suspended ?? false) {
+        arm(); // сон процесса — не простой канала
+        return;
+      }
+      stop();
+      out.addError(
+        TimeoutException('media stream idle > ${idleTimeout.inSeconds}s'),
+      );
+      unawaited(out.close());
+    });
+  }
+
+  out = StreamController<List<int>>(
+    onListen: () {
+      resumeSub = witness?.onResume.listen((_) => arm());
+      sub = source.listen(
+        (chunk) {
+          arm();
+          out.add(chunk);
+        },
+        onError: (Object e, StackTrace s) {
+          stop();
+          out.addError(e, s);
+          unawaited(out.close());
+        },
+        onDone: () {
+          stop();
+          unawaited(out.close());
+        },
+        cancelOnError: true,
+      );
+      arm();
+    },
+    onCancel: stop,
+  );
+  return out.stream;
+}

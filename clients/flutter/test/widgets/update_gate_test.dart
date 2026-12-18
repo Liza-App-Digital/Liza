@@ -52,6 +52,7 @@ void main() {
         home: UpdateGate(
           controller: controller,
           hasActiveCall: () => inCall,
+          platform: UpdatePlatform.other,
           child: Scaffold(body: body ?? const TextField(key: Key('composer'))),
         ),
       ),

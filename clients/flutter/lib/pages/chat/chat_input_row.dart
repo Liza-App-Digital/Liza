@@ -10,6 +10,8 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/pages/chat/recording_input_row.dart';
 import 'package:liza/pages/chat/recording_view_model.dart';
+import 'package:liza/pages/chat/scheduled_messages.dart';
+import 'package:liza/pages/chat/scheduled_messages_page.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/miniapp_room.dart';
@@ -86,6 +88,7 @@ class ChatInputRow extends StatelessWidget {
           return RecordingInputRow(
             state: recordingViewModel,
             onSend: controller.onVoiceMessageSend,
+            onSchedule: controller.scheduleRecordedFile,
           );
         }
         return Column(
@@ -451,6 +454,10 @@ class ChatInputRow extends StatelessWidget {
                           ),
                         ),
                       ),
+                      ScheduledQueueButton(
+                        key: ValueKey('scheduled-queue-${controller.room.id}'),
+                        room: controller.room,
+                      ),
                       Container(
                         height: height,
                         width: height,
@@ -471,14 +478,17 @@ class ChatInputRow extends StatelessWidget {
                                 ),
                                 icon: const Icon(Icons.mic_none_outlined),
                               )
-                            : IconButton(
-                                tooltip: L10n.of(context).send,
-                                onPressed: controller.send,
+                            : ScheduledSendButton(
+                                onSchedule: controller.schedulingText
+                                    ? null
+                                    : controller.scheduleText,
+                                onSend: controller.schedulingText
+                                    ? null
+                                    : controller.send,
                                 style: IconButton.styleFrom(
                                   backgroundColor: theme.bubbleColor,
                                   foregroundColor: theme.onBubbleColor,
                                 ),
-                                icon: const Icon(Icons.send_outlined),
                               ),
                       ),
                     ],

@@ -28,24 +28,31 @@ void main() {
       createMenuSections(isDeveloper: _isDeveloper(role));
 
   // AC:RL-create-menu-order-agent-entry/1
-  test('AC-1: ∀ роль — три раздела в порядке задания 18.10, без «Контактов»', () {
-    for (final role in _Role.values) {
-      expect(sections(role), [
-        [_A.newRequest, _A.group],
-        [
-          _A.developers,
-          if (_isDeveloper(role)) ...[_A.channel],
-        ],
-        [_A.invite],
-      ], reason: 'role=$role');
-    }
-    // История, бот, mini-app, агент и контакты из меню ушли (полоса историй,
-    // главное меню BotFather, меню аватара) — проверяем сам enum, а не исходник.
-    final names = CreateMenuAction.values.map((a) => a.name).toSet();
-    for (final gone in ['story', 'bot', 'miniApp', 'agent', 'contacts', 'mcp']) {
-      expect(names.contains(gone), isFalse, reason: gone);
-    }
-  });
+  test(
+    'AC-1: ∀ роль — частые действия, приглашение и служебный блок, без «Контактов»',
+    () {
+      for (final role in _Role.values) {
+        expect(sections(role), [
+          [_A.newRequest, _A.group],
+          [_A.invite, _A.developers],
+          if (_isDeveloper(role)) [_A.channel],
+        ], reason: 'role=$role');
+      }
+      // История, бот, mini-app, агент и контакты из меню ушли (полоса историй,
+      // главное меню BotFather, меню аватара) — проверяем сам enum, а не исходник.
+      final names = CreateMenuAction.values.map((a) => a.name).toSet();
+      for (final gone in [
+        'story',
+        'bot',
+        'miniApp',
+        'agent',
+        'contacts',
+        'mcp',
+      ]) {
+        expect(names.contains(gone), isFalse, reason: gone);
+      }
+    },
+  );
 
   // AC:RL-create-menu-order-agent-entry/2
   // AC:RL-channels-developer-only/1

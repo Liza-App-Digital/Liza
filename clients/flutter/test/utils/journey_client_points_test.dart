@@ -1,11 +1,19 @@
 // ledger:RL-etalon-client-points
+import 'dart:async';
+import 'dart:io';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/encryption.dart' show DecryptException;
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/journey_points.dart';
+import 'package:liza/utils/pending_send_echo.dart';
+import 'package:liza/utils/reach_probe.dart';
+import 'package:liza/utils/upload_stall_guard.dart';
 
 import 'media_qoe_test_support.dart';
 import 'test_client.dart';
@@ -129,6 +137,68 @@ void main() {
       });
     });
 
+    // ledger:RL-laba3012-voice-send
+    group(
+      'AC:RL-laba3012-voice-send/10 — net_down: связь пропадала в попытке',
+      () {
+        SyncStatusUpdate netError() => SyncStatusUpdate(
+          SyncStatus.error,
+          error: SdkError(
+            exception: SyncConnectionException('Connection refused'),
+          ),
+        );
+        SyncStatusUpdate httpError() => SyncStatusUpdate(
+          SyncStatus.error,
+          error: SdkError(
+            exception: MatrixException.fromJson({'errcode': 'M_UNKNOWN_TOKEN'}),
+          ),
+        );
+
+        test('сетевая ошибка sync во время попытки → net_down=true', () {
+          feed(_own(room, 'n1', EventStatus.sending));
+          JourneyClientPoints.onSyncStatus(client, netError());
+          feed(_own(room, 'n1', EventStatus.error));
+          feed(_own(room, 'n1', EventStatus.sending));
+          feed(_own(room, 'n1', EventStatus.sent));
+          expect(sink.finishes.single['outcome'], 'sent_after_retry');
+          expect(sink.finishes.single['net_down'], true);
+        });
+
+        test(
+          'попытка начата при лежащем sync → net_down=true и на дедлайне',
+          () {
+            fakeAsync((fa) {
+              Journey.clock = () => fa.elapsed.inMilliseconds;
+              JourneyClientPoints.onSyncStatus(client, netError());
+              feed(_own(room, 'n2', EventStatus.sending));
+              fa.elapse(const Duration(seconds: 120));
+              expect(sink.finishes.single['outcome'], 'failed');
+              expect(sink.finishes.single['net_down'], true);
+            });
+          },
+        );
+
+        test('4xx sync (MatrixException) — не «нет сети»', () {
+          feed(_own(room, 'n3', EventStatus.sending));
+          JourneyClientPoints.onSyncStatus(client, httpError());
+          feed(_own(room, 'n3', EventStatus.sent));
+          expect(sink.finishes.single['net_down'], false);
+        });
+
+        test('после успешного sync новая попытка снова чистая', () {
+          JourneyClientPoints.onSyncStatus(client, netError());
+          JourneyClientPoints.onSyncStatus(
+            client,
+            SyncStatusUpdate(SyncStatus.finished),
+          );
+          feed(_own(room, 'n4', EventStatus.sending));
+          feed(_own(room, 'n4', EventStatus.sent));
+          expect(sink.finishes.single['outcome'], 'sent');
+          expect(sink.finishes.single['net_down'], false);
+        });
+      },
+    );
+
     test('вечный sending → failed/stuck_sending', () {
       fakeAsync((fa) {
         Journey.clock = () => fa.elapsed.inMilliseconds;
@@ -208,6 +278,26 @@ void main() {
       },
     );
 
+    test(
+      'AC:RL-etalon-client-points/9 — сообщение раньше входа этого устройства без ключа — expected/backup_missing',
+      () {
+        fakeAsync((fa) {
+          final now = DateTime.now().millisecondsSinceEpoch;
+          Journey.clock = () => now + fa.elapsed.inMilliseconds;
+          JourneyClientPoints.setDeviceSinceForTest(client.clientName, now);
+          final before = DateTime.now().subtract(const Duration(hours: 5));
+          feed(_encrypted(room, 'old', id: r'$d1', ts: before));
+          feed(_encrypted(room, 'new', id: r'$d2'));
+          fa.elapse(const Duration(seconds: 70));
+          final byWait = {
+            for (final e in sink.finishes) e['cause']: e['outcome'],
+          };
+          expect(byWait['backup_missing'], 'expected');
+          expect(byWait['unknown_session'], 'unexpected');
+        });
+      },
+    );
+
     test('потолок 20 на сессию', () {
       fakeAsync((fa) {
         Journey.clock = () => fa.elapsed.inMilliseconds;
@@ -218,6 +308,101 @@ void main() {
         expect(sink.finishes, hasLength(20));
       });
     });
+
+    test(
+      'AC:RL-etalon-client-points/13 — подробная причина и индексы Megolm',
+      () {
+        expect(utdDetail(DecryptException.unknownSession), 'no_session');
+        expect(utdDetail(DecryptException.channelCorrupted), 'index_reused');
+        expect(
+          utdDetail(DecryptException.unknownAlgorithm),
+          'unknown_algorithm',
+        );
+        const idx =
+            'AnyhowException(The message was encrypted using an unknown message '
+            'index, first known index 12, index of the message 7)';
+        expect(utdDetail(idx), 'unknown_index');
+        expect(
+          utdDetail('Failed decrypting Megolm message, invalid MAC: x'),
+          'invalid_mac',
+        );
+        expect(
+          utdDetail('The signature on the message was invalid: x'),
+          'invalid_signature',
+        );
+        expect(
+          utdDetail('Failed decrypting Megolm message, invalid padding'),
+          'bad_ciphertext',
+        );
+        expect(utdDetail('что угодно'), 'other');
+        final ev = Event.fromMatrixEvent(
+          MatrixEvent(
+            content: {
+              'algorithm': AlgorithmTypes.megolmV1AesSha2,
+              'session_id': 'sX',
+              'sender_key': 'nobody',
+              'ciphertext': 'x',
+              'body': idx,
+            },
+            type: EventTypes.Encrypted,
+            eventId: r'$i1',
+            senderId: '@other:fakeserver.notexisting',
+            originServerTs: DateTime.now(),
+          ),
+          room,
+        );
+        final ctx = utdContext(client, ev);
+        expect(ctx['detail'], 'unknown_index');
+        expect(ctx['first_index'], 12);
+        expect(ctx['msg_index'], 7);
+        expect(ctx['has_session'], false);
+        expect(ctx['sender_device_known'], false);
+        expect(ctx['room_type'], isIn(['dm', 'group', 'channel']));
+        expect(ctx['age_ms'], isA<int>());
+        expect(ctx.toString(), isNot(contains('sX')));
+      },
+    );
+
+    test(
+      'AC:RL-etalon-client-points/14 — сбой несёт контекст, знаменатель считается',
+      () {
+        fakeAsync((fa) {
+          Journey.clock = () => fa.elapsed.inMilliseconds;
+          JourneyClientPoints.takeE2eeCounts();
+          feed(_encrypted(room, 'sessZ', id: r'$z1'));
+          feed(_encrypted(room, 'sessZ', id: r'$z1'));
+          final ok = Event(
+            content: {'msgtype': MessageTypes.Text, 'body': 'b'},
+            type: EventTypes.Message,
+            eventId: r'$ok1',
+            senderId: '@other:fakeserver.notexisting',
+            originServerTs: DateTime.now(),
+            room: room,
+            originalSource: MatrixEvent(
+              content: const {},
+              type: EventTypes.Encrypted,
+              eventId: r'$ok1',
+              senderId: '@other:fakeserver.notexisting',
+              originServerTs: DateTime.now(),
+            ),
+          );
+          feed(ok);
+          fa.elapse(const Duration(seconds: 70));
+          final e = sink.finishes.single;
+          expect(e['detail'], 'no_session');
+          expect(e.containsKey('room_type'), isTrue);
+          expect(e.containsKey('sender_device_known'), isTrue);
+          final counts = JourneyClientPoints.takeE2eeCounts();
+          expect(
+            counts.rx,
+            2,
+            reason: 'одно нерасшифрованное + одно расшифрованное',
+          );
+          expect(counts.utdSeen, 1);
+          expect(JourneyClientPoints.takeE2eeCounts().rx, 0);
+        });
+      },
+    );
 
     test('причины из текста DecryptException', () {
       expect(utdCause(DecryptException.unknownSession), 'unknown_session');
@@ -272,4 +457,193 @@ void main() {
       feed(_own(room, 'tx', EventStatus.sent));
     }, returnsNormally);
   });
+
+  // ledger:RL-laba3012-voice-send
+  group('LABA-3012 Пакет D/E — честный датчик msg_send', () {
+    SyncStatusUpdate netError() => SyncStatusUpdate(
+      SyncStatus.error,
+      error: SdkError(exception: SyncConnectionException('refused')),
+    );
+    SyncStatusUpdate hung() => SyncStatusUpdate(
+      SyncStatus.error,
+      error: SdkError(exception: TimeoutException('sync long-poll')),
+    );
+    const finished = SyncStatusUpdate(SyncStatus.finished);
+
+    Event voice(String txid, EventStatus status, {String? stage}) =>
+        Event.fromMatrixEvent(
+          MatrixEvent(
+            content: {
+              'msgtype': MessageTypes.Audio,
+              'body': 'v.ogg',
+              'org.matrix.msc3245.voice': <String, Object?>{},
+            },
+            type: EventTypes.Message,
+            eventId: status.isSent ? '\$sent_$txid' : txid,
+            senderId: room.client.userID!,
+            originServerTs: DateTime.now(),
+            unsigned: {
+              'transaction_id': txid,
+              if (stage != null) 'fileSendingStatus': stage,
+            },
+          ),
+          room,
+          status: status,
+        );
+
+    tearDown(() {
+      UploadStallGuard.resetForTest();
+      ReachProbe.resetForTest();
+    });
+
+    test('AC:RL-laba3012-voice-send/30 — sync упал и поднялся до провала → '
+        'net_down=false, net_down_ms>0', () {
+      fakeAsync((fa) {
+        Journey.clock = () => fa.elapsed.inMilliseconds;
+        feed(_own(room, 'd1', EventStatus.sending));
+        JourneyClientPoints.onSyncStatus(client, netError());
+        fa.elapse(const Duration(seconds: 5));
+        JourneyClientPoints.onSyncStatus(client, finished);
+        feed(_own(room, 'd1', EventStatus.error));
+        fa.elapse(const Duration(seconds: 120));
+        final e = sink.finishes.single;
+        expect(e['outcome'], 'failed');
+        expect(e['net_down'], false);
+        expect(e['net_down_ms'], 5000);
+        expect(e['fail_phase'], 'send_event');
+      });
+    });
+
+    test(
+      'AC:RL-laba3012-voice-send/31 — sync повис с TimeoutException в момент '
+      'провала → net_down=true',
+      () {
+        feed(_own(room, 'd2', EventStatus.sending));
+        JourneyClientPoints.onSyncStatus(client, hung());
+        feed(_own(room, 'd2', EventStatus.error));
+        feed(_own(room, 'd2', EventStatus.sending));
+        feed(_own(room, 'd2', EventStatus.sent));
+        expect(sink.finishes.single['net_down'], true);
+        expect(UploadStallGuard.syncDown, isTrue, reason: '«Ждёт сети»');
+        JourneyClientPoints.onSyncStatus(client, finished);
+        expect(UploadStallGuard.syncDown, isFalse);
+      },
+    );
+
+    test('AC:RL-laba3012-voice-send/32 — удерживаемая заливка 3 мин → sent со '
+        'slow, а не failed/stuck_sending; поля заливки и last_stage', () {
+      fakeAsync((fa) {
+        Journey.clock = () => fa.elapsed.inMilliseconds;
+        final token = holdSendingTxid(room, 'd3');
+        feed(voice('d3', EventStatus.sending, stage: 'encrypting'));
+        final stats = UploadStallGuard.statsOrCreate('d3')
+          ..requests = 1
+          ..sizeBytes = 90000
+          ..sentBytesMax = 90000
+          ..uploadMs = 170000
+          ..uploadDone = true
+          ..phase = 'send_event';
+        feed(voice('d3', EventStatus.sending));
+        fa.elapse(const Duration(minutes: 3));
+        expect(sink.finishes, isEmpty, reason: 'TTL не убил живую заливку');
+        expect(sink.opens.last['last_stage'], 'send_event');
+        releaseSendingTxid(room, 'd3', token);
+        feed(voice('d3', EventStatus.sent));
+        final e = sink.finishes.single;
+        expect(e['outcome'], 'sent');
+        expect(e['slow'], true);
+        expect(e['media_kind'], 'voice');
+        expect(e['size_bytes'], 90000);
+        expect(e['upload_ms'], 170000);
+        expect(stats.uploadDone, isTrue);
+        expect(_serverFields('msg_send'), containsAll(e.keys));
+      });
+    });
+
+    test(
+      'AC:RL-laba3012-voice-send/33 — провал заливки: fail_phase, err_class, '
+      'stall_abort и проба reach=all_down',
+      () {
+        fakeAsync((fa) {
+          Journey.clock = () => fa.elapsed.inMilliseconds;
+          ReachProbe.webOverride = false;
+          ReachProbe.clientFactory = () => MockClient(
+            (_) async => throw http.ClientException('Connection refused'),
+          );
+          feed(voice('d4', EventStatus.sending));
+          UploadStallGuard.statsOrCreate('d4')
+            ..sizeBytes = 50000
+            ..sentBytesMax = 16000
+            ..stallAbort = true
+            ..errClass = 'aborted'
+            ..phase = 'upload_body';
+          feed(voice('d4', EventStatus.error));
+          fa.elapse(const Duration(seconds: 120));
+          expect(
+            sink.finishes.single['reach'],
+            isNull,
+            reason: 'aborted — не сетевой класс, пробы нет',
+          );
+          sink.finishes.clear();
+
+          feed(voice('d5', EventStatus.sending));
+          UploadStallGuard.statsOrCreate('d5')
+            ..errClass = 'refused'
+            ..phase = 'upload_body';
+          feed(voice('d5', EventStatus.error));
+          fa.elapse(const Duration(seconds: 120));
+          final e = sink.finishes.single;
+          expect(e['outcome'], 'failed');
+          expect(e['fail_phase'], 'upload_body');
+          expect(e['err_class'], 'refused');
+          expect(e['reach'], 'all_down');
+          expect(e['all_down'], true);
+          expect(_serverFields('msg_send'), containsAll(e.keys));
+        });
+      },
+    );
+
+    test(
+      'медиа без единой заливки (провал до upload) → fail_phase=prepare',
+      () {
+        fakeAsync((fa) {
+          Journey.clock = () => fa.elapsed.inMilliseconds;
+          feed(
+            _own(room, 'd6', EventStatus.sending, msgtype: MessageTypes.Image),
+          );
+          feed(_own(room, 'd6', EventStatus.error));
+          fa.elapse(const Duration(seconds: 120));
+          expect(sink.finishes.single['fail_phase'], 'prepare');
+          expect(sink.finishes.single['media_kind'], 'image');
+        });
+      },
+    );
+
+    test('общие поля попытки: bg_ms, bg_during, net_start', () {
+      feed(_own(room, 'd7', EventStatus.sending));
+      feed(_own(room, 'd7', EventStatus.sent));
+      final e = sink.finishes.single;
+      expect(e['bg_during'], isA<bool>());
+      expect(e['bg_ms'], isA<int>());
+      expect(e['net_start'], isA<String>());
+    });
+  });
+}
+
+/// Поля, которые сервер принимает у [kind] (`etalon_protocol.py`).
+Set<String> _serverFields(String kind) {
+  final source = File(
+    '../../servers/liza-bot-api/adapter/etalon_protocol.py',
+  ).readAsStringSync();
+  final start = source.indexOf('"$kind": (');
+  final end = source.indexOf('}),', start);
+  final body = source.substring(start + kind.length + 4, end);
+  final afterOutcomes = body.substring(body.indexOf('}') + 1);
+  return {
+    for (final m in RegExp(r'"([a-z0-9_]+)"').allMatches(afterOutcomes))
+      m.group(1)!,
+    'attempt_id', 'kind', 'outcome', 'ts_ms', 'net', 'last_stage', //
+    'error_kind', 'duration_ms', 'bg_ms', 'bg_during', 'net_start',
+    'room_tag', 'content_tag',
+  };
 }

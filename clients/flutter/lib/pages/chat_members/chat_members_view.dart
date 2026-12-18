@@ -91,7 +91,7 @@ class ChatMembersView extends StatelessWidget {
         leading: const Center(child: BackButton()),
         title: Text(L10n.of(context).countParticipants(roomCount)),
         actions: [
-          if (room.canInvite)
+          if (!room.isDirectChat && room.canInvite)
             IconButton(
               onPressed: () => context.go('/rooms/${room.id}/invite'),
               icon: const Icon(Icons.person_add_outlined),

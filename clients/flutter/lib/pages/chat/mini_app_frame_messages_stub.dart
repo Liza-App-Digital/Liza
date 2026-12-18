@@ -4,3 +4,5 @@ void Function() listenMiniAppFrameMessages(
   void Function(String rawMessage) onMessage,
 ) =>
     () {};
+
+void postMiniAppFrameEvent(String viewId, String origin, String event) {}

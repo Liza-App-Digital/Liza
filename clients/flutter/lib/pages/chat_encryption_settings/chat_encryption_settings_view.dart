@@ -54,7 +54,7 @@ class ChatEncryptionSettingsView extends StatelessWidget {
                 ),
                 title: Text(L10n.of(context).encryptThisChat),
                 value: room.encrypted,
-                onChanged: controller.enableEncryption,
+                onChanged: null,
               ),
               Icon(
                 CupertinoIcons.lock_shield,

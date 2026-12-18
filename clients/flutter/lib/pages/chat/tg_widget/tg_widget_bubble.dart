@@ -134,8 +134,25 @@ class TgWidgetBubble extends StatefulWidget {
   /// стоп до перезапуска приложения.
   static final Map<String, int> _stops = {};
 
+  /// Последняя измеренная высота авто-виджета (`height == 0`) по `eventId`:
+  /// при прокрутке за экран и повторном монтировании строки виджет сохраняет
+  /// прежнюю высоту вместо схлопывания в 50 px до ответа WebView.
+  static final Map<String, double> _measuredHeights = {};
+  static const int _measuredHeightsCap = 64;
+
+  static void _rememberHeight(String eventId, double height) {
+    _measuredHeights.remove(eventId);
+    if (_measuredHeights.length >= _measuredHeightsCap) {
+      _measuredHeights.remove(_measuredHeights.keys.first);
+    }
+    _measuredHeights[eventId] = height;
+  }
+
   @visibleForTesting
-  static void debugReset() => _stops.clear();
+  static void debugReset() {
+    _stops.clear();
+    _measuredHeights.clear();
+  }
 
   @override
   State<TgWidgetBubble> createState() => TgWidgetBubbleState();
@@ -161,6 +178,7 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
   bool _visibilityScheduled = false;
   bool _wasVisible = false;
   bool _expandTakenOver = false;
+  DateTime? _lastExpandAt;
   Timer? _visibilityRetry;
   final GlobalKey _timeKey = GlobalKey();
 
@@ -194,6 +212,12 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
 
   void _openExpanded() {
     if (!_showExpand) return;
+    final now = DateTime.now();
+    if (_lastExpandAt != null &&
+        now.difference(_lastExpandAt!) < const Duration(milliseconds: 300)) {
+      return;
+    }
+    _lastExpandAt = now;
     final caption = (widget.event.content['body'] as String?)?.trim() ?? '';
     final title = caption.isEmpty
         ? L10n.of(context).widgetExpandedTitle
@@ -231,6 +255,9 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
     if (_block == null) {
       _phase = TgWidgetPhase.captionOnly;
       return;
+    }
+    if (_block!.height == 0) {
+      _contentHeight = TgWidgetBubble._measuredHeights[widget.event.eventId];
     }
     if (!TgWidgetEngines.supported) {
       _phase = TgWidgetPhase.unsupported;
@@ -552,9 +579,12 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
 
   @override
   void onWidgetSize(double contentHeight) {
-    if (!mounted || widget.expanded || _b.height != 0) return;
+    if (!mounted || widget.expanded || _b.height != 0 || contentHeight <= 0) {
+      return;
+    }
     final before = _areaHeight;
     final after = TgWidgetSize.clampHeight(contentHeight);
+    TgWidgetBubble._rememberHeight(widget.event.eventId, after);
     if (after == before && _contentHeight != null) return;
     setState(() => _contentHeight = contentHeight);
     final delta = after - before;
@@ -783,45 +813,53 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
       );
     }
 
-    final width = block.width == 0
-        ? double.infinity
-        : block.width.toDouble().clamp(
-            TgWidgetSize.minWidth,
-            TgWidgetSize.maxWidth,
-          );
     final radius = BorderRadius.vertical(
       top: const Radius.circular(AppConfig.borderRadius),
       bottom: block.hasCaption
           ? Radius.zero
           : const Radius.circular(AppConfig.borderRadius),
     );
-    final area = SizedBox(
-      key: const ValueKey('tg-widget-area'),
-      width: width,
-      height: _areaHeight,
-      child: ClipRRect(
-        borderRadius: radius,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            _areaContent(theme, l10n),
-            if (!block.hasCaption && widget.trailingTime != null)
-              Positioned(
-                right: 8,
-                bottom: 4,
-                child: KeyedSubtree(key: _timeKey, child: widget.trailingTime!),
-              ),
-            if (_showExpand)
-              Positioned(top: 4, right: 4, child: _expandChip(theme, l10n)),
-          ],
-        ),
-      ),
-    );
-    if (!block.hasCaption) return area;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [area, _captionWithTime()],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = TgWidgetSize.resolveWidth(
+          block.width,
+          constraints.maxWidth,
+        );
+        final area = SizedBox(
+          key: const ValueKey('tg-widget-area'),
+          width: width,
+          height: _areaHeight,
+          child: ClipRRect(
+            borderRadius: radius,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _areaContent(theme, l10n),
+                if (!block.hasCaption && widget.trailingTime != null)
+                  Positioned(
+                    right: 8,
+                    bottom: 4,
+                    child: KeyedSubtree(
+                      key: _timeKey,
+                      child: widget.trailingTime!,
+                    ),
+                  ),
+                if (_showExpand)
+                  Positioned(top: 4, right: 4, child: _expandChip(theme, l10n)),
+              ],
+            ),
+          ),
+        );
+        if (!block.hasCaption) return area;
+        return SizedBox(
+          width: width,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [area, _captionWithTime()],
+          ),
+        );
+      },
     );
   }
 
@@ -829,9 +867,14 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
     button: true,
     label: l10n.widgetExpand,
     child: Material(
-      color: theme.colorScheme.surface.withAlpha(230),
+      color: theme.colorScheme.surface.withAlpha(235),
       elevation: 1,
-      shape: const CircleBorder(),
+      shape: CircleBorder(
+        side: BorderSide(
+          color: theme.colorScheme.outlineVariant.withAlpha(140),
+          width: 0.75,
+        ),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: const ValueKey('tg-widget-expand'),
@@ -862,6 +905,8 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
           onActivation: session.onActivation,
           onUnexpectedNavigation: session.onUnexpectedNavigation,
           scrollable: widget.expanded,
+          showWebExpandOverlay: _showExpand,
+          onExpandRequested: _openExpanded,
         ),
       );
       // Превью инлайн-результата: тап выбирает результат, виджету он не

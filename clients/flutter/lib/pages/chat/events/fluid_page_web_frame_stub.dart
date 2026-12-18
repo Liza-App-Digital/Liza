@@ -1,3 +1,4 @@
 import 'package:flutter/widgets.dart';
 
-Widget buildFluidPageWebFrame(String document) => const SizedBox.shrink();
+Widget buildFluidPageWebFrame(String document, {required String sandbox}) =>
+    const SizedBox.shrink();

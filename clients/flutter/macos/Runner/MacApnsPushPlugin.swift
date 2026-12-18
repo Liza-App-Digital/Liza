@@ -142,9 +142,19 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
     /// Разовая проверка (без опроса, в отличие от [retractDelivered]): её зовёт
     /// локальный путь из /sync перед показом своего баннера. Матч строго по
     /// `userInfo["event_id"]` — у локальных уведомлений плагина его нет.
-    static func isEventDelivered(eventId: String, completion: @escaping (Bool) -> Void) {
+    static func isEventDelivered(
+        eventId: String, clientName: String?, singleAccount: Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
-            let matched = delivered.filter { ($0.request.content.userInfo["event_id"] as? String) == eventId }
+            let matched = delivered.filter {
+                let info = $0.request.content.userInfo
+                guard (info["event_id"] as? String) == eventId else { return false }
+                // Баннер другого своего аккаунта в общей комнате — не наш.
+                guard let clientName = clientName else { return true }
+                let owner = info["client_name"] as? String ?? ""
+                return owner == clientName || (owner.isEmpty && singleAccount)
+            }
             for notification in matched.prefix(NativePushJournal.maxMatchedRequests) { observe(notification, stage: .deliveredObserved) }
             completion(!matched.isEmpty)
         }
@@ -227,6 +237,23 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
         }
         observeScreenLock()
         observeSleep()
+        observeBadgeBeforeDart()
+    }
+
+    /// Число в Dock ДО первой записи Dart (запуск и каждая активация):
+    /// `willBecomeActive` приходит раньше `resumed` у Flutter. Это то, что
+    /// увидел человек, — датчик `unread_badge` (LABA-3009).
+    private static var badgeObserver: NSObjectProtocol?
+    private static func observeBadgeBeforeDart() {
+        let capture = {
+            PrimaryBadgeSnapshot.capturePreShown(Int(NSApp.dockTile.badgeLabel ?? "") ?? 0,
+                                                 defaults: UserDefaults(suiteName: lizaAppGroup()))
+        }
+        capture()
+        guard badgeObserver == nil else { return }
+        badgeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in capture() }
     }
 
     // MARK: - Диагностика для push-report
@@ -438,6 +465,8 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
             MacApnsPushPlugin.activeClientName = args?["clientName"] as? String
             MacApnsPushPlugin.activeSingleClient = args?["singleClient"] as? Bool ?? true
             result(true)
+        case "badgeDiagnostics":
+            result(PrimaryBadgeSnapshot.diagnostics(defaults: UserDefaults(suiteName: lizaAppGroup())))
         case "saveBadgeCount":
             // Клиент-авторитетное число видимых непрочитанных → App Group, откуда
             // его читают NSE (закрытое приложение) и AppDelegate.willPresent
@@ -477,9 +506,15 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
             guard let eventId = args?["eventId"] as? String, !eventId.isEmpty else {
                 return result(false)
             }
-            MacApnsPushPlugin.isEventDelivered(eventId: eventId) { found in
+            MacApnsPushPlugin.isEventDelivered(
+                eventId: eventId,
+                clientName: args?["clientName"] as? String,
+                singleAccount: args?["singleAccount"] as? Bool ?? true
+            ) { found in
                 DispatchQueue.main.async { result(found) }
             }
+        case "isAppActive":
+            result(NSApp.isActive)
         case "showBanner":
             let args = call.arguments as? [String: Any]
             guard let identifier = args?["identifier"] as? String, !identifier.isEmpty,

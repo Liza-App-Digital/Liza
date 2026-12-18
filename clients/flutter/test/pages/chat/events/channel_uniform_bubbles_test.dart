@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:liza/config/setting_keys.dart';
 
 // Лента канала выглядит одинаково для всех, как в Liza: пост админа НЕ
 // рисуется «своим» (справа, другим цветом, с галочками доставки) — иначе автор
@@ -15,6 +17,11 @@ import 'package:flutter_test/flutter_test.dart';
 // channel_attribution_test.dart.
 
 void main() {
+  setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
+    await AppSettings.init(loadWebConfigFile: false);
+  });
+
   group('единообразие постов в канале', () {
     late String source;
     late String compact;
@@ -44,7 +51,7 @@ void main() {
     test('в канале ownMessage сбрасывается в false', () {
       expect(
         compact.contains(
-          'final ownMessage = event.senderId == client.userID && '
+          'final ownMessage = displayAuthorId == client.userID && '
           '!isChannelPost(event)',
         ),
         isTrue,
@@ -57,18 +64,19 @@ void main() {
     test('подмена стоит под гейтом канала, а не глобально', () {
       // Страховка обычных чатов: без isChannelPost в этой строке свои
       // сообщения в личках/группах перестанут выравниваться вправо.
-      final line = source
-          .split('\n')
-          .firstWhere((l) => RegExp(r'\bownMessage\s*=').hasMatch(l));
+      final decl = RegExp(
+        r'final ownMessage = [^;]*;',
+      ).firstMatch(compact)!.group(0)!;
       expect(
-        line.contains('isChannelPost(event)'),
+        decl.contains('isChannelPost(event)'),
         isTrue,
-        reason: 'гейт канала обязан быть в той же строке, что и вычисление',
+        reason: 'гейт канала обязан быть в том же выражении, что и вычисление',
       );
       expect(
-        line.contains('event.senderId == client.userID'),
+        decl.contains('displayAuthorId == client.userID'),
         isTrue,
-        reason: 'вне канала ownMessage по-прежнему = авторство события',
+        reason:
+            'вне канала ownMessage по-прежнему = авторство (с учётом архива)',
       );
     });
 
@@ -77,7 +85,9 @@ void main() {
       // нигде не продублировано: обход подмены вернёт автору «зеркальную»
       // ленту, и структурные проверки выше этого не заметят.
       expect(
-        RegExp(r'senderId\s*==\s*client\.userID').allMatches(compact).length,
+        RegExp(
+          r'(senderId|displayAuthorId)\s*==\s*client\.userID',
+        ).allMatches(compact).length,
         1,
         reason: 'авторство сравнивается ровно в одной точке — в гейте',
       );
@@ -126,7 +136,9 @@ void main() {
 
     test('цвет пузыря идёт от того же флага', () {
       expect(
-        compact.contains('if (ownMessage) { color = displayEvent.status.isError'),
+        compact.contains(
+          'if (ownMessage) { color = displayEvent.status.isError',
+        ),
         isTrue,
         reason: 'в канале все посты получают единый нейтральный цвет пузыря',
       );
@@ -159,7 +171,9 @@ void main() {
         reason: 'право на правку считается от senderId, без isChannelPost',
       );
       expect(
-        chatCompact.contains('ownMessage: event.senderId == room.client.userID'),
+        chatCompact.contains(
+          'ownMessage: event.senderId == room.client.userID',
+        ),
         isTrue,
         reason:
             'контекстное меню получает НЕподменённое авторство из chat.dart, '

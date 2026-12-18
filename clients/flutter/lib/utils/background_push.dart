@@ -14,6 +14,8 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_new_badger/flutter_new_badger.dart';
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
+
+import 'package:liza/utils/journey.dart';
 import 'package:unifiedpush/unifiedpush.dart';
 import 'package:unifiedpush_ui/unifiedpush_ui.dart';
 
@@ -28,6 +30,7 @@ import 'package:liza/utils/notification_background_handler.dart';
 import 'package:liza/utils/push_client_resolver.dart';
 import 'package:liza/utils/push_event_metadata.dart';
 import 'package:liza/utils/push_helper.dart';
+import 'package:liza/utils/push_acks.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/push_probe_api.dart';
 import 'package:liza/utils/push_tap_navigation.dart';
@@ -57,6 +60,13 @@ class _LocalBannerObservation {
 
 class NoTokenException implements Exception {
   String get cause => 'Cannot get firebase token';
+}
+
+/// Нарисует ли система баннер по этому APNs-payload. Без `aps` в сообщении
+/// судить не по чему — считаем, что да (прежнее поведение).
+bool apnsPayloadHasBanner(Map<String, dynamic> raw) {
+  final aps = raw['aps'];
+  return aps is! Map || aps['alert'] != null;
 }
 
 class BackgroundPush {
@@ -118,7 +128,9 @@ class BackgroundPush {
   DateTime? _lastSetupPushAt;
 
   // On iOS/macOS use native APNs/no-FCM, on Android keep FCM
-  final firebase = (Platform.isIOS || Platform.isMacOS) ? null : FcmSharedIsolate();
+  final firebase = (Platform.isIOS || Platform.isMacOS)
+      ? null
+      : FcmSharedIsolate();
   final apns = (Platform.isIOS || Platform.isMacOS) ? ApnsPushService() : null;
 
   DateTime? lastReceivedPush;
@@ -168,7 +180,8 @@ class BackgroundPush {
       // раньше `initialize`, иначе «запрет уже был» и «система отказала на
       // запросе» неотличимы (reliability-plan.md §1a, H-A/H-G). Только
       // наблюдение: таймаут 500 мс, в local/E2E не трогаем.
-      final flnAuthProbe = (Platform.isIOS || Platform.isMacOS) &&
+      final flnAuthProbe =
+          (Platform.isIOS || Platform.isMacOS) &&
           !AppConfig.isLocal &&
           apns != null;
       final flnStarted = DateTime.now();
@@ -250,25 +263,28 @@ class BackgroundPush {
           nativeBannerGate: nativeBannerGate,
           onNotificationTap: (Platform.isIOS || Platform.isMacOS)
               ? (roomId, eventId, clientName) => nativeNotificationTap(
-                    roomId: roomId,
-                    eventId: eventId,
-                    clientName: clientName,
-                  )
+                  roomId: roomId,
+                  eventId: eventId,
+                  clientName: clientName,
+                )
               : null,
         );
       } else if (Platform.isAndroid) {
         firebase?.setListeners(
           onMessage: (message) {
             final raw = Map<String, dynamic>.from(message['data'] ?? message);
-            unawaited(pushHelper(
-              PushNotification.fromJson(raw),
-              clients: clients,
-              clientName: pushClientNameFromRaw(raw),
-              l10n: l10n,
-              activeRoomId: matrix?.activeRoomId,
-              activeClientName: matrix?.client.clientName,
-              flutterLocalNotificationsPlugin: _flutterLocalNotificationsPlugin,
-            ));
+            unawaited(
+              pushHelper(
+                PushNotification.fromJson(raw),
+                clients: clients,
+                clientName: pushClientNameFromRaw(raw),
+                l10n: l10n,
+                activeRoomId: matrix?.activeRoomId,
+                activeClientName: matrix?.client.clientName,
+                flutterLocalNotificationsPlugin:
+                    _flutterLocalNotificationsPlugin,
+              ),
+            );
           },
           onNewToken: onFcmTokenRefresh,
         );
@@ -328,12 +344,20 @@ class BackgroundPush {
 
   /// Recalculates and updates the app icon badge count from current room state.
   /// Called after sync to keep badge in sync across devices.
-  Future<void> updateBadgeCount() async {
+  ///
+  /// [measure] — сверка через 2 с после возврата в приложение: её итог уходит
+  /// в Эталон (`unread_badge`, проблема UNREAD-BADGE). Остальные вызовы (каждый
+  /// sync) не пишут — иначе журнал залило бы одинаковыми `ok`.
+  Future<void> updateBadgeCount({bool measure = false}) async {
     if (!Platform.isIOS && !Platform.isMacOS && !Platform.isAndroid) return;
     // После выхода последнего аккаунта список пуст, а resume всё равно зовёт
     // пересчёт — `client` (= clients.first) бросал StateError (#508).
     final primary = clients.firstOrNull;
-    if (primary == null || primary.prevBatch == null) return;
+    if (primary == null) {
+      await AppBadge.clearWithoutAccounts();
+      return;
+    }
+    if (primary.prevBatch == null) return;
     await UnseenOrderCache.reconcile(primary);
     final unreadCount = AppBadge.visibleUnreadCount(primary);
     if (unreadCount == null || !identical(clients.firstOrNull, primary)) return;
@@ -343,10 +367,16 @@ class BackgroundPush {
       owner: primary,
       primary: () => clients.firstOrNull,
     );
-    if ((Platform.isIOS || Platform.isMacOS) &&
-        identical(primary, clients.firstOrNull) &&
-        AppBadge.writeSeq == before + 1) {
-      unawaited(_reportBadgeRenderMismatch(primary, unreadCount));
+    if (!(Platform.isIOS || Platform.isMacOS) ||
+        !identical(primary, clients.firstOrNull)) {
+      return;
+    }
+    if (AppBadge.writeSeq == before + 1) {
+      unawaited(
+        _reportBadgeRenderMismatch(primary, unreadCount, measure: measure),
+      );
+    } else if (measure && AppBadge.isWriteSuppressed) {
+      _recordUnreadBadge(primary, 'platform_limit', unreadCount);
     }
   }
 
@@ -356,10 +386,17 @@ class BackgroundPush {
   /// macOS: dockTile выставляется через DispatchQueue.main.async — read-back в
   /// том же кадре гоняется с ним, поэтому откладываем на кадр. iOS —
   /// applicationIconBadgeNumber синхронен. Best-effort: ошибки канала не критичны.
-  Future<void> _reportBadgeRenderMismatch(Client owner, int expected) async {
+  Future<void> _reportBadgeRenderMismatch(
+    Client owner,
+    int expected, {
+    bool measure = false,
+  }) async {
     // isWriteSuppressed, а не isDenied: до permission-латча на iOS `trySet`
     // выходит молча, оставляя `_denied == false` — сравнивать было бы не с чем.
-    if (AppBadge.isWriteSuppressed) return;
+    if (AppBadge.isWriteSuppressed) {
+      if (measure) _recordUnreadBadge(owner, 'platform_limit', expected);
+      return;
+    }
     // Снимок счётчика записей ДО ожидания: если за время read-back бейдж переписал
     // другой писатель ЭТОГО изолята (onSync-подписка на каждый клиент, resume,
     // cancelNotification), измеренное расхождение
@@ -381,11 +418,76 @@ class BackgroundPush {
         return;
       }
       Monitoring.reportBadgeRenderMismatch(expected: expected, shown: shown);
+      if (shown == null || shown == expected) {
+        if (measure) {
+          _recordUnreadBadge(
+            owner,
+            shown == null ? 'platform_limit' : 'ok',
+            expected,
+            shown: shown,
+          );
+        }
+        return;
+      }
+      // Самопочинка (LABA-3009): ОС держит чужое число — чаще всего его
+      // поставил запоздалый пуш уже после нашей записи. Одна перезапись тем же
+      // клиентским числом; повтора по кругу нет — следующая сверка только на
+      // следующем sync/resume.
+      var healed = false;
+      if (AppBadge.writeSeq == seqBefore &&
+          identical(clients.firstOrNull, owner)) {
+        await AppBadge.trySetPrimary(
+          expected,
+          owner: owner,
+          primary: () => clients.firstOrNull,
+        );
+        if (Platform.isMacOS) await Future.delayed(Duration.zero);
+        healed = await FlutterNewBadger.getBadge() == expected;
+      }
+      if (measure) {
+        _recordUnreadBadge(
+          owner,
+          'icon_mismatch',
+          expected,
+          shown: shown,
+          healed: healed,
+        );
+      }
     } on PlatformException {
       // best-effort: канал бейджа недоступен
     } on MissingPluginException {
       // фон-изолят без зарегистрированного плагина
     }
+  }
+
+  /// Итог сверки иконки для Эталона (UNREAD-BADGE). `x_*` — непрочитанные по
+  /// счётчику сервера, которые иконка законно не считает: так видно, откуда
+  /// у сервера «лишнее» (компании, каналы чужой роли, Stories, прочитанные
+  /// квитанцией), не отправляя ни одного идентификатора комнаты.
+  void _recordUnreadBadge(
+    Client owner,
+    String outcome,
+    int expected, {
+    int? shown,
+    bool? healed,
+  }) {
+    unawaited(() async {
+      try {
+        final native = outcome == 'platform_limit'
+            ? null
+            : await AppBadge.nativeDiagnostics();
+        Journey.record('unread_badge', outcome, {
+          'expected': expected.clamp(0, 999),
+          if (shown != null) 'shown': shown.clamp(0, 999),
+          for (final e in AppBadge.excludedBreakdown(owner).entries)
+            e.key: e.value.clamp(0, 999),
+          if (healed != null) 'healed': healed,
+          ...unreadBadgeNativeFields(native),
+        });
+      } catch (_) {
+        // датчик не влияет на бейдж
+      }
+    }());
   }
 
   /// События, по которым баннер уже нарисовал КЛИЕНТ (macOS-путь из /sync).
@@ -432,7 +534,6 @@ class BackgroundPush {
     }
   }
 
-  @visibleForTesting
   bool isLocallyShown(String eventId) =>
       _locallyShownEventIds.containsKey(eventId);
 
@@ -468,15 +569,179 @@ class BackgroundPush {
   /// [lookup] — точка подмены для тестов.
   Future<bool> isDeliveredByOs(
     String eventId, {
+    String? clientName,
     Future<bool> Function(String eventId)? lookup,
   }) async {
     if (eventId.isEmpty) return false;
     if (isNativelyReceived(eventId)) return true;
     final found = lookup != null
         ? await lookup(eventId)
-        : await (apns?.isEventDelivered(eventId) ?? Future.value(false));
+        : await (apns?.isEventDelivered(
+                eventId,
+                clientName: clientName,
+                singleAccount: clients.length <= 1,
+              ) ??
+              Future.value(false));
     if (found) markNativelyReceived(eventId);
     return found || isNativelyReceived(eventId);
+  }
+
+  /// Сколько локальный путь macOS ждёт системный APNs-баннер того же события.
+  /// Замер 14 дней (LABA-3008): APNs отстаёт от /sync на 0,8–2 с; за 3 с
+  /// укладывалась лишь половина у части Маков, после 5 с доля почти не растёт.
+  static const systemBannerWait = Duration(seconds: 5);
+  static const _systemBannerPoll = Duration(milliseconds: 250);
+
+  /// Столько промахов подряд — и не ждём: на этом Маке APNs опаздывает на
+  /// минуты, ожидание только задерживало бы каждый баннер.
+  static const systemBannerMissLimit = 5;
+  var _systemBannerMisses = 0;
+  // Пачка одновременных ожиданий (пробуждение Мака) — один промах, не пять.
+  var _burstMissCounted = false;
+  final _awaitingSystemBanner = <String>{};
+  // Окно APNs считается от начала ожидания, а не от локального показа: тот
+  // случается уже после ожидания, и опоздание в 5–13 с обнуляло бы промахи.
+  final _systemWaitStartedAt = <String, DateTime>{};
+  // Событие уже отдано системе: поздний `willPresent` не должен его глушить.
+  final _yieldedToSystem = <String>[];
+  // Почему ожидание системного баннера пропущено: без причины дубль нельзя
+  // отнести ни к E2EE, ни к промахам, ни к незарегистрированному pusher.
+  final _waitSkipReasons = <String, String>{};
+
+  void _noteWaitSkip(String eventId, String reason) {
+    _waitSkipReasons.remove(eventId);
+    _waitSkipReasons[eventId] = reason;
+    if (_waitSkipReasons.length > _locallyShownLimit) {
+      _waitSkipReasons.remove(_waitSkipReasons.keys.first);
+    }
+  }
+
+  /// Причина пропуска ожидания для события (`encrypted`, `miss_limit`,
+  /// `no_pusher`, `active`); `null` — ждали сколько положено.
+  @visibleForTesting
+  String? waitSkipReason(String eventId) => _waitSkipReasons[eventId];
+  static const _confirmDelay = Duration(seconds: 2);
+
+  /// macOS: уступить показ системному APNs-баннеру. У неактивной Лизы
+  /// `willPresent` не зовётся, система рисует APNs сама — локальный баннер,
+  /// показанный раньше, давал второй баннер и второй звук (снимать оригинал
+  /// приходилось уже после звука). `true` — баннер показала система, локальный
+  /// не нужен. Ждём только когда APNs вообще может прийти: pusher поставлен,
+  /// приложение неактивно и событие не зашифровано (у APNs-баннера для E2EE
+  /// нет текста, а NSE на macOS мёртв).
+  Future<bool> awaitSystemBanner(
+    String eventId, {
+    required String clientName,
+    required bool encrypted,
+    @visibleForTesting Future<bool> Function()? appActive,
+    @visibleForTesting Future<bool> Function(String eventId)? lookup,
+  }) async {
+    if (eventId.isEmpty) return false;
+    Future<bool> delivered() =>
+        isDeliveredByOs(eventId, clientName: clientName, lookup: lookup);
+    var waited = Duration.zero;
+    bool yielded() {
+      _yieldedToSystem.add(eventId);
+      if (_yieldedToSystem.length > _locallyShownLimit) {
+        _yieldedToSystem.removeAt(0);
+      }
+      unawaited(
+        _confirmSystemBanner(
+          eventId,
+          clientName: clientName,
+          encrypted: encrypted,
+          waited: waited,
+          lookup: lookup,
+        ),
+      );
+      return true;
+    }
+
+    if (encrypted ||
+        _systemBannerMisses >= systemBannerMissLimit ||
+        pusherRegisteredByClient[clientName] != true) {
+      if (await delivered()) return yielded();
+      _noteWaitSkip(
+        eventId,
+        encrypted
+            ? 'encrypted'
+            : _systemBannerMisses >= systemBannerMissLimit
+            ? 'miss_limit'
+            : 'no_pusher',
+      );
+      return false;
+    }
+    // Регистрируем до первого await: пока ждём, Лизу могут активировать, и
+    // тогда гейт `willPresent` обязан отдать этому событию баннер.
+    _awaitingSystemBanner.add(eventId);
+    _systemWaitStartedAt[eventId] = DateTime.now();
+    if (_systemWaitStartedAt.length > _locallyShownLimit) {
+      _systemWaitStartedAt.remove(_systemWaitStartedAt.keys.first);
+    }
+    try {
+      if (await delivered()) return yielded();
+      final active = appActive != null
+          ? await appActive()
+          : await (apns?.isAppActive() ?? Future.value(true));
+      if (active) {
+        if (await delivered()) return yielded();
+        _noteWaitSkip(eventId, 'active');
+        return false;
+      }
+      while (waited < systemBannerWait) {
+        await Future<void>.delayed(_systemBannerPoll);
+        waited += _systemBannerPoll;
+        if (await delivered()) {
+          _systemBannerMisses = 0;
+          return yielded();
+        }
+      }
+      if (!_burstMissCounted) {
+        _burstMissCounted = true;
+        _systemBannerMisses++;
+      }
+      PushAckLog.instance.record(
+        eventId,
+        PushAckOutcome.waitTimeout,
+        waitedMs: waited.inMilliseconds,
+        encrypted: encrypted,
+      );
+      return false;
+    } finally {
+      _awaitingSystemBanner.remove(eventId);
+      if (_awaitingSystemBanner.isEmpty) _burstMissCounted = false;
+    }
+  }
+
+  /// Датчик: отличить «система показала» от «уступили только по callback».
+  /// Показ не меняет и не задерживает.
+  Future<void> _confirmSystemBanner(
+    String eventId, {
+    required String clientName,
+    required bool encrypted,
+    required Duration waited,
+    Future<bool> Function(String eventId)? lookup,
+  }) async {
+    final service = apns;
+    if (lookup == null && service == null) return;
+    Future<bool> inCenter() => lookup != null
+        ? lookup(eventId)
+        : service!.isEventDelivered(
+            eventId,
+            clientName: clientName,
+            singleAccount: clients.length <= 1,
+          );
+    var found = await inCenter();
+    if (!found) {
+      await Future<void>.delayed(_confirmDelay);
+      found = await inCenter();
+    }
+    PushAckLog.instance.record(
+      eventId,
+      found ? PushAckOutcome.systemShown : PushAckOutcome.yieldedUnconfirmed,
+      waitedMs: waited.inMilliseconds,
+      encrypted: encrypted,
+    );
   }
 
   /// Нативный слой (NSE/AppDelegate) спрашивает ПЕРЕД показом баннера. Отвечаем
@@ -546,6 +811,17 @@ class BackgroundPush {
         note(PushReason.banner);
         return NativeBannerGate.banner;
       case ApnsBannerDecision.show:
+        // Локальный путь стоит в ожидании системного баннера
+        // ([awaitSystemBanner]) и сам уже не нарисует — баннер отдаёт натив.
+        if (eventId != null &&
+            (_awaitingSystemBanner.contains(eventId) ||
+                _yieldedToSystem.contains(eventId))) {
+          markNativelyReceived(eventId);
+          note(PushReason.banner);
+          return NativeBannerGate.banner;
+        }
+        note(PushReason.silent);
+        return NativeBannerGate.silent;
       case ApnsBannerDecision.noEvent:
         note(PushReason.silent);
         return NativeBannerGate.silent;
@@ -604,7 +880,10 @@ class BackgroundPush {
             : null,
       );
     }
-    if (roomId == null || roomId.isEmpty || eventId == null || eventId.isEmpty) {
+    if (roomId == null ||
+        roomId.isEmpty ||
+        eventId == null ||
+        eventId.isEmpty) {
       return const ApnsBannerVerdict(ApnsBannerDecision.noEvent);
     }
     final clientName = userInfo['client_name'] as String?;
@@ -673,6 +952,7 @@ class BackgroundPush {
     void Function(String reason, Map<String, String> tags)? report,
     Future<void> Function(Map<String, dynamic> raw)? clearing,
     PushJournal? journal,
+    @visibleForTesting Future<bool> Function()? appActive,
   }) async {
     // Возраст до callback Dart, а не время транспорта APNs до ОС.
     // Ожидание retract не должно искусственно увеличивать эту величину.
@@ -726,17 +1006,23 @@ class BackgroundPush {
     final submittedAt = local?.submittedAt;
     final localAccountMatches =
         local?.clientName != null && local!.clientName == raw['client_name'];
+    // APNs укладывается в окно ожидания — снова есть смысл его ждать.
+    final waitedSince = _systemWaitStartedAt[eventId] ?? submittedAt;
+    if (waitedSince != null &&
+        receivedAt.difference(waitedSince) <= systemBannerWait) {
+      _systemBannerMisses = 0;
+    }
     final deliverFn =
         deliver ??
         (Map<String, dynamic> r) => pushHelper(
-              PushNotification.fromJson(r),
-              clients: clients,
-              clientName: pushClientNameFromRaw(r),
-              l10n: l10n,
-              activeRoomId: matrix?.activeRoomId,
-              activeClientName: matrix?.client.clientName,
-              flutterLocalNotificationsPlugin: _flutterLocalNotificationsPlugin,
-            );
+          PushNotification.fromJson(r),
+          clients: clients,
+          clientName: pushClientNameFromRaw(r),
+          l10n: l10n,
+          activeRoomId: matrix?.activeRoomId,
+          activeClientName: matrix?.client.clientName,
+          flutterLocalNotificationsPlugin: _flutterLocalNotificationsPlugin,
+        );
     // Дубль того же пуша (второй делегат при активном окне, ретрай APNs) —
     // одно решение и один pushHelper.
     if (eventId.isNotEmpty && isNativelyReceived(eventId)) {
@@ -746,6 +1032,13 @@ class BackgroundPush {
         ApnsBannerDecision.noEvent,
         duplicate: true,
       );
+    }
+    // Payload без `alert` (Sygnal урезает пуш > 4 КБ до event_id) система не
+    // рисует: отметка «натив получил» заглушила бы и локальный — звук без
+    // баннера.
+    if (Platform.isMacOS && !apnsPayloadHasBanner(raw)) {
+      note(PushReason.silent, eventId: eventId);
+      return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
     }
     // До всего остального: `showLocalNotification` из догоняющего sync смотрит
     // на эту отметку (RL-macos-push-banner-read-suppress AC-10).
@@ -764,7 +1057,8 @@ class BackgroundPush {
       latencyS: latency?.inSeconds,
       at: receivedAt,
     );
-    final hasCollision = verdict.decision == ApnsBannerDecision.suppressLocal &&
+    final hasCollision =
+        verdict.decision == ApnsBannerDecision.suppressLocal &&
         localAccountMatches &&
         submittedAt != null &&
         !submittedAt.isAfter(receivedAt);
@@ -804,8 +1098,9 @@ class BackgroundPush {
       try {
         jr.record(
           PushStage.retract,
-          reason:
-              ms == null ? PushReason.retractMissed : PushReason.retractFound,
+          reason: ms == null
+              ? PushReason.retractMissed
+              : PushReason.retractFound,
           eventId: eventId,
           roomId: raw['room_id'] as String?,
           accountName: accountName,
@@ -816,6 +1111,24 @@ class BackgroundPush {
           value: ms,
         );
       } catch (_) {}
+      // Система успела показать APNs поверх локального — человек получил два.
+      // Активному приложению APNs-баннер не рисуется, там дубля нет.
+      if (hasCollision &&
+          !await (appActive?.call() ??
+              apns?.isAppActive() ??
+              Future.value(false))) {
+        PushAckLog.instance.record(
+          eventId,
+          ms != null
+              ? PushAckOutcome.doubleBanner
+              : PushAckOutcome.retractMissed,
+          encrypted: clients
+              .firstWhereOrNull((c) => c.clientName == retractOwner)
+              ?.getRoomById(raw['room_id'] as String? ?? '')
+              ?.encrypted,
+          skip: ms != null ? _waitSkipReasons[eventId] : null,
+        );
+      }
     } else {
       await deliverFn(raw);
     }
@@ -1096,6 +1409,48 @@ class BackgroundPush {
   /// сторис-комната → просмотрщик, invite → `/rooms`, обычная → `/rooms/$id`.
   /// Раньше здесь была своя прямая навигация в `/rooms/$roomId` — тап по пушу
   /// сторис открывал скрытый технический чат (`RL-push-tap-stories-opens-viewer`).
+  static const androidPushTapChannel = MethodChannel('liza/push_tap');
+
+  /// Тап по системному FCM-баннеру: extras его intent отдаёт `MainActivity`.
+  @visibleForTesting
+  Future<void> openAndroidPushTap(
+    Object? tap, {
+    Future<void> Function({
+      required String roomId,
+      String? eventId,
+      String? clientName,
+    })?
+    open,
+  }) async {
+    if (tap is! Map) return;
+    final roomId = tap['room_id'];
+    if (roomId is! String || roomId.isEmpty) return;
+    _wentToRoomOnStartup = true;
+    await (open ?? nativeNotificationTap)(
+      roomId: roomId,
+      eventId: tap['event_id'] as String?,
+      clientName: tap[pushClientNameKey] as String?,
+    );
+  }
+
+  Future<void> _listenAndroidPushTap() async {
+    androidPushTapChannel.setMethodCallHandler((call) async {
+      if (call.method == 'notificationTap') {
+        await openAndroidPushTap(call.arguments);
+      }
+    });
+    try {
+      // Холодный старт: intent пришёл раньше Dart.
+      await openAndroidPushTap(
+        await androidPushTapChannel.invokeMethod<Object?>(
+          'takeNotificationTap',
+        ),
+      );
+    } catch (e) {
+      Logs().w('[Push] android notification tap failed', e);
+    }
+  }
+
   Future<void> nativeNotificationTap({
     required String roomId,
     String? eventId,
@@ -1211,9 +1566,11 @@ class BackgroundPush {
               expectedGatewayUrl: gatewayUrl,
               expectedFormat:
                   AppSettings.pushNotificationsPusherFormat.value.isEmpty
-                      ? null
-                      : AppSettings.pushNotificationsPusherFormat.value,
-              expectedAdditionalProperties: pusherAdditionalPropertiesFor(client),
+                  ? null
+                  : AppSettings.pushNotificationsPusherFormat.value,
+              expectedAdditionalProperties: pusherAdditionalPropertiesFor(
+                client,
+              ),
             )
           : 'pusherCount=${currentPushers.length}';
       if (mismatchReason == null) {
@@ -1368,23 +1725,19 @@ class BackgroundPush {
     String? platform,
     bool nseFiltering = nseFilteringEnabled,
   }) => {
-        "data_message": dataMessage,
-        "default_payload": {
-          pushClientNameKey: clientName,
-          if (platform != null) "platform": platform,
-          // Умеем тихий clearing-пуш «почисти шторку» (howItWoks/pushes.md §21):
-          // без этого ключа Sygnal его не шлёт — старые сборки зря не будятся.
-          // v2 (этап 3): видимый пуш снятия, который NSE подавляет, — только
-          // iOS-сборке с filtering entitlement (LIZA_NSE_FILTERING).
-          if (apple)
-            pushClearCapabilityKey: nseFiltering && platform == 'ios' ? 2 : 1,
-          if (apple)
-            "aps": {
-              "mutable-content": 1,
-              "sound": "liza_ding.aiff",
-            },
-        },
-      };
+    "data_message": dataMessage,
+    "default_payload": {
+      pushClientNameKey: clientName,
+      if (platform != null) "platform": platform,
+      // Умеем тихий clearing-пуш «почисти шторку» (howItWoks/pushes.md §21):
+      // без этого ключа Sygnal его не шлёт — старые сборки зря не будятся.
+      // v2 (этап 3): видимый пуш снятия, который NSE подавляет, — только
+      // iOS-сборке с filtering entitlement (LIZA_NSE_FILTERING).
+      if (apple)
+        pushClearCapabilityKey: nseFiltering && platform == 'ios' ? 2 : 1,
+      if (apple) "aps": {"mutable-content": 1, "sound": "liza_ding.aiff"},
+    },
+  };
 
   /// Нужен ли DELETE перед POST при расхождении pusher-а: только когда меняется
   /// идентичность строки (app_id/kind) или pushers по токену не ровно один;
@@ -1479,7 +1832,9 @@ class BackgroundPush {
     if (pusher.data.url.toString() != expectedGatewayUrl) return 'data.url';
     if (pusher.data.format != expectedFormat) return 'data.format';
     if (!const DeepCollectionEquality().equals(
-        pusher.data.additionalProperties, expectedAdditionalProperties)) {
+      pusher.data.additionalProperties,
+      expectedAdditionalProperties,
+    )) {
       return 'additionalProperties';
     }
     return null;
@@ -1489,11 +1844,16 @@ class BackgroundPush {
 
   Future<void> setupPush() async {
     Logs().d("SetupPush");
-    if (!clients.any((c) => c.onLoginStateChanged.value == LoginState.loggedIn) ||
+    if (!clients.any(
+          (c) => c.onLoginStateChanged.value == LoginState.loggedIn,
+        ) ||
         (!PlatformInfos.isMobile && !PlatformInfos.isMacOS) ||
         matrix == null) {
       return;
     }
+    // До сети и троттла: регистрация pusher на медленном канале тянется
+    // секундами, и тап по баннеру открывал чат поздно или не открывал.
+    if (Platform.isAndroid) unawaited(_listenAndroidPushTap());
     if (Platform.isIOS || Platform.isMacOS) {
       await apns?.saveClientNames(clients.map((c) => c.clientName).toList());
     }
@@ -1512,7 +1872,8 @@ class BackgroundPush {
     if (upAction) {
       return;
     }
-    if (!PlatformInfos.isIOS && !PlatformInfos.isMacOS &&
+    if (!PlatformInfos.isIOS &&
+        !PlatformInfos.isMacOS &&
         (await UnifiedPush.getDistributors()).isNotEmpty) {
       await setupUp();
     } else {
@@ -1580,6 +1941,29 @@ class BackgroundPush {
       }
     }
   }
+
+  /// Явно удаляет pusher этого устройства у аккаунта ДО logout: не полагаемся
+  /// только на серверную цепочку «отзыв токена → удаление pusher'ов». Ошибка не
+  /// блокирует выход — токен всё равно отзывается сервером.
+  Future<void> removeOwnPusher(Client client) async {
+    final key = lastPushkey;
+    if (key == null || !client.isLogged()) return;
+    try {
+      final pushers = await client.getPushers().timeout(
+        const Duration(seconds: 5),
+      );
+      for (final pusher in pushersWithPushkey(pushers, key)) {
+        await client.deletePusher(pusher).timeout(const Duration(seconds: 5));
+        Logs().i('[Push] Pusher removed on logout');
+      }
+    } catch (e) {
+      Logs().w('[Push] Failed to remove pusher on logout', e);
+    }
+  }
+
+  @visibleForTesting
+  static List<Pusher> pushersWithPushkey(List<Pusher>? pushers, String key) =>
+      (pushers ?? const <Pusher>[]).where((p) => p.pushkey == key).toList();
 
   /// Аккаунт вышел: его токен не должен оставаться в App Group для NSE.
   Future<void> forgetNseCredentials(String clientName) async {
@@ -1940,4 +2324,48 @@ class ApnsMessageOutcome {
 
   /// Повторный `onMessage` по тому же event_id — проигнорирован.
   final bool duplicate;
+}
+
+/// Поля разбора расхождения иконки (`unread_badge`, сборки > 3829) из ответа
+/// нативного `badgeDiagnostics`. Чистая функция — проверяется на host-VM.
+/// `pre_shown` берётся, только если снят не раньше 60 с назад (иначе это
+/// число прошлого возврата, а не того, что человек увидел сейчас).
+@visibleForTesting
+Map<String, Object> unreadBadgeNativeFields(
+  Map<String, Object?>? native, {
+  DateTime? now,
+}) {
+  if (native == null) return const {};
+  final nowS = (now ?? DateTime.now()).millisecondsSinceEpoch / 1000;
+  int? count(Object? v) => v is num && v >= 0 ? v.toInt().clamp(0, 999) : null;
+  const reasons = {
+    'in_rooms',
+    'excluded',
+    'story',
+    'seen',
+    'new_room',
+    'floor',
+    'no_snapshot',
+    'legacy',
+  };
+  final preAt = native['pre_at'];
+  final pre = count(native['pre_shown']);
+  final nseAt = native['nse_at'];
+  final rawReason = native['nse_reason'];
+  final reason = rawReason is String && reasons.contains(rawReason)
+      ? rawReason
+      : null;
+  final writer = native['last_writer'];
+  final server = count(native['server_unread']);
+  return {
+    if (pre != null && preAt is num && nowS - preAt <= 60 && nowS >= preAt)
+      'pre_shown': pre,
+    if (reason != null) 'nse_reason': reason,
+    if (reason != null && nseAt is num && nowS >= nseAt)
+      'nse_age_s': (nowS - nseAt).floor().clamp(0, 9999999),
+    if (reason != null && native['nse_capped'] is bool)
+      'nse_capped': native['nse_capped']! as bool,
+    if (reason != null && server != null) 'server_unread': server,
+    if (writer == 'dart' || writer == 'nse') 'last_writer': writer! as String,
+  };
 }

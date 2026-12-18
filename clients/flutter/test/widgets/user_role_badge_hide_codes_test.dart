@@ -16,20 +16,17 @@ import 'package:liza/widgets/user_role_badge.dart';
 
 // Набор, который передают три поисковых call-site (глобальный поиск,
 // создание чата, приглашение).
-const _searchHide = {
-  UserRoleService.adminRole,
-  UserRoleService.moderatorRole,
-};
+const _searchHide = {UserRoleService.adminRole, UserRoleService.moderatorRole};
 
 // L10n нужен реально: ветка «Бот» (роль ai у не-AI) тянет строку через
 // L10n.of(context). forTest с userId==null всегда идёт через ветку «Бот» для
 // роли ai (isNonAiBot = code=='ai' && userId==null → true).
 Widget _wrap(Widget child) => MaterialApp(
-      localizationsDelegates: L10n.localizationsDelegates,
-      supportedLocales: L10n.supportedLocales,
-      locale: const Locale('ru'),
-      home: Scaffold(body: child),
-    );
+  localizationsDelegates: L10n.localizationsDelegates,
+  supportedLocales: L10n.supportedLocales,
+  locale: const Locale('ru'),
+  home: Scaffold(body: child),
+);
 
 // L10n грузится асинхронно — пока делегаты не загрузились, MaterialApp рисует
 // заглушку и потомок (UserRoleBadge) не построен. Settle доводит загрузку и
@@ -47,7 +44,10 @@ void main() {
     // AC:RL-search-hide-admin-moderator-badge/1
     testWidgets('AC-1: admin в поиске → плашка скрыта', (tester) async {
       const role = RoleView(code: 'admin', label: 'Администратор');
-      await _pump(tester, const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide));
+      await _pump(
+        tester,
+        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+      );
       expect(_badge(), findsNothing);
       expect(find.text('Администратор'), findsNothing);
     });
@@ -56,7 +56,10 @@ void main() {
     // AC:RL-search-hide-admin-moderator-badge/2
     testWidgets('AC-2: moderator в поиске → плашка скрыта', (tester) async {
       const role = RoleView(code: 'moderator', label: 'Модератор');
-      await _pump(tester, const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide));
+      await _pump(
+        tester,
+        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+      );
       expect(_badge(), findsNothing);
       expect(find.text('Модератор'), findsNothing);
     });
@@ -65,9 +68,26 @@ void main() {
     // кода»). AC:RL-search-hide-admin-moderator-badge/3
     testWidgets('AC-3: developer в поиске → плашка показана', (tester) async {
       const role = RoleView(code: 'developer', label: 'Разработчик');
-      await _pump(tester, const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide));
-      expect(_badge(), findsOneWidget);
-      expect(find.text('Разработчик'), findsOneWidget);
+      await _pump(
+        tester,
+        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+      );
+      // AC:RL-chat-audit-december/9
+      expect(_badge(), findsNothing);
+      expect(find.text('Разработчик'), findsNothing);
+      expect(
+        tester.widget<Text>(find.text('Р')).style?.color,
+        Colors.red.shade800,
+      );
+    });
+
+    testWidgets('Дополнительная роль разработчика не заменяет тип агента', (
+      tester,
+    ) async {
+      const role = RoleView(code: 'ai', label: 'ИИ', extraRoles: ['developer']);
+      await _pump(tester, const UserRoleBadge.forTest(role: role));
+      expect(find.text('ИИ'), findsOneWidget);
+      expect(find.text('Р'), findsOneWidget);
     });
 
     // AC-4: ai + {admin,moderator} → плашка НЕ скрыта (ai не в наборе). Защита
@@ -75,9 +95,14 @@ void main() {
     // ai. Через forTest (userId==null) ветка «Бот» не активна → рендерится
     // role.label «ИИ»; различие ИИ/Бот покрывает RL-bot-ai-badge-real-ai-only.
     // AC:RL-search-hide-admin-moderator-badge/4
-    testWidgets('AC-4: ai в поиске → плашка показана (не скрыта)', (tester) async {
+    testWidgets('AC-4: ai в поиске → плашка показана (не скрыта)', (
+      tester,
+    ) async {
       const role = RoleView(code: 'ai', label: 'ИИ', color: Color(0xFF4CAF50));
-      await _pump(tester, const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide));
+      await _pump(
+        tester,
+        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+      );
       expect(_badge(), findsOneWidget);
       expect(find.text('ИИ'), findsOneWidget);
     });
@@ -85,7 +110,9 @@ void main() {
     // AC-5: admin + {} (дефолт = surface участников чата) → плашка показана
     // (default-preservation нетронутых call-site).
     // AC:RL-search-hide-admin-moderator-badge/5
-    testWidgets('AC-5: admin вне поиска (дефолт) → плашка показана', (tester) async {
+    testWidgets('AC-5: admin вне поиска (дефолт) → плашка показана', (
+      tester,
+    ) async {
       const role = RoleView(code: 'admin', label: 'Администратор');
       await _pump(tester, const UserRoleBadge.forTest(role: role));
       expect(_badge(), findsOneWidget);
@@ -97,7 +124,10 @@ void main() {
     // AC:RL-search-hide-admin-moderator-badge/6
     testWidgets('AC-6: manager в поиске → плашка показана', (tester) async {
       const role = RoleView(code: 'manager', label: 'Менеджер');
-      await _pump(tester, const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide));
+      await _pump(
+        tester,
+        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+      );
       expect(_badge(), findsOneWidget);
       expect(find.text('Менеджер'), findsOneWidget);
     });

@@ -33,7 +33,6 @@ class NewGroupController extends State<NewGroup> {
   // См. docs/superpowers/specs/2026-08-25-companies-private-by-default-design.md.
   bool publicGroup = false;
   bool groupCanBeFound = false;
-  bool enableEncryption = false;
 
   Uint8List? avatar;
 
@@ -180,12 +179,9 @@ class NewGroupController extends State<NewGroup> {
 
   void setPublicGroup(bool b) => setState(() {
     publicGroup = groupCanBeFound = b;
-    if (b) enableEncryption = false;
   });
 
   void setGroupCanBeFound(bool b) => setState(() => groupCanBeFound = b);
-
-  void setEnableEncryption(bool b) => setState(() => enableEncryption = b);
 
   void selectPhoto() async {
     final photo = await selectFiles(
@@ -210,17 +206,14 @@ class NewGroupController extends State<NewGroup> {
         space: place.space,
         name: nameController.text.trim(),
         avatarUrl: avatar == null ? null : avatarUrl,
-        enableEncryption: enableEncryption,
+        enableEncryption: false,
       );
-      // createGroupInSpace не ждёт sync, а экрану /invite комната нужна в клиенте.
-      await waitForRoomInSync(client, roomId);
-      if (!mounted) return;
-      context.go('/rooms/$roomId/invite');
+      await _openCreatedRoom(client, roomId, invite: true);
       return;
     }
     final client = Matrix.of(context).client;
     final roomId = await client.createGroupChat(
-      enableEncryption: enableEncryption,
+      enableEncryption: false,
       // Ожидание sync в SDK без таймаута: не принёс sync комнату — экран
       // создания висит вечно. Ждём своим ограниченным waitForRoomInSync.
       waitForSync: false,
@@ -242,14 +235,13 @@ class NewGroupController extends State<NewGroup> {
           ),
       ],
     );
-    await waitForRoomInSync(client, roomId);
-    if (!mounted) return;
-    context.go('/rooms/$roomId/invite');
+    await _openCreatedRoom(client, roomId, invite: true);
   }
 
   Future<void> _createChannel() async {
     if (!mounted) return;
-    final roomId = await Matrix.of(context).client.createRoom(
+    final client = Matrix.of(context).client;
+    final roomId = await client.createRoom(
       preset: publicGroup
           ? sdk.CreateRoomPreset.publicChat
           : sdk.CreateRoomPreset.privateChat,
@@ -284,12 +276,30 @@ class NewGroupController extends State<NewGroup> {
           ),
       ],
     );
-    // createRoom возвращает успех сразу после записи на сервере, но
-    // getRoomById видит комнату только после /sync — без ожидания переход
-    // натыкается на room==null (ChatPage: "вы больше не участвуете в чате").
-    await waitForRoomInSync(Matrix.of(context).client, roomId);
+    await _openCreatedRoom(client, roomId, invite: false);
+  }
+
+  Future<void> _openCreatedRoom(
+    Client client,
+    String roomId, {
+    required bool invite,
+  }) async {
     if (!mounted) return;
-    context.go('/rooms/$roomId');
+    var ready = false;
+    try {
+      ready = await waitForRoomInSync(client, roomId);
+    } catch (e, s) {
+      sdk.Logs().w('NewGroup: ошибка sync после создания комнаты', e, s);
+    }
+    if (!mounted) return;
+    if (ready) {
+      context.go(invite ? '/rooms/$roomId/invite' : '/rooms/$roomId');
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    final message = L10n.of(context).createdRoomPendingSync;
+    context.go('/rooms');
+    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _createSpace() async {
@@ -365,6 +375,7 @@ class NewGroupController extends State<NewGroup> {
       }
     } catch (e, s) {
       sdk.Logs().d('Unable to create group', e, s);
+      if (!mounted) return;
       setState(() {
         error = e;
         loading = false;

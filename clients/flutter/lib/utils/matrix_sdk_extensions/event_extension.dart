@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:developer';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -14,6 +13,9 @@ import 'package:open_app_file/open_app_file.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'package:liza/utils/atomic_write.dart';
+import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/media_download_journey.dart';
 import 'package:liza/utils/size_string.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/utils/pending_send_echo.dart';
@@ -29,6 +31,58 @@ import 'matrix_file_extension.dart';
 /// Returns the filename unchanged if it contains only ASCII characters.
 /// Otherwise, generates a deterministic ASCII base name from the original
 /// filename's [hashCode] and preserves the file extension.
+/// Пишет файл во временный каталог и отдаёт системе. Любой отказ (запись, нет
+/// приложения, ненулевой код) виден пользователю через [onError].
+@visibleForTesting
+Future<FileActionResult> openDownloadedFile(
+  MatrixFile file,
+  String tmpKey, {
+  required void Function() onError,
+  void Function(String stage)? onStage,
+  Directory? tmpRoot,
+  Future<String?> Function(String path)? opener,
+}) async {
+  var phase = 'write';
+  try {
+    onStage?.call(phase);
+    final root = tmpRoot ?? await getTemporaryDirectory();
+    // safeSaveFileName отрезает путь из имени отправителя и чистит «:» и прочее,
+    // чего не принимают Windows и Android.
+    final safeName = safeSaveFileName(file);
+    final dir = Directory(p.join(root.path, 'attachments', tmpKey));
+    await dir.create(recursive: true);
+    final tmpFile = File(
+      p.join(
+        dir.path,
+        Platform.isIOS ? sanitizeFilenameForIOS(safeName) : safeName,
+      ),
+    );
+    await writeFileAtomically(tmpFile, file.bytes);
+    phase = 'handoff';
+    // Не `dialog`: человек тут ничего не выбирает, гибель приложения — сбой.
+    onStage?.call('handoff');
+    final failure = await (opener ?? _openWithSystem)(tmpFile.path);
+    if (failure == null) return const FileActionResult.ok();
+    throw Exception(failure);
+  } catch (e, s) {
+    Logs().w('Failed to open attachment ($phase)', e, s);
+    onError();
+    return FileActionResult.failed(phase, e);
+  }
+}
+
+/// `null` — открылось, иначе причина отказа.
+Future<String?> _openWithSystem(String path) async {
+  if (Platform.isMacOS) {
+    // open_app_file uses `sh -c 'open <path>'` which breaks on special chars.
+    // Process.run passes the path as a direct argument — no shell involved.
+    final result = await Process.run('open', [path]);
+    return result.exitCode == 0 ? null : 'open: exit ${result.exitCode}';
+  }
+  final result = await OpenAppFile.open(path);
+  return result.type == ResultType.done ? null : 'open: ${result.type.name}';
+}
+
 String sanitizeFilenameForIOS(String filename) {
   // If every code unit is in the ASCII range (0–127), no sanitization needed.
   if (filename.codeUnits.every((c) => c <= 127)) {
@@ -178,17 +232,20 @@ bool _isPlayableMediaMsgtype(String? msgtype) =>
 /// Решение гейта доставки медиа (LABA-2361): непусто ⇒ надо бросить —
 /// сервер отдал не медиа. Чистая функция: страж `ledger:RL-media-http-error-gate`
 /// проверяет РЕАЛЬНОЕ правило, а не реплику. Порог `>= 400` (НЕ `!= 200`: 206/
-/// Range и 3xx-после-follow НЕ гейтим); error-page — только точные `text/html`/
-/// `application/json` при 200; ТОЛЬКО воспроизводимое медиа (`m.file` исключён).
+/// Range и 3xx-после-follow НЕ гейтим) для любого вложения; error-page при 200
+/// (`text/html`/`application/json`) — только для воспроизводимого медиа: у
+/// `m.file` это может быть настоящее содержимое.
 MediaDownloadException? mediaDownloadGate({
   required String? msgtype,
   required int? statusCode,
   required String? contentType,
 }) {
-  if (!_isPlayableMediaMsgtype(msgtype)) return null;
+  // Отказ сервера — отказ для ЛЮБОГО вложения: иначе JSON с ошибкой сохраняется
+  // как документ и оседает в кэше (LABA-3011).
   if (statusCode != null && statusCode >= 400) {
     return MediaDownloadException(statusCode: statusCode);
   }
+  if (!_isPlayableMediaMsgtype(msgtype)) return null;
   if (statusCode == 200 &&
       contentType != null &&
       (contentType.startsWith('text/html') ||
@@ -399,7 +456,6 @@ bool isResumableDownloadError(Object error) =>
 /// Статус и заголовки ПЕРВОГО ответа отдаются в [onFirstResponse] (гейт
 /// доставки и `[MediaDiag]` смотрят именно их). Не-200 первый ответ читается как
 /// есть, без докачки: это ошибка или 206 на чужой Range, решает вызывающий.
-@visibleForTesting
 Future<Uint8List> downloadWithRangeResume({
   required http.Client client,
   required Uri url,
@@ -409,6 +465,8 @@ Future<Uint8List> downloadWithRangeResume({
   int maxRetriesWithoutProgress = 6,
   int resumeRewindBytes = 4 * 1024,
   Duration Function(int retry)? backoff,
+  Duration headerTimeout = const Duration(seconds: 60),
+  Stream<List<int>> Function(Stream<List<int>> body)? watchBody,
 }) async {
   // Куски держим списком, а не в BytesBuilder: откат хвоста на обрыве не должен
   // копировать сотни мегабайт (BytesBuilder умеет только takeBytes целиком).
@@ -455,7 +513,9 @@ Future<Uint8List> downloadWithRangeResume({
     final received = length;
     if (!isFirst) request.headers['range'] = 'bytes=$received-';
     try {
-      final response = await client.send(request);
+      // Тишину в теле ограничивает клиент, ожидание заголовков — никто: молчащий
+      // сервер держал бы прогресс-диалог вечно. На докачке таймаут — повтор.
+      final response = await client.send(request).timeout(headerTimeout);
       if (isFirst) {
         isFirst = false;
         onFirstResponse?.call(response);
@@ -489,7 +549,8 @@ Future<Uint8List> downloadWithRangeResume({
         );
       }
       final before = reported;
-      await for (final chunk in response.stream) {
+      await for (final chunk
+          in watchBody?.call(response.stream) ?? response.stream) {
         addChunk(chunk);
       }
       if (!resumable || length >= total!) break;
@@ -837,17 +898,57 @@ extension LocalizedBody on Event {
         },
       );
 
-  void saveFile(BuildContext context) async {
-    final matrixFile = await _getFile(context);
+  MediaDownloadAttempt _downloadAttempt(String action) => MediaDownloadAttempt(
+    action: action,
+    msgType: messageType,
+    e2ee: content['file'] != null,
+    size: infoMap['size'] is int ? infoMap['size'] as int : null,
+  );
 
-    matrixFile.result?.save(context);
+  /// Скачать под диалогом и закрыть попытку, если файла так и нет.
+  Future<MatrixFile?> _getFileFor(
+    BuildContext context,
+    MediaDownloadAttempt attempt,
+  ) async {
+    final result = await _getFile(context);
+    final file = result.result;
+    if (file != null) {
+      attempt.downloaded();
+      return file;
+    }
+    final error = result.asError?.error;
+    if (error == null || '$error'.contains('FutureDialog canceled')) {
+      attempt.canceled();
+    } else {
+      attempt.failed(
+        'download',
+        error,
+        httpStatus: error is MediaDownloadException ? error.statusCode : null,
+      );
+    }
+    return null;
+  }
+
+  void saveFile(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final l10n = L10n.of(context);
+    final attempt = _downloadAttempt('save');
+    final file = await _getFileFor(context, attempt);
+    if (file == null) return;
+    attempt.complete(
+      await file.saveWith(messenger, l10n, onStage: attempt.stage),
+    );
   }
 
   void shareFile(BuildContext context) async {
-    final matrixFile = await _getFile(context);
-    inspect(matrixFile);
-
-    matrixFile.result?.share(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final l10n = L10n.of(context);
+    final origin = sharePositionOrigin(context);
+    final attempt = _downloadAttempt('share');
+    final file = await _getFileFor(context, attempt);
+    if (file == null) return;
+    attempt.stage('dialog');
+    attempt.complete(await file.shareWith(messenger, l10n, origin));
   }
 
   /// Стабильный уникальный сегмент пути под вложение в temp-каталоге.
@@ -871,29 +972,21 @@ extension LocalizedBody on Event {
       saveFile(context);
       return;
     }
-    final matrixFile = await _getFile(context);
-    final file = matrixFile.result;
+    final messenger = ScaffoldMessenger.of(context);
+    final l10n = L10n.of(context);
+    final attempt = _downloadAttempt('open');
+    final file = await _getFileFor(context, attempt);
     if (file == null) return;
-    final tmpDir = await getTemporaryDirectory();
-    final fileName = Platform.isIOS
-        ? sanitizeFilenameForIOS(file.name)
-        : file.name;
-    // basename отрезает любой path-traversal из имени, пришедшего от отправителя
-    // (`../../foo` или абсолютный путь иначе вывели бы запись за пределы temp).
-    final safeName = p.basename(fileName);
-    final dir = Directory(
-      p.join(tmpDir.path, 'attachments', _attachmentTmpKey),
+    attempt.complete(
+      await openDownloadedFile(
+        file,
+        _attachmentTmpKey,
+        onStage: attempt.stage,
+        onError: () => messenger.showSnackBar(
+          SnackBar(content: Text(l10n.couldNotOpenFile)),
+        ),
+      ),
     );
-    await dir.create(recursive: true);
-    final tmpFile = File(p.join(dir.path, safeName));
-    await tmpFile.writeAsBytes(file.bytes);
-    if (Platform.isMacOS) {
-      // open_app_file uses `sh -c 'open <path>'` which breaks on special chars.
-      // Process.run passes the path as a direct argument — no shell involved.
-      await Process.run('open', [tmpFile.path]);
-    } else {
-      await OpenAppFile.open(tmpFile.path);
-    }
   }
 
   bool get isAttachmentSmallEnough {

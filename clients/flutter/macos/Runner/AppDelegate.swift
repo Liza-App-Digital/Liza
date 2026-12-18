@@ -292,9 +292,10 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
 
       mutableContent.sound = UNNotificationSound(named: UNNotificationSoundName("liza_ding.aiff"))
 
-      mutableContent.badge = PrimaryBadgeSnapshot.forAlert(
-        owner: userInfo["client_name"] as? String, defaults: UserDefaults(suiteName: lizaAppGroup())
-      )
+      // Делегат зовётся только у активного приложения — число в Dock пишет
+      // живой Dart (`AppBadge.refreshFrom`). Нативный пол здесь ставил «1» поверх
+      // уже записанного нуля, когда пуш приходил по прочитанному (LABA-3009).
+      mutableContent.badge = nil
 
       // userInfo во Flutter здесь НЕ передаём: `application(_:didReceiveRemoteNotification:)`
       // получает тот же пуш на приходе всегда, а этот делегат — только у активного
@@ -331,7 +332,7 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
       }
     } else {
       // Локальные уведомления (созданы Flutter) — показываем как есть.
-      completionHandler([.banner, .sound, .badge, .list])
+      completionHandler([.banner, .sound, .list])
     }
   }
 
@@ -375,7 +376,7 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
           return
         }
         completionHandler(
-          pushAheadOfSync ? [.banner, .sound, .list, .badge] : [.sound, .list, .badge]
+          pushAheadOfSync ? [.banner, .sound, .list] : [.sound, .list]
         )
         MacApnsPushPlugin.journal(
           stage: "native",
@@ -405,7 +406,7 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
               error.localizedDescription
             )
             // Replacement не встал — показываем оригинал, чтобы не потерять баннер.
-            completionHandler([.banner, .sound, .list, .badge])
+            completionHandler([.banner, .sound, .list])
             MacApnsPushPlugin.journal(
               stage: "native", reason: "addFailed",
               eventId: userInfo["event_id"] as? String

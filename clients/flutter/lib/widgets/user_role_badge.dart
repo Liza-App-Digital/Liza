@@ -16,6 +16,7 @@ class UserRoleBadge extends StatelessWidget {
   final RoleView? _explicitRole;
   final double fontSize;
   final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? margin;
 
   /// Коды ролей, для которых плашку НЕ рисуем в этом месте, даже если роль есть в
   /// каталоге. Фильтр по стабильному `role.code` (не по подписи — она приходит с
@@ -28,6 +29,7 @@ class UserRoleBadge extends StatelessWidget {
     required String this.userId,
     this.fontSize = 10,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    this.margin,
     this.hideRoleCodes = const <String>{},
     super.key,
   }) : _explicitRole = null;
@@ -39,10 +41,11 @@ class UserRoleBadge extends StatelessWidget {
     required RoleView? role,
     this.fontSize = 10,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    this.margin,
     this.hideRoleCodes = const <String>{},
     super.key,
-  })  : userId = null,
-        _explicitRole = role;
+  }) : userId = null,
+       _explicitRole = role;
 
   /// Дефолт фона если в каталоге не задан цвет. Совпадает с зелёным,
   /// которым раньше отрисовывалась захардкоженная роль `ai`.
@@ -62,14 +65,30 @@ class UserRoleBadge extends StatelessWidget {
 
   Widget _render(BuildContext context, RoleView? role) {
     if (role == null) return const SizedBox.shrink();
-    // Точечное скрытие плашки в конкретном месте (напр. служебные admin/moderator
-    // в результатах поиска людей). Фильтр по стабильному коду роли, не по подписи.
-    if (hideRoleCodes.contains(role.code)) return const SizedBox.shrink();
-    // Дефолтная роль "user" (Пользователь) есть у всех зарегистрированных
-    // аккаунтов: она нужна как поведенческий маркер (гейтинг UI по
-    // currentUserRole), но НЕ должна показываться тегом - иначе у любого
-    // юзера в списке чатов висит зелёный лейбл "Пользователь".
-    if (role.code == UserRoleService.userRole) return const SizedBox.shrink();
+    final developer =
+        role.hasRole(UserRoleService.developerRole) &&
+        !hideRoleCodes.contains(UserRoleService.developerRole);
+    final showBadge =
+        role.code != UserRoleService.userRole &&
+        role.code != UserRoleService.developerRole &&
+        !hideRoleCodes.contains(role.code);
+    if (!showBadge && !developer) return const SizedBox.shrink();
+    final mark = developer
+        ? Text(
+            L10n.of(context).developerMarkLetter,
+            semanticsLabel: L10n.of(context).developerRoleLabel,
+            style: TextStyle(
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? Colors.red.shade300
+                  : Colors.red.shade800,
+              fontSize: fontSize + 2,
+              fontWeight: FontWeight.bold,
+            ),
+          )
+        : null;
+    if (!showBadge) {
+      return Padding(padding: margin ?? EdgeInsets.zero, child: mark);
+    }
     // Роль `ai` навешивается сервером на ВСЕ бот-аккаунты (liza —
     // настоящий ИИ; боты BotFather, служба поддержки @support, вручную помеченные
     // люди — не ИИ). Каталог отдаёт для роли `ai` label «ИИ» независимо от того,
@@ -80,11 +99,13 @@ class UserRoleBadge extends StatelessWidget {
     //     продуктовое решение: показывать его как обычного бота.
     // Роль `ai` при этом не снимается — она гейтит поведение (нативные
     // кнопки/карточки через isAiUser). (Поглощает прежний _isSupportServiceBot.)
-    final isNonAiBot = role.code == UserRoleService.aiRole &&
+    final isNonAiBot =
+        role.code == UserRoleService.aiRole &&
         userId != null &&
         !UserRoleService.isRealAiLocalpart(userId!);
     final bg = role.color ?? _defaultBg;
-    return Container(
+    final badge = Container(
+      margin: margin,
       padding: padding,
       decoration: BoxDecoration(
         color: bg,
@@ -98,6 +119,12 @@ class UserRoleBadge extends StatelessWidget {
           color: _contrastForeground(bg),
         ),
       ),
+    );
+    if (mark == null) return badge;
+    return Wrap(
+      spacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [badge, mark],
     );
   }
 

@@ -209,6 +209,30 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
         )
 
     @cached()
+    async def has_direct_invite_in_room(self, room_id: str) -> bool:
+        """Прямое приглашение сохраняет признак лички после вступления."""
+
+        def get_invite_ids(txn: LoggingTransaction) -> list[str]:
+            txn.execute(
+                """
+                SELECT events.event_id
+                FROM events
+                INNER JOIN room_memberships USING (event_id)
+                WHERE events.room_id = ? AND events.type = ? AND membership = ?
+                """,
+                (room_id, EventTypes.Member, Membership.INVITE),
+            )
+            return [event_id for (event_id,) in txn]
+
+        invite_ids = await self.db_pool.runInteraction(
+            "has_direct_invite_in_room", get_invite_ids
+        )
+        invitations = await self.get_events(invite_ids)
+        return any(
+            event.content.get("is_direct") is True for event in invitations.values()
+        )
+
+    @cached()
     def get_user_in_room_with_profile(self, room_id: str, user_id: str) -> ProfileInfo:
         raise NotImplementedError()
 

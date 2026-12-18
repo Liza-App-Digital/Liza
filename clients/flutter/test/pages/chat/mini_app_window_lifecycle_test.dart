@@ -9,38 +9,49 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_window.dart';
 import '../../utils/test_client.dart';
+import 'tg_widget/tg_widget_test_support.dart';
 
 void main() {
   const channels = MethodChannel('mixin.one/desktop_multi_window/channels');
   const desktop = MethodChannel('mixin.one/desktop_multi_window');
   const native = MethodChannel('liza/miniapp_window');
   final manager = MiniAppManager.instance;
-  testWidgets(
-    'AC62 left resize indicator centered without pointer interception',
-    (tester) async {
-      // AC:RL-miniapp-detached-window/62
-      final harness = _GeometryWindowHarness(tester);
-      addTearDown(harness.dispose);
-      await harness.mount(_geometryConfig());
-      final grip = find.byKey(
-        const ValueKey('miniapp-window-resize-indicator'),
-      );
-      expect(grip, findsOneWidget);
-      final rect = tester.getRect(grip);
-      expect(rect.size, const Size(4, 40));
-      expect(rect.left, 0);
-      expect(
-        rect.center.dy,
-        tester.view.physicalSize.height / tester.view.devicePixelRatio / 2,
-      );
-      final ignored = find.ancestor(
-        of: grip,
-        matching: find.byType(IgnorePointer),
-      );
-      expect(tester.widget<IgnorePointer>(ignored.first).ignoring, isTrue);
-    },
-  );
-  // AC:RL-widget-expanded-window/11 — шапка окна: «Прикрепить к Лизе» есть у
+  for (final kind in MiniAppKind.values) {
+    testWidgets(
+      'AC62 left resize indicator centered without pointer interception (${kind.name})',
+      (tester) async {
+        // AC:RL-miniapp-detached-window/62
+        if (kind == MiniAppKind.widget) {
+          FakeEngines.install();
+          addTearDown(FakeEngines.uninstall);
+        }
+        final harness = _GeometryWindowHarness(tester);
+        addTearDown(harness.dispose);
+        await harness.mount(_geometryConfig(kind: kind));
+        final grip = find.byKey(
+          const ValueKey('miniapp-window-resize-indicator'),
+        );
+        expect(grip, findsOneWidget);
+        final rect = tester.getRect(grip);
+        expect(rect.size, const Size(4, 40));
+        expect(rect.left, 0);
+        expect(
+          rect.center.dy,
+          tester.view.physicalSize.height / tester.view.devicePixelRatio / 2,
+        );
+        final ignored = find.ancestor(
+          of: grip,
+          matching: find.byType(IgnorePointer),
+        );
+        expect(tester.widget<IgnorePointer>(ignored.first).ignoring, isTrue);
+
+        // В развёрнутом окне индикатор ресайза скрывается для любого вида.
+        await harness.toggleMaximize(tester, maximized: true);
+        expect(grip, findsNothing);
+      },
+    );
+  }
+  // AC:RL-widget-expanded-window/10 — шапка окна: «Прикрепить к Лизе» есть у
   // mini App и у живого виджета, у статичной страницы её нет.
   for (final kind in MiniAppKind.values) {
     testWidgets('шапка окна: прикрепление для ${kind.name}', (tester) async {
@@ -52,25 +63,55 @@ void main() {
         attach,
         kind == MiniAppKind.html ? findsNothing : findsOneWidget,
       );
-      if (kind == MiniAppKind.widget) {
-        // Содержимое живёт в отдельном движке: документ просит у главного окна.
-        expect(
-          find.byKey(const ValueKey('tg-widget-window-note')),
-          findsOneWidget,
-        );
-      }
     });
   }
 
+  test('конфиг окна виджета не несёт документ', () {
+    // AC:RL-widget-expanded-window/16
+    final config = _geometryConfig(kind: MiniAppKind.widget);
+    final encoded = jsonEncode(config.toJson());
+    expect(config.kind, MiniAppKind.widget);
+    expect(MiniAppWindowConfig.fromJson(config.toJson()).kind, MiniAppKind.widget);
+    expect(encoded.length, lessThan(2048));
+    expect(encoded, isNot(contains('liza-more')));
+    expect(encoded, isNot(contains('<div')));
+  });
+
+  testWidgets('widgetSend из главного окна доходит до движка виджета', (
+    tester,
+  ) async {
+    // AC:RL-widget-expanded-window/15
+    FakeEngines.install();
+    addTearDown(FakeEngines.uninstall);
+    final harness = _GeometryWindowHarness(tester);
+    addTearDown(harness.dispose);
+    await harness.mount(_geometryConfig(kind: MiniAppKind.widget));
+    // Первая попытка документа может обогнать регистрацию канала — вид даёт
+    // ретрай 100 мс, канал поднимается следующим кадром.
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(FakeEngines.live, hasLength(1));
+
+    await harness.widgetSend(tester, '{"t":"theme"}');
+    expect(FakeEngines.live.single.sent.last, {'t': 'theme'});
+  });
+
   for (final account in ['@alice:example.invalid', '', null]) {
-    for (final kind in [MiniAppKind.miniApp, MiniAppKind.html]) {
+    for (final kind in MiniAppKind.values) {
       testWidgets('geometry present: $account/${kind.name}', (tester) async {
+        if (kind == MiniAppKind.widget) {
+          FakeEngines.install();
+          addTearDown(FakeEngines.uninstall);
+        }
         final harness = _GeometryWindowHarness(tester);
         addTearDown(harness.dispose);
         await harness.mount(_geometryConfig(account: account, kind: kind));
         final present = harness.calls.singleWhere((c) => c.method == 'present');
         // AC:RL-miniapp-detached-window/56 — native получает реальный account
-        // и kind, включая отсутствие аккаунта и HTML без mini App preference.
+        // и kind (miniApp/widget/html), включая отсутствие аккаунта.
         expect(present.arguments, containsPair('accountUserId', account));
         expect(present.arguments, containsPair('kind', kind.name));
         expect(
@@ -87,6 +128,8 @@ void main() {
   }
 
   testWidgets('geometry navigate atomically replaces context', (tester) async {
+    FakeEngines.install();
+    addTearDown(FakeEngines.uninstall);
     final harness = _GeometryWindowHarness(tester);
     addTearDown(harness.dispose);
     await harness.mount(_geometryConfig());
@@ -98,10 +141,15 @@ void main() {
       _geometryConfig(account: '@bob:example.invalid', content: '2'),
       _geometryConfig(
         account: '@bob:example.invalid',
-        kind: MiniAppKind.html,
+        kind: MiniAppKind.widget,
         content: '3',
       ),
-      _geometryConfig(account: null, kind: MiniAppKind.html, content: '4'),
+      _geometryConfig(
+        account: '@bob:example.invalid',
+        kind: MiniAppKind.html,
+        content: '4',
+      ),
+      _geometryConfig(account: null, kind: MiniAppKind.html, content: '5'),
     ];
     for (final (index, config) in replacements.indexed) {
       harness.calls.clear();
@@ -393,10 +441,12 @@ class _GeometryWindowHarness {
     'mixin.one/desktop_multi_window/channels',
   );
   static const _native = MethodChannel('liza/miniapp_window');
+  static const _desktop = MethodChannel('mixin.one/desktop_multi_window');
   static const _id = 'geometry-child';
   final WidgetTester tester;
   final calls = <MethodCall>[];
   final ready = Completer<bool>();
+  bool _maximized = false;
 
   _GeometryWindowHarness(this.tester, {bool holdReady = false}) {
     if (!holdReady) ready.complete(true);
@@ -409,11 +459,23 @@ class _GeometryWindowHarness {
           args['method'] == 'fetchPageDocument') {
         throw PlatformException(code: 'DOCUMENT_NOT_NEEDED');
       }
+      if (args['method'] == 'widgetDocument') {
+        return '<div>Кратко</div><div class="liza-more">Подробности</div>';
+      }
       return null;
     });
     messenger.setMockMethodCallHandler(_native, (call) async {
-      if (call.method == 'visibility') return <String, Object?>{};
+      if (call.method == 'visibility') return <String, Object?>{'maximized': _maximized};
+      if (call.method == 'toggleMaximize') return _maximized;
       calls.add(call);
+      return null;
+    });
+    // Регистрация window-канала: плагин спрашивает у раннера, какое это окно.
+    messenger.setMockMethodCallHandler(_desktop, (call) async {
+      if (call.method == 'getWindowDefinition') {
+        return {'windowId': _id, 'windowArgument': ''};
+      }
+      if (call.method == 'getAllWindows') return <Object?>[];
       return null;
     });
   }
@@ -454,6 +516,58 @@ class _GeometryWindowHarness {
     await tester.pump();
   }
 
+  Future<void> widgetSend(WidgetTester tester, String json) async {
+    final response = Completer<Object?>();
+    tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      _channels.name,
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('methodCall', {
+          'channel': 'mixin.one/window_controller/$_id',
+          'method': 'widgetSend',
+          'arguments': json,
+        }),
+      ),
+      (data) {
+        try {
+          response.complete(const StandardMethodCodec().decodeEnvelope(data!));
+        } catch (e, st) {
+          response.completeError(e, st);
+        }
+      },
+    );
+    await tester.pump();
+    await response.future;
+    await tester.pump();
+  }
+
+  Future<void> toggleMaximize(
+    WidgetTester tester, {
+    required bool maximized,
+  }) async {
+    _maximized = maximized;
+    final response = Completer<Object?>();
+    tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      _channels.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('methodCall', {
+          'channel': 'mixin.one/window_controller/$_id',
+          'method': 'toggleMaximize',
+          'arguments': null,
+        }),
+      ),
+      (data) {
+        try {
+          response.complete(const StandardMethodCodec().decodeEnvelope(data!));
+        } catch (e, st) {
+          response.completeError(e, st);
+        }
+      },
+    );
+    await tester.pump();
+    await response.future;
+    await tester.pump();
+  }
+
   Future<void> dispose() async {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
@@ -463,6 +577,10 @@ class _GeometryWindowHarness {
     );
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       _native,
+      null,
+    );
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _desktop,
       null,
     );
   }

@@ -17,8 +17,8 @@ int _viewSeq = 0;
 /// Реестр фабрик платформенных видов вечный: фабрика держит только этот
 /// контейнер, а iframe и State из него убираются в dispose.
 class _IframeSlot {
-  web.HTMLIFrameElement? iframe;
-  _IframeSlot(this.iframe);
+  web.HTMLElement? root;
+  _IframeSlot(this.root);
 }
 
 /// Web: `<iframe sandbox="allow-scripts" srcdoc>` — непрозрачный origin, без
@@ -37,11 +37,14 @@ class _WebTgWidgetEngine extends StatefulWidget {
 class _WebTgWidgetEngineState extends State<_WebTgWidgetEngine>
     implements TgWidgetEngineHandle {
   late final String _viewType = 'liza-tg-widget-${_viewSeq++}';
+  late final web.HTMLDivElement _container;
   late final web.HTMLIFrameElement _iframe;
+  late final web.HTMLButtonElement _expandOverlay;
   late final _IframeSlot _slot;
   JSFunction? _listener;
   JSFunction? _loadListener;
   JSFunction? _blurListener;
+  JSFunction? _expandClickListener;
   Timer? _refocus;
   int _loads = 0;
   bool _firstMessage = false;
@@ -55,6 +58,12 @@ class _WebTgWidgetEngineState extends State<_WebTgWidgetEngine>
   @override
   void initState() {
     super.initState();
+    _container = web.document.createElement('div') as web.HTMLDivElement
+      ..style.position = 'relative'
+      ..style.width = '100%'
+      ..style.height = '100%'
+      ..style.overflow = 'hidden'
+      ..style.background = 'transparent';
     _iframe = web.document.createElement('iframe') as web.HTMLIFrameElement
       ..setAttribute('sandbox', 'allow-scripts')
       ..setAttribute('referrerpolicy', 'no-referrer')
@@ -62,9 +71,44 @@ class _WebTgWidgetEngineState extends State<_WebTgWidgetEngine>
       ..style.border = 'none'
       ..style.width = '100%'
       ..style.height = '100%'
+      ..style.display = 'block'
       ..style.background = 'transparent';
+    if (!widget.config.interactive) {
+      _iframe.style.pointerEvents = 'none';
+    }
     _iframe.srcdoc = widget.config.document.toJS;
-    _slot = _IframeSlot(_iframe);
+    _container.append(_iframe);
+
+    // Прозрачная DOM-кнопка поверх iframe в правом верхнем углу: в Flutter Web
+    // интерактивный iframe перехватывает pointer events у наложенного Flutter Stack.
+    _expandOverlay =
+        web.document.createElement('button') as web.HTMLButtonElement
+          ..setAttribute('type', 'button')
+          ..setAttribute('aria-label', 'Развернуть')
+          ..style.position = 'absolute'
+          ..style.top = '4px'
+          ..style.right = '4px'
+          ..style.width = '32px'
+          ..style.height = '32px'
+          ..style.padding = '0'
+          ..style.margin = '0'
+          ..style.border = 'none'
+          ..style.borderRadius = '999px'
+          ..style.background = 'transparent'
+          ..style.cursor = 'pointer'
+          ..style.zIndex = '20'
+          ..style.display = _shouldShowOverlay ? 'block' : 'none';
+    void onExpandClick(web.Event e) {
+      e.preventDefault();
+      e.stopPropagation();
+      widget.config.onExpandRequested?.call();
+    }
+
+    _expandClickListener = onExpandClick.toJS;
+    _expandOverlay.addEventListener('click', _expandClickListener);
+    _container.append(_expandOverlay);
+
+    _slot = _IframeSlot(_container);
 
     void onMessage(web.MessageEvent event) {
       if (!mounted || _loads > 1) return;
@@ -118,13 +162,24 @@ class _WebTgWidgetEngineState extends State<_WebTgWidgetEngine>
     final slot = _slot;
     ui_web.platformViewRegistry.registerViewFactory(
       _viewType,
-      (int _) => slot.iframe ?? web.document.createElement('div'),
+      (int _) => slot.root ?? web.document.createElement('div'),
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _stage(TgWidgetEngineStage.created);
       widget.config.onCreated(this);
     });
+  }
+
+  bool get _shouldShowOverlay =>
+      widget.config.interactive &&
+      widget.config.showWebExpandOverlay &&
+      widget.config.onExpandRequested != null;
+
+  @override
+  void didUpdateWidget(_WebTgWidgetEngine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _expandOverlay.style.display = _shouldShowOverlay ? 'block' : 'none';
   }
 
   @override
@@ -136,9 +191,15 @@ class _WebTgWidgetEngineState extends State<_WebTgWidgetEngine>
     if (blur != null) web.window.removeEventListener('blur', blur);
     final load = _loadListener;
     if (load != null) _iframe.removeEventListener('load', load);
+    final expandClick = _expandClickListener;
+    if (expandClick != null) {
+      _expandOverlay.removeEventListener('click', expandClick);
+    }
+    _expandOverlay.remove();
     _iframe.srcdoc = ''.toJS;
     _iframe.remove();
-    _slot.iframe = null;
+    _container.remove();
+    _slot.root = null;
     super.dispose();
   }
 

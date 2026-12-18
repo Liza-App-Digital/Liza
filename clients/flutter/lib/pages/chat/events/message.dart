@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'package:liza/utils/news_poll.dart';
@@ -12,11 +13,15 @@ import 'package:swipe_to_action/swipe_to_action.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/history_import/history_import_author_builder.dart';
+import 'package:liza/pages/history_import/history_import_badge.dart';
 import 'package:liza/utils/channel_discussion.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/message_link.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/matrix_sdk_extensions/late_decryption.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/room_status_extension.dart';
@@ -27,13 +32,16 @@ import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/member_actions_popup_menu_button.dart';
 import 'package:liza/widgets/read_version_witness.dart';
 import 'package:liza/widgets/user_role_badge.dart';
+import 'package:liza/widgets/member_room_role.dart';
 import '../../../config/app_config.dart';
 import 'channel_post_comments.dart';
 import 'gallery.dart';
+import 'linkified_span.dart';
 import 'message_bubble_row.dart';
 import 'message_content.dart';
 import 'message_reactions.dart';
 import 'message_time.dart';
+import 'send_waiting_status.dart';
 import 'forwarded_content.dart';
 import 'reply_content.dart';
 import 'bubble_under_row.dart';
@@ -102,6 +110,7 @@ class Message extends StatelessWidget {
   final List<Color> colors;
   final void Function()? onExpand;
   final bool isCollapsed;
+  final bool readOnly;
 
   /// originServerTs, до которого дочитал хотя бы один другой участник
   /// (Room.readUpToTs). Управляет галочками done/done_all своих сообщений.
@@ -157,6 +166,7 @@ class Message extends StatelessWidget {
     this.onExpand,
     required this.enterThread,
     this.isCollapsed = false,
+    this.readOnly = false,
     this.readUpToTs = 0,
     this.seenByUsers = const [],
     this.discussionEvents = const [],
@@ -165,7 +175,11 @@ class Message extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => event.historyImport == null
+      ? _buildMessage(context)
+      : HistoryImportAuthorBuilder(event: event, builder: _buildMessage);
+
+  Widget _buildMessage(BuildContext context) {
     final theme = Theme.of(context);
 
     if (!{
@@ -187,13 +201,26 @@ class Message extends StatelessWidget {
     }
 
     final client = Matrix.of(context).client;
+    final history = event.historyImport;
+    final historyAuthor = event.historyAuthorLabel;
+    final authorOutsideGroup = history?.author?.isJoined(event.room) == false;
+    final displayAuthorId = event.displayAuthorId;
+    bool sameHistoryAttribution(Event other) {
+      final otherHistory = other.historyImport;
+      return otherHistory?.operationId == history?.operationId &&
+          (history?.author != null ||
+              otherHistory?.authorName == history?.authorName) &&
+          otherHistory?.isMarker != true;
+    }
+
     // Флаг ТОЛЬКО для отрисовки: выравнивание, цвет пузыря, углы, галочки.
     // Лента канала выглядит одинаково для всех, как в Liza: пост админа
     // рисуется как чужой — слева, единым цветом, без индикаторов доставки,
     // иначе автор видит свою же ленту зеркальной относительно подписчиков.
     // Права (правка/удаление/жалоба) считаются отдельно в chat.dart прямо от
     // event.senderId — эта подмена их не затрагивает.
-    final ownMessage = event.senderId == client.userID && !isChannelPost(event);
+    final ownMessage =
+        displayAuthorId == client.userID && !isChannelPost(event);
     final alignment = ownMessage ? Alignment.topRight : Alignment.topLeft;
 
     var color = theme.colorScheme.surfaceContainerHigh;
@@ -208,7 +235,8 @@ class Message extends StatelessWidget {
           EventTypes.Sticker,
           EventTypes.Encrypted,
         }.contains(nextEvent!.type) &&
-        nextEvent!.senderId == event.senderId &&
+        nextEvent!.displayAuthorId == displayAuthorId &&
+        sameHistoryAttribution(nextEvent!) &&
         !displayTime;
 
     final previousEventSameSender =
@@ -218,7 +246,8 @@ class Message extends StatelessWidget {
           EventTypes.Sticker,
           EventTypes.Encrypted,
         }.contains(previousEvent!.type) &&
-        previousEvent!.senderId == event.senderId &&
+        previousEvent!.displayAuthorId == displayAuthorId &&
+        sameHistoryAttribution(previousEvent!) &&
         previousEvent!.originServerTs.sameEnvironment(event.originServerTs);
 
     final textColor = ownMessage
@@ -265,8 +294,20 @@ class Message extends StatelessWidget {
     final mediaCaption = isMediaMessage && displayEvent.galleryId == null
         ? displayEvent.fileDescription
         : null;
+    final hasBubbleChrome =
+        event.inReplyToEventId(includingFallback: false) != null ||
+        (_isForwarded(event) && _relayName(event) == null) ||
+        history?.fallbackReply == true;
+    final isFramelessTgWidget =
+        tgWidget != null && !tgWidget.hasCaption && !hasBubbleChrome;
+    final isFramelessFluidPageV2 =
+        isFluidPageEvent(event) &&
+        FluidPageV2Block.fromEvent(event)?.hasPreview == true &&
+        !hasBubbleChrome;
     final noBubble =
         isMediaMessage ||
+        isFramelessTgWidget ||
+        isFramelessFluidPageV2 ||
         // Карточка-выбор и список mini App рисуют свой плоский Liza-стиль
         // (полупрозрачный пузырь/панель) — сплошной пузырь чата им не нужен,
         // иначе получается двойной непрозрачный блок.
@@ -277,6 +318,20 @@ class Message extends StatelessWidget {
             displayEvent.onlyEmotes &&
             displayEvent.numberEmotes > 0 &&
             displayEvent.numberEmotes <= 3);
+
+    final historyBubbleNote = history?.fallbackReply == true
+        ? Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: SelectionContainer.disabled(
+              child: Text(
+                L10n.of(context).historyImportFallbackReply,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: noBubble ? theme.colorScheme.onSurface : textColor,
+                ),
+              ),
+            ),
+          )
+        : null;
 
     if (ownMessage) {
       color = displayEvent.status.isError
@@ -364,26 +419,37 @@ class Message extends StatelessWidget {
     // остальных. Пересчёт и на конец серии отправки (`seriesChanges`): статус
     // событий в этот момент не меняется, лента сама не перерисуется.
     final albumId = ownMessage ? event.galleryId : null;
-    Widget footerTime({required bool overlay, GallerySendSummary? album}) =>
-        MessageTime(
-          time: messageTime,
-          color: textColor.withAlpha(160),
-          overlay: overlay,
-          showStatus: ownMessage,
-          isError: album != null
-              ? album.state == GallerySendState.error
-              : event.status == EventStatus.error,
-          isSendingFile: album == null && event.fileSendingStatus != null,
-          isSending: album != null
-              ? album.state == GallerySendState.sending
-              : event.status.isSending,
-          isRead: isRead,
-          isDraft: isBotDraft(event, displayEvent),
-        );
+    Widget footerTime({
+      required bool overlay,
+      GallerySendSummary? album,
+      bool waiting = false,
+    }) => MessageTime(
+      time: messageTime,
+      color: textColor.withAlpha(160),
+      overlay: overlay,
+      showStatus: ownMessage,
+      isError: album != null
+          ? album.state == GallerySendState.error
+          : event.status == EventStatus.error,
+      isSendingFile: album == null && event.fileSendingStatus != null,
+      isSending: album != null
+          ? album.state == GallerySendState.sending
+          : event.status.isSending,
+      isRead: isRead,
+      isDraft: isBotDraft(event, displayEvent),
+      waitingForNetwork: waiting,
+      onWaitingTap: () => restartWaitingSend(event),
+    );
     Widget messageFooter({required bool overlay}) =>
         SelectionContainer.disabled(
           child: albumId == null
-              ? footerTime(overlay: overlay)
+              ? ownMessage && event.status.isSending
+                    ? SendWaitingBuilder(
+                        event: event,
+                        builder: (context, waiting) =>
+                            footerTime(overlay: overlay, waiting: waiting),
+                      )
+                    : footerTime(overlay: overlay)
               : ValueListenableBuilder<int>(
                   valueListenable: UploadProgressTracker.instance.seriesChanges,
                   builder: (context, _, _) {
@@ -661,7 +727,7 @@ class Message extends StatelessWidget {
     // реакции и просмотры живут ВНУТРИ пузыря (ChannelPostFooter), поэтому
     // снаружи их не дублируем.
     final underReactions = !isChannelPost(event) && showReceiptsRow
-        ? MessageReactions(event, timeline)
+        ? MessageReactions(event, timeline, interactive: !readOnly)
         : null;
     final underReceipts = seenByUsers.isNotEmpty && showSeenSlot
         ? SeenByAvatars(receipts: seenByUsers)
@@ -674,14 +740,16 @@ class Message extends StatelessWidget {
 
     final enterThread = this.enterThread;
 
-    return Center(
+    final row = Center(
       child: Swipeable(
         key: ValueKey(event.eventId),
         background: const Padding(
           padding: EdgeInsets.symmetric(horizontal: 12.0),
           child: Center(child: Icon(Icons.check_outlined)),
         ),
-        direction: AppSettings.swipeRightToLeftToReply.value
+        direction: readOnly
+            ? SwipeDirection.none
+            : AppSettings.swipeRightToLeftToReply.value
             ? SwipeDirection.endToStart
             : SwipeDirection.startToEnd,
         onSwipe: (_) => onSwipe(),
@@ -809,8 +877,10 @@ class Message extends StatelessWidget {
                                               MatrixLocals(L10n.of(context)),
                                             ),
                                       )
+                                    : historyAuthor != null
+                                    ? Avatar(name: historyAuthor)
                                     : FutureBuilder<User?>(
-                                        future: event.fetchSenderUser(),
+                                        future: event.fetchDisplayAuthor(),
                                         builder: (context, snapshot) {
                                           // Релей «Входящие»: сообщение клиента бот
                                           // постит от своего имени, но с атрибуцией в
@@ -826,16 +896,18 @@ class Message extends StatelessWidget {
                                           }
                                           final user =
                                               snapshot.data ??
-                                              event.senderFromMemoryOrFallback;
+                                              event.displayAuthorFromMemory;
                                           return Avatar(
                                             mxContent: user.avatarUrl,
                                             name: user.calcDisplayname(),
-                                            onTap: () =>
-                                                showMemberActionsPopupMenu(
-                                                  context: context,
-                                                  user: user,
-                                                  onMention: onMention,
-                                                ),
+                                            onTap: readOnly
+                                                ? null
+                                                : () =>
+                                                      showMemberActionsPopupMenu(
+                                                        context: context,
+                                                        user: user,
+                                                        onMention: onMention,
+                                                      ),
                                             presenceUserId: user.stateKey,
                                             presenceBackgroundColor:
                                                 wallpaperMode
@@ -849,7 +921,8 @@ class Message extends StatelessWidget {
                                       ),
                                 header:
                                     (nextEventSameSender &&
-                                        !isChannelPost(event))
+                                        !isChannelPost(event) &&
+                                        historyAuthor == null)
                                     ? null
                                     : Padding(
                                         padding: const EdgeInsets.only(
@@ -871,11 +944,18 @@ class Message extends StatelessWidget {
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                               )
+                                            : historyAuthor != null
+                                            ? HistoryImportAuthorLabel(
+                                                name: historyAuthor,
+                                                outsideGroup:
+                                                    authorOutsideGroup,
+                                              )
                                             : ownMessage ||
                                                   event.room.isDirectChat
                                             ? const SizedBox(height: 12)
                                             : FutureBuilder<User?>(
-                                                future: event.fetchSenderUser(),
+                                                future: event
+                                                    .fetchDisplayAuthor(),
                                                 builder: (context, snapshot) {
                                                   // Релей «Входящие»: заголовок —
                                                   // имя КЛИЕНТА (из com.liza.relay), а
@@ -890,7 +970,7 @@ class Message extends StatelessWidget {
                                                       snapshot.data
                                                           ?.calcDisplayname() ??
                                                       event
-                                                          .senderFromMemoryOrFallback
+                                                          .displayAuthorFromMemory
                                                           .calcDisplayname();
                                                   final colorKey =
                                                       _relayCustomer(event) ??
@@ -943,13 +1023,25 @@ class Message extends StatelessWidget {
                                                         if (relayName == null)
                                                           UserRoleBadge(
                                                             userId:
-                                                                event.senderId,
+                                                                displayAuthorId,
+                                                            hideRoleCodes:
+                                                                const {
+                                                                  'admin',
+                                                                  'moderator',
+                                                                },
                                                             fontSize: 9,
                                                             padding:
                                                                 const EdgeInsets.symmetric(
                                                                   horizontal: 4,
                                                                   vertical: 1,
                                                                 ),
+                                                          ),
+                                                        if (relayName == null &&
+                                                            !authorOutsideGroup)
+                                                          MemberRoomRole(
+                                                            room: event.room,
+                                                            userId:
+                                                                displayAuthorId,
                                                           ),
                                                       ],
                                                     ),
@@ -965,7 +1057,7 @@ class Message extends StatelessWidget {
                                     onLongPressStart: longPressSelect
                                         ? null
                                         : (_) => onContextMenu?.call(event),
-                                    onSecondaryTapDown: longPressSelect
+                                    onSecondaryTapUp: longPressSelect
                                         ? null
                                         : (_) => onContextMenu?.call(event),
                                     behavior: HitTestBehavior.opaque,
@@ -1027,22 +1119,29 @@ class Message extends StatelessWidget {
                                                               .borderRadius,
                                                         ),
                                                   ),
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                        maxWidth:
-                                                            LizaThemes
-                                                                .columnWidth *
-                                                            1.5,
-                                                      ),
+                                                  constraints: BoxConstraints(
+                                                    maxWidth:
+                                                        tgWidget != null &&
+                                                            tgWidget.width >
+                                                                LizaThemes
+                                                                        .columnWidth *
+                                                                    1.5
+                                                        ? TgWidgetSize.maxWidth
+                                                        : LizaThemes
+                                                                  .columnWidth *
+                                                              1.5,
+                                                  ),
                                                   child: Column(
                                                     mainAxisSize: .min,
                                                     crossAxisAlignment:
                                                         CrossAxisAlignment
                                                             .start,
                                                     children: <Widget>[
+                                                      if (historyBubbleNote !=
+                                                          null)
+                                                        historyBubbleNote,
                                                       // Плашка «Переслано [от X]»
-                                                      // (LABA-1991) — ПЕРВЫМ ребёнком
-                                                      // общего Column, над ЛЮБОЙ
+                                                      // (LABA-1991) — над ЛЮБОЙ
                                                       // веткой контента (текст/медиа/
                                                       // аудио/файл/канал), поэтому одна
                                                       // точка вставки покрывает все
@@ -1216,7 +1315,7 @@ class Message extends StatelessWidget {
                                       onLongPressStart: longPressSelect
                                           ? null
                                           : (_) => onContextMenu?.call(event),
-                                      onSecondaryTapDown: longPressSelect
+                                      onSecondaryTapUp: longPressSelect
                                           ? null
                                           : (_) => onContextMenu?.call(event),
                                       child: Container(
@@ -1372,6 +1471,20 @@ class Message extends StatelessWidget {
         ),
       ),
     );
+    // Swipeable должен получить одиночный свайп раньше SelectionArea.
+    // Двойной тап и его продолжение остаются у системного выделения.
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android) &&
+        rendersAsText &&
+        onContextMenu != null &&
+        !longPressSelect &&
+        !selected &&
+        !event.room.isContentProtected &&
+        SelectionContainer.maybeOf(context) == null) {
+      return SelectableMessageText(child: row);
+    }
+    return row;
   }
 }
 

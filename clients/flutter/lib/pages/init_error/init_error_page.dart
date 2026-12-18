@@ -1,9 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/app_exit/app_exit_tracker.dart';
 import 'package:liza/utils/app_restart.dart';
 import 'package:liza/utils/client_manager.dart';
+import 'package:liza/utils/keychain_locked.dart';
+import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -21,6 +27,15 @@ class _InitErrorPageState extends State<InitErrorPage>
     with SingleTickerProviderStateMixin {
   static const _maxRetries = 3;
   static const _retryDelay = Duration(seconds: 2);
+
+  bool _exhausted = false;
+  Timer? _lockedTimer;
+  final _lockedSince = DateTime.now();
+
+  /// Заблокированный Keychain (Мак после сна) снимается разблокировкой —
+  /// ждём её без кнопки, но не вечно.
+  static const _lockedRetryEvery = Duration(seconds: 10);
+  static const _lockedGiveUpAfter = Duration(minutes: 30);
 
   late final AnimationController _pulseController;
   late final Animation<double> _pulseAnimation;
@@ -52,9 +67,10 @@ class _InitErrorPageState extends State<InitErrorPage>
         if (!mounted) return;
 
         if (success) {
-          final hasLoggedIn = Matrix.of(context).widget.clients.any(
-            (c) => c.isLogged(),
-          );
+          AppExitTracker.instance?.startupRecovered();
+          final hasLoggedIn = Matrix.of(
+            context,
+          ).widget.clients.any((c) => c.isLogged());
           LizaApp.router.go(hasLoggedIn ? '/rooms' : '/home');
           return;
         }
@@ -65,13 +81,31 @@ class _InitErrorPageState extends State<InitErrorPage>
       }
     }
 
-    // All retries exhausted — hard restart the app.
-    Logs().w('[Recovery] All retries exhausted, restarting app');
-    AppRestart.restart();
+    Logs().w('[Recovery] All retries exhausted');
+    // Android перезапускает Activity сам; на остальных `exit(0)` выглядел как
+    // самопроизвольное закрытие (LABA-3005) — оставляем экран с кнопкой.
+    if (PlatformInfos.isAndroid) {
+      AppRestart.restart();
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _exhausted = true);
+    if (isKeychainLockedError(ClientManager.initializationError) &&
+        DateTime.now().difference(_lockedSince) < _lockedGiveUpAfter) {
+      _lockedTimer = Timer(_lockedRetryEvery, _retryManually);
+    }
+  }
+
+  void _retryManually() {
+    _lockedTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _exhausted = false);
+    _autoRecover();
   }
 
   @override
   void dispose() {
+    _lockedTimer?.cancel();
     _pulseController.dispose();
     super.dispose();
   }
@@ -80,13 +114,23 @@ class _InitErrorPageState extends State<InitErrorPage>
   Widget build(BuildContext context) {
     return Scaffold(
       body: Center(
-        child: ScaleTransition(
-          scale: _pulseAnimation,
-          child: Image.asset(
-            'assets/logo.png',
-            width: 120,
-            height: 120,
-          ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ScaleTransition(
+              scale: _pulseAnimation,
+              child: Image.asset('assets/logo.png', width: 120, height: 120),
+            ),
+            if (_exhausted) ...[
+              const SizedBox(height: 24),
+              Text(L10n.of(context).initAppError, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: _retryManually,
+                child: Text(L10n.of(context).retry),
+              ),
+            ],
+          ],
         ),
       ),
     );

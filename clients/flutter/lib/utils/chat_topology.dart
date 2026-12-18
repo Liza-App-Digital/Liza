@@ -1,6 +1,7 @@
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/miniapp_room.dart' show botsHomeserver;
+import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
 const _legacyStoriesKey = 'com.liza.stories';
@@ -646,6 +647,29 @@ String? pickOwnerSuccessor(Iterable<OwnerSuccessorCandidate> candidates) {
 /// он не отдаёт `com.liza.chat.type`, поэтому иначе канал неотличим от чата.
 const lizaChannelRoomType = 'com.liza.channel';
 
+const ownRoleAccountDataType = 'com.liza.user_role';
+
+/// Своя роль developer — из global account_data, а не из кэша
+/// `UserRoleService`: account_data лежит в БД SDK и видна фоновому
+/// push-изоляту и холодному старту до первого HTTP. Список чатов и иконка
+/// обязаны брать роль из ОДНОГО места, иначе каналы то входят в число на
+/// иконке, то нет (LABA-3009). Нет записи — «не developer» везде одинаково.
+bool ownIsDeveloper(Client client) {
+  final content = client.accountData[ownRoleAccountDataType]?.content;
+  if (content == null) return false;
+  final extras = content['extra_roles'];
+  if (extras is List && extras.contains('developer')) return true;
+  final v2 = content['role_v2'];
+  if (v2 is Map && v2['code'] == 'developer') return true;
+  return content['role'] == 'developer';
+}
+
+/// Каналы и чаты-обсуждения в разработке — видит только роль developer
+/// (RL-channels-developer-only). Скрытие клиентское: подписка и членство на
+/// сервере не меняются.
+bool roomVisibleForRole(Room room, {required bool isDeveloper}) =>
+    isDeveloper || !(room.isChannel || room.isChannelDiscussion);
+
 /// Единый хелпер топологии чата: тип комнаты (`com.liza.*`) и её видимость
 /// в основном списке чатов. Заменяет точечные проверки
 /// `creation_content['com.liza.stories']` по всему клиенту.
@@ -876,6 +900,11 @@ extension LizaChatTopology on Room {
     // он не может обнулить в принципе. Замер 2026-09-09: у одного юзера 8 из
     // 16 notif-комнат замьючены, по флоту таких пользователей 26.
     if (pushRuleState == PushRuleState.dontNotify) return false;
+    // Хвост комнаты — пост Liza News не для этого устройства: строка списка не
+    // светится ярко ни в каком режиме, значит и иконка её не считает. Раньше
+    // гейт жил только внутри `hasUnseenMessages`, и ветка «только упоминания»
+    // его обходила: иконка +1 при бледной строке (LABA-3009, снимок v2).
+    if (hasNewsAudienceHiddenTail) return false;
     // `mentionsOnly` — ЭТО ТО, ЧТО СТАВИТ КНОПКА «Отключить уведомления» в Лизе
     // (`chat_settings_popup_menu.dart` → `setPushRuleState(mentionsOnly)`), и
     // потому это ОСНОВНАЯ форма мьюта, а не редкая: прод 2026-09-09 — 665 правил
@@ -917,7 +946,35 @@ extension LizaChatTopology on Room {
   /// notif_count раздувать бейдж, если квитанция уже покрыла lastEvent.
   bool get countsTowardAppBadge => countsTowardBadgeWith();
 
+  /// Строка комнаты есть во вкладке «Все» списка чатов. Ровно те исключения,
+  /// что делает список (`chat_list.dart`): скрытые топологией, вступленные
+  /// компании-пространства (приглашение в компанию остаётся), каналы и
+  /// обсуждения у не-developer. Иконка обязана считать только такие комнаты —
+  /// иначе «на иконке 2, в списке пусто» (LABA-3009: у пользователя
+  /// непрочитанные события в двух вступленных компаниях давали +2).
+  bool get visibleInChatList =>
+      !isHiddenChat &&
+      !(isSpace && membership == Membership.join) &&
+      roomVisibleForRole(this, isDeveloper: ownIsDeveloper(client));
+
   /// Тот же фильтр для read-only снимка с уже существующим overlay.
   bool countsTowardBadgeWith([bool Function()? unseen]) =>
-      !isHiddenChat && _isUnreadForBadge(unseen);
+      visibleInChatList && _isUnreadForBadge(unseen);
+
+  /// Число в яркой «пилюле» строки списка: то, что комната вносит в иконку,
+  /// выраженное в сообщениях. `null` — комната в иконку не идёт, яркого
+  /// индикатора нет. 0 — яркая точка без числа (приглашение, «отметить
+  /// непрочитанным»). Для «только упоминания» — число упоминаний: обычные
+  /// сообщения такой комнаты в иконку не идут и числом не светятся.
+  /// Граница баннеров и их снятия: молчат только скрытые комнаты (их нельзя
+  /// открыть и прочитать). Компании и каналы чужой роли в число на иконке не
+  /// идут (их строк нет в списке), но уведомления по ним остаются прежними —
+  /// LABA-3009 меняет значок, а не доставку.
+  bool get unreadForBanner => !isHiddenChat && _isUnreadForBadge(null);
+
+  int? get badgeRowCount {
+    if (!countsTowardAppBadge) return null;
+    if (pushRuleState == PushRuleState.mentionsOnly) return highlightCount;
+    return notificationCount;
+  }
 }

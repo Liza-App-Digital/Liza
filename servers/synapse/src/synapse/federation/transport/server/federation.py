@@ -549,7 +549,7 @@ class FederationThirdPartyInviteExchangeServlet(BaseFederationServerServlet):
         query: dict[bytes, list[bytes]],
         room_id: str,
     ) -> tuple[int, JsonDict]:
-        await self.handler.on_exchange_third_party_invite_request(content)
+        await self.handler.on_exchange_third_party_invite_request(room_id, content)
         return 200, {}
 
 
@@ -837,7 +837,12 @@ class FederationMediaDownloadServlet(BaseFederationServerServlet):
         )
         max_timeout_ms = min(max_timeout_ms, MAXIMUM_ALLOWED_MAX_TIMEOUT_MS)
         await self.media_repo.get_local_media(
-            request, media_id, None, max_timeout_ms, federation=True
+            request,
+            media_id,
+            None,
+            max_timeout_ms,
+            federation=True,
+            federation_origin=origin,
         )
 
 

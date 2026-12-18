@@ -13,6 +13,11 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/chat/scheduled_messages.dart';
+import 'package:liza/pages/chat/scheduled_messages_page.dart';
+import 'package:liza/pages/chat/scheduled_media_retry.dart';
+import 'package:liza/utils/scheduled_media.dart';
+import 'package:liza/utils/scheduled_messages.dart';
 import 'package:liza/utils/album_send_series.dart';
 import 'package:liza/utils/animated_gif.dart';
 import 'package:liza/utils/clipboard_paste.dart';
@@ -114,6 +119,7 @@ Map<String, dynamic>? buildAlbumExtra({
 
 class SendFileDialog extends StatefulWidget {
   final Room room;
+  final Event? inReplyTo;
   final List<XFile> files;
   final BuildContext outerContext;
   final String? threadLastEventId, threadRootEventId;
@@ -161,6 +167,7 @@ class SendFileDialog extends StatefulWidget {
   /// пересоздают диалог этим же конструктором — кап действует и на них.
   SendFileDialog({
     required this.room,
+    this.inReplyTo,
     required List<XFile> files,
     required this.outerContext,
     required this.threadLastEventId,
@@ -298,7 +305,7 @@ class SendFileDialogState extends State<SendFileDialog> {
       // До вызова пикера — ни одного `await`: на Web file_picker открывается
       // только в пределах пользовательского жеста.
       final picked = await widget.moreImagesPicker(
-        widget.outerContext,
+        widget.outerContext.mounted ? widget.outerContext : context,
         AppConfig.maxAttachmentsPerSend - widget.files.length,
       );
       if (!mounted) return;
@@ -359,12 +366,15 @@ class SendFileDialogState extends State<SendFileDialog> {
   /// здесь, в одном месте, — иначе пересозданный диалог молча терял бы поле.
   Future<void> _reopen(List<XFile> files) async {
     final caption = _labelTextController.text;
+    // Чат уже сняли — пересоздавать диалог не от чего, оставляем как есть.
+    if (!widget.outerContext.mounted) return;
     Navigator.of(context, rootNavigator: false).pop();
     await showAdaptiveDialog(
       context: widget.outerContext,
       builder: (c) => SendFileDialog(
         files: files,
         room: widget.room,
+        inReplyTo: widget.inReplyTo,
         outerContext: widget.outerContext,
         threadRootEventId: widget.threadRootEventId,
         threadLastEventId: widget.threadLastEventId,
@@ -503,6 +513,159 @@ class SendFileDialogState extends State<SendFileDialog> {
     }
   }
 
+  Future<void> _schedule() async {
+    if (_busy) return;
+    setState(() => _sending = true);
+    final room = widget.room;
+    final messenger = ScaffoldMessenger.of(widget.outerContext);
+    final l10n = L10n.of(context);
+    try {
+      final trigger = await showScheduleMessagePicker(context, room);
+      if (trigger == null || !mounted) return;
+      final split = splitCaption(_labelTextController.text.trim());
+      final ids = [
+        for (final _ in widget.files) ScheduledMessages.newId(),
+        if (split.trailingText != null) ScheduledMessages.newId(),
+      ];
+      final albumIds = isMediaAlbum(widget.files)
+          ? [
+              for (var i = 0; i < albumCountFor(widget.files.length); i++)
+                ScheduledMessages.newId(),
+            ]
+          : null;
+      final uploads = <int, ScheduledMediaUpload>{};
+      final contents = <int, Map<String, dynamic>>{};
+      final queue = ScheduledMessages(room);
+      var accepted = 0;
+      List<XFile>? sources;
+      final saved = await retryScheduledMedia(context, () async {
+        if (isDeletedBotDm(room) || !room.otherPartyCanReceiveMessages) {
+          throw OtherPartyCanNotReceiveMessages();
+        }
+        if (sources == null) {
+          await _prepareVideoThumbnails();
+          var converted = await convertHeicFiles(widget.files);
+          if (widget.compress) {
+            converted = await compressImagesForSending(converted);
+          }
+          sources = converted;
+        }
+        final maxSize =
+            (await room.client.getConfig()).mUploadSize ?? 100000000;
+        for (; accepted < ids.length; accepted++) {
+          if (accepted == widget.files.length) {
+            contents[accepted] ??= {
+              'msgtype': MessageTypes.Text,
+              'body': split.trailingText!,
+              ...scheduledMediaRelations(
+                room,
+                inReplyTo: widget.inReplyTo,
+                threadRootEventId: widget.threadRootEventId,
+                threadLastEventId: widget.threadLastEventId,
+              ),
+            };
+          } else if (!contents.containsKey(accepted)) {
+            if (!uploads.containsKey(accepted)) {
+              final source = sources![accepted];
+              final length = await source.length();
+              final mime = resolveXFileMime(source);
+              MatrixFile file;
+              var thumbnail = _videoThumbnails[accepted];
+              if (isVideoMime(mime) && PlatformInfos.isMobile) {
+                if (!widget.compress && length > maxSize) {
+                  throw FileTooBigMatrixException(length, maxSize);
+                }
+                String? outputPath;
+                file = await source.getVideoInfo(
+                  compress: widget.compress && length > minSizeToCompress,
+                  onOutputPath: (path) => outputPath = path,
+                );
+                thumbnail = await source.getVideoThumbnail(
+                  sourcePath: outputPath,
+                );
+              } else {
+                if (length > maxSize) {
+                  throw FileTooBigMatrixException(length, maxSize);
+                }
+                final bytes = await source.readAsBytes();
+                if (isGifXFile(source)) {
+                  final gif = await prepareGifForSending(
+                    bytes,
+                    name: source.name,
+                  );
+                  file = gif.file;
+                  thumbnail = gif.thumbnail;
+                } else {
+                  file = MatrixFile(
+                    bytes: bytes,
+                    name: source.name,
+                    mimeType: mime,
+                  ).detectFileType;
+                  if (file is MatrixImageFile) {
+                    file = await MatrixImageFile.create(
+                      bytes: bytes,
+                      name: source.name,
+                      mimeType: mime,
+                      nativeImplementations: room.client.nativeImplementations,
+                    );
+                  }
+                }
+              }
+              if (_isDesktop && file is MatrixVideoFile) {
+                final fast = Mp4Faststart.process(file.bytes);
+                if (fast != null) {
+                  file = MatrixFile(
+                    bytes: fast,
+                    name: file.name,
+                    mimeType: file.mimeType,
+                  ).detectFileType;
+                }
+              }
+              if (file.bytes.length > maxSize) {
+                throw FileTooBigMatrixException(file.bytes.length, maxSize);
+              }
+              if (file.bytes.isEmpty && length > 0) {
+                throw EmptyMediaBytesException(length);
+              }
+              uploads[accepted] = ScheduledMediaUpload(
+                room,
+                file,
+                thumbnail: thumbnail,
+              );
+            }
+            contents[accepted] = await uploads[accepted]!.prepare(
+              extraContent: buildAlbumExtra(
+                albumIds: albumIds,
+                index: accepted,
+                total: widget.files.length,
+                caption: split.caption,
+              ),
+              inReplyTo: widget.inReplyTo,
+              threadRootEventId: widget.threadRootEventId,
+              threadLastEventId: widget.threadLastEventId,
+            );
+          }
+          await queue.create(
+            ids[accepted],
+            contents[accepted]!,
+            sendAt: trigger.sendAt,
+            onlineUserId: trigger.onlineUserId,
+          );
+        }
+      });
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: false).pop();
+      if (saved) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(l10n.scheduledMessageSaved)),
+        );
+        unawaited(openScheduledMessagesForRoom(widget.outerContext, room));
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   Future<void> _send() async {
     // Синхронно, до первого `await`: иначе второй тап в том же кадре успеет
     // проскочить между проверкой и установкой флага.
@@ -512,7 +675,10 @@ class SendFileDialogState extends State<SendFileDialog> {
       sendRunsForTest++;
       return true;
     }());
-    final scaffoldMessenger = ScaffoldMessenger.of(widget.outerContext);
+    // Чат могли снять, пока диалог открыт (#2280): тогда контекст диалога.
+    final scaffoldMessenger = ScaffoldMessenger.of(
+      widget.outerContext.mounted ? widget.outerContext : context,
+    );
     final l10n = L10n.of(context);
     final theme = Theme.of(context);
     final room = widget.room;
@@ -615,6 +781,10 @@ class SendFileDialogState extends State<SendFileDialog> {
         final xfile = sources[i];
         final txid = client.generateUniqueTransactionId();
         txids.add(txid);
+        // От пре-эмита пузыря до исхода серии (транскод, ожидание очереди,
+        // паузы повторов): иначе через 30 с SDK пометит живой пузырь
+        // ложным error. Снимается в finally ПОСЛЕ withdrawPendingAttachment.
+        holdSendingTxid(room, txid);
         final mime = resolveXFileMime(xfile);
         int? sizeBytes;
         try {
@@ -691,6 +861,7 @@ class SendFileDialogState extends State<SendFileDialog> {
       // `files.indexOf(xfile)`: последний хрупок при одинаковых
       // XFile.fromData и O(N²). Индекс несёт порядок альбома.
       Future<_PreparedAttachment> prepare(int index) async {
+        refreshSendingTxidHolds(room, txids);
         final xfile = files[index];
         final txid = txids[index];
         MatrixFile file;
@@ -853,6 +1024,7 @@ class SendFileDialogState extends State<SendFileDialog> {
       }
 
       Future<void> upload(int index, _PreparedAttachment p, int attempt) async {
+        refreshSendingTxidHolds(room, txids);
         final txid = txids[index];
         UploadProgressTracker.instance.reportPhase(txid, UploadPhase.uploading);
         final uploadProgress = _UploadProgressReporter.start(
@@ -1047,7 +1219,7 @@ class SendFileDialogState extends State<SendFileDialog> {
           // Одиночный файл — как раньше: ↻ есть на самом пузыре.
           message = _isTransientUploadError(firstError)
               ? l10n.uploadFailedTryFromMessage
-              : firstError.toLocalizedString(widget.outerContext);
+              : firstError.toLocalizedString(scaffoldMessenger.context);
         } else {
           // Набор: одно итоговое сообщение с числом, а не отсылка к
           // «значку повтора на сообщении», которого у плитки альбома не было.
@@ -1092,7 +1264,7 @@ class SendFileDialogState extends State<SendFileDialog> {
           content: Text(
             _isTransientUploadError(e)
                 ? l10n.uploadFailedTryFromMessage
-                : e.toLocalizedString(widget.outerContext),
+                : e.toLocalizedString(scaffoldMessenger.context),
             style: TextStyle(color: theme.colorScheme.onErrorContainer),
           ),
           duration: const Duration(seconds: 30),
@@ -1123,6 +1295,9 @@ class SendFileDialogState extends State<SendFileDialog> {
       // будит пузыри, и они рисуют ↻ вместо «Ожидание сети».
       for (final txid in txids) {
         UploadProgressTracker.instance.unregister(txid);
+        // После withdraw: снятое раньше удержание превратило бы пузырь
+        // подготовки старше 30 с в error, и withdraw его бы не снял.
+        releaseSendingTxid(room, txid);
       }
       UploadProgressTracker.instance.releaseFromSeries(txids);
     }
@@ -1142,9 +1317,12 @@ class SendFileDialogState extends State<SendFileDialog> {
     // текста остаётся доступна как `callingAction` (selection/undo не
     // переписываем руками). `Focus(autofocus)` нужен, чтобы шорткат нашёл
     // действие, пока поле подписи не в фокусе.
-    return Actions(
-      actions: {PasteTextIntent: _DialogPasteAction(this)},
-      child: Focus(autofocus: true, child: _buildDialog(context)),
+    return PopScope(
+      canPop: !_busy,
+      child: Actions(
+        actions: {PasteTextIntent: _DialogPasteAction(this)},
+        child: Focus(autofocus: true, child: _buildDialog(context)),
+      ),
     );
   }
 
@@ -1384,13 +1562,23 @@ class SendFileDialogState extends State<SendFileDialog> {
           // Liza, где «добавить» никогда не стоит в ряду Отмена/Отправить.
           actions: <Widget>[
             AdaptiveDialogAction(
-              onPressed: () =>
-                  Navigator.of(context, rootNavigator: false).pop(),
+              onPressed: _busy
+                  ? null
+                  : () => Navigator.of(context, rootNavigator: false).pop(),
               child: Text(L10n.of(context).cancel),
             ),
             AdaptiveDialogAction(
               onPressed: _busy ? null : _send,
-              child: Text(L10n.of(context).send),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onLongPress: _busy ? null : _schedule,
+                onSecondaryTap: _busy ? null : _schedule,
+                child: Tooltip(
+                  triggerMode: TooltipTriggerMode.manual,
+                  message: L10n.of(context).scheduledMessageAction,
+                  child: Text(L10n.of(context).send),
+                ),
+              ),
             ),
           ],
         );

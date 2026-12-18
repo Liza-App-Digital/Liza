@@ -11,7 +11,6 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/code_highlight_theme.dart';
 import 'package:liza/utils/event_checkbox_extension.dart';
-import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/mxc_image.dart';
@@ -234,7 +233,9 @@ class _HtmlMessageState extends State<HtmlMessage> {
             ?.primaryIdentifier;
         if (matrixId != null) {
           if (matrixId.sigil == '@') {
-            final user = widget.room.unsafeGetUserFromMemoryOrFallback(matrixId);
+            final user = widget.room.unsafeGetUserFromMemoryOrFallback(
+              matrixId,
+            );
             return WidgetSpan(
               child: MatrixPill(
                 key: Key('user_pill_$matrixId'),
@@ -263,21 +264,27 @@ class _HtmlMessageState extends State<HtmlMessage> {
             );
           }
         }
+        if (context.findAncestorWidgetOfExactType<SelectableMessageText>() !=
+            null) {
+          return TextSpan(
+            text: node.text,
+            style: linkStyle,
+            recognizer: buildLinkRecognizer(
+              context: context,
+              url: href,
+              onOpen: () => UrlLauncher(context, href, node.text).launchUrl(),
+              pool: _linkRecognizers,
+            ),
+          );
+        }
         return WidgetSpan(
           child: Tooltip(
             message: href,
             child: InkWell(
               splashColor: Colors.transparent,
               onTap: () => UrlLauncher(context, href, node.text).launchUrl(),
-              // Правый клик (desktop/web) и долгое нажатие (mobile) по HTML-
-              // ссылке — меню ссылки вместо меню сообщения (LABA-1965). InkWell
-              // сам член арены и выигрывает у GestureDetector пузыря.
-              onSecondaryTapDown: PlatformInfos.isMobile
-                  ? null
-                  : (_) => showLinkContextMenu(context, href),
-              onLongPress: PlatformInfos.isMobile
-                  ? () => showLinkContextMenu(context, href)
-                  : null,
+              onSecondaryTap: () => showLinkContextMenu(context, href),
+              onLongPress: () => showLinkContextMenu(context, href),
               child: Text.rich(
                 TextSpan(
                   children: _renderWithLineBreaks(
@@ -541,9 +548,9 @@ class _HtmlMessageState extends State<HtmlMessage> {
             // ветка). INV-E11: рендер обязан покрывать всё, что понимает парсер.
             'strong' || 'b' => const TextStyle(fontWeight: FontWeight.bold),
             'em' || 'i' => const TextStyle(fontStyle: FontStyle.italic),
-            'del' || 's' || 'strike' => const TextStyle(
-              decoration: TextDecoration.lineThrough,
-            ),
+            'del' ||
+            's' ||
+            'strike' => const TextStyle(decoration: TextDecoration.lineThrough),
             'u' => const TextStyle(decoration: TextDecoration.underline),
             'h1' => TextStyle(fontSize: fontSize * 1.6, height: 2),
             'h2' => TextStyle(fontSize: fontSize * 1.5, height: 2),

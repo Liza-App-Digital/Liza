@@ -105,6 +105,28 @@ class MxcImage extends StatefulWidget {
     } catch (_) {}
   }
 
+  // mxc аватарки → показано фото (true) или окончательный сбой (false). Читает
+  // датчик ленты сторис; в памяти, на сервер не уходит.
+  static final Map<String, bool> _avatarStates = <String, bool>{};
+
+  static bool? avatarState(Uri uri) => _avatarStates[uri.toString()];
+
+  static void _noteAvatar(Uri? uri, bool shown) {
+    if (uri == null) return;
+    _avatarStates.remove(uri.toString());
+    _avatarStates[uri.toString()] = shown;
+    while (_avatarStates.length > _avatarStuckSeenMax) {
+      _avatarStates.remove(_avatarStates.keys.first);
+    }
+  }
+
+  /// Паузы тихих повторов аватарки после окончательного сбоя.
+  static const avatarRecoveryDelays = [
+    Duration(seconds: 30),
+    Duration(minutes: 2),
+    Duration(minutes: 10),
+  ];
+
   // Знаменатель для доли «залипшей буквы»: удачные показы фото. Пишем не
   // больше раза на mxc и не больше [_avatarPhotoPerRunMax] за запуск — общий
   // потолок `Journey.sessionCaps['avatar']` делится с letter_stuck, и поток
@@ -310,7 +332,10 @@ class MediaStuckAggregator {
     final withKind = '$head kind=other err=';
     // host приходит из mxc:// — его задаёт чужой сервер федерации: два его
     // DNS-лейбла могут съесть весь бюджет, тогда тип не влезает вовсе.
-    final room = (Monitoring.maxAlertTitleLength - withKind.length).clamp(0, 99);
+    final room = (Monitoring.maxAlertTitleLength - withKind.length).clamp(
+      0,
+      99,
+    );
     final type = mediaFailureErrorType(error);
     return '$withKind${type.length > room ? type.substring(0, room) : type}';
   }
@@ -325,8 +350,9 @@ class _MxcImageState extends State<MxcImage> {
   // первом смонтированном MxcImage — приложение тогда на экране, окно
   // `resumeGrace` после возврата из сна не пропущено. Только мобильные: там
   // процесс замораживают; на десктопе witness не нужен.
-  static final ForegroundWitness? _witness =
-      PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+  static final ForegroundWitness? _witness = PlatformInfos.isMobile
+      ? ForegroundWitness.attach()
+      : null;
 
   // Агрегатор сигнала «застрявшего» медиа — общий на все MxcImage сессии.
   static final MediaStuckAggregator _stuckAggregator = MediaStuckAggregator();
@@ -375,7 +401,60 @@ class _MxcImageState extends State<MxcImage> {
   // Начало первой загрузки — для load_ms в журнале «Эталона».
   int? _loadStartedMs;
 
+  // Тихое восстановление аватарки после окончательного сбоя: буква остаётся,
+  // повтор — на ближайшем sync (сеть жива) после паузы.
+  StreamSubscription<SyncUpdate>? _recovery;
+  int _recoveries = 0;
+
+  void _stopRecovery() {
+    _recovery?.cancel();
+    _recovery = null;
+  }
+
+  void _scheduleRecovery(Object error) {
+    if (!widget.isAvatar || widget.uri == null) return;
+    // Нет файла или нет доступа — повтор вернёт то же самое.
+    final status = mediaFailureHttpStatus(error);
+    if (status == '403' || status == '404') return;
+    final Client client;
+    try {
+      client =
+          widget.client ??
+          widget.event?.room.client ??
+          Matrix.of(context).client;
+    } catch (_) {
+      return; // клиента нет — повторять не на чем
+    }
+    // Последняя пауза повторяется без конца: сбой медиасервера дольше суммы
+    // пауз не должен оставлять букву до перезапуска приложения.
+    final delays = MxcImage.avatarRecoveryDelays;
+    final notBefore =
+        Journey.clock() +
+        delays[_recoveries < delays.length ? _recoveries : delays.length - 1]
+            .inMilliseconds;
+    _stopRecovery();
+    _recovery = client.onSync.stream.listen((_) async {
+      if (!mounted || Journey.clock() < notBefore) return;
+      _stopRecovery();
+      _recoveries++;
+      try {
+        await _load();
+        if (!mounted) return;
+        if (_imageData != null) setState(() => _failed = false);
+      } catch (e) {
+        if (mounted) _scheduleRecovery(e);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _stopRecovery();
+    super.dispose();
+  }
+
   void _journeyAvatarStuck(Object? error) {
+    MxcImage._noteAvatar(widget.isAvatar ? widget.uri : null, false);
     // Без mxc это буква по замыслу (letter_expected), а не застрявшее фото.
     final uri = widget.uri;
     if (!widget.isAvatar || uri == null || uri.host.isEmpty) return;
@@ -390,6 +469,7 @@ class _MxcImageState extends State<MxcImage> {
 
   void _journeyAvatarPhoto() {
     final uri = widget.uri;
+    MxcImage._noteAvatar(widget.isAvatar ? uri : null, true);
     if (!widget.isAvatar || uri == null || uri.host.isEmpty) return;
     final started = _loadStartedMs;
     MxcImage.recordAvatarPhoto(
@@ -437,8 +517,9 @@ class _MxcImageState extends State<MxcImage> {
   // спиннер. Превью маленькое → 20с; полноразмер (E2EE-видео/большое фото,
   // декрипт vodozemac на слабом устройстве) → 60с. `_maybeTranscodeHeic` НЕ
   // оборачиваем — HEIC→JPEG на CPU честно может быть долгим.
-  Duration get _networkTimeout =>
-      widget.isThumbnail ? const Duration(seconds: 20) : const Duration(seconds: 60);
+  Duration get _networkTimeout => widget.isThumbnail
+      ? const Duration(seconds: 20)
+      : const Duration(seconds: 60);
 
   // server_name из mxc/uri для PII-safe сигнала (без media_id).
   String? _attachmentHost() {
@@ -455,6 +536,11 @@ class _MxcImageState extends State<MxcImage> {
         widget.client ?? widget.event?.room.client ?? Matrix.of(context).client;
     final uri = widget.uri;
     final event = widget.event;
+    final cacheKey = widget.cacheKey;
+    // Виджет переиспользовали под другого человека, пока шла загрузка: старые
+    // байты не должны лечь под новый ключ (чужая аватарка).
+    bool stale() =>
+        !mounted || uri != widget.uri || cacheKey != widget.cacheKey;
 
     if (uri != null && uri.host.isNotEmpty) {
       final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -473,7 +559,7 @@ class _MxcImageState extends State<MxcImage> {
             animated: widget.animated,
           )
           .timeout(_networkTimeout);
-      if (!mounted) return;
+      if (stale()) return;
       // 200 с не-картинкой (тело-ошибка/HTML/обрезок): в статический LRU такое
       // не кладём — иначе аватарка залипает человечком до вытеснения из LRU
       // (Роман 09.11, «Invalid image data»). Исключение → штатный retry/backoff.
@@ -487,7 +573,7 @@ class _MxcImageState extends State<MxcImage> {
       // Без event MIME неизвестен — детектим по magic bytes (federation
       // через прокси, серверный raw thumbnailer, и т.п.).
       final transcoded = await _maybeTranscodeHeic(remoteData);
-      if (!mounted) return;
+      if (stale()) return;
       setState(() {
         _imageData = transcoded;
       });
@@ -512,9 +598,7 @@ class _MxcImageState extends State<MxcImage> {
         getThumbnail: widget.isThumbnail,
       );
       var data = await event
-          .downloadAndDecryptAttachment(
-            getThumbnail: widget.isThumbnail,
-          )
+          .downloadAndDecryptAttachment(getThumbnail: widget.isThumbnail)
           .timeout(_networkTimeout);
       // Self-heal отравленного файл-кэша. Во время переезда медиа (переключение
       // на MMR, 2026-07-26) сервер мог кратко отдать не-картинку с кодом 200, и
@@ -533,15 +617,14 @@ class _MxcImageState extends State<MxcImage> {
         mimeType: data.mimeType,
         bytes: data.bytes,
       )) {
-        final mxc =
-            event.attachmentOrThumbnailMxcUrl(getThumbnail: widget.isThumbnail);
+        final mxc = event.attachmentOrThumbnailMxcUrl(
+          getThumbnail: widget.isThumbnail,
+        );
         final key = mxc?.toString();
         if (mxc != null && key != null && _cachePoisonRetried.add(key)) {
           if (await client.database.deleteFile(mxc)) {
             data = await event
-                .downloadAndDecryptAttachment(
-                  getThumbnail: widget.isThumbnail,
-                )
+                .downloadAndDecryptAttachment(getThumbnail: widget.isThumbnail)
                 .timeout(_networkTimeout);
           }
         }
@@ -689,6 +772,7 @@ class _MxcImageState extends State<MxcImage> {
         widget.onFailed?.call();
         _recordGiveUp(mediaStuckReasonFor(e), _attachmentHost(), e);
         _journeyAvatarStuck(e);
+        _scheduleRecovery(e);
         return;
       }
       // Exp backoff: 2s, 4s, 8s, 16s, 30s (capped)
@@ -720,8 +804,9 @@ class _MxcImageState extends State<MxcImage> {
       _evictUndecodableUriImage();
       return;
     }
-    final mxc =
-        event.attachmentOrThumbnailMxcUrl(getThumbnail: widget.isThumbnail);
+    final mxc = event.attachmentOrThumbnailMxcUrl(
+      getThumbnail: widget.isThumbnail,
+    );
     final key = mxc?.toString();
     if (mxc == null || key == null) return;
     if (!_cachePoisonRetried.add(key)) return;
@@ -781,6 +866,8 @@ class _MxcImageState extends State<MxcImage> {
     // и другие виджеты; при смене cacheKey геттер _imageData сам вернёт запись
     // нового ключа (или null → загрузка).
     if (MxcImage.attachmentIdentityChanged(oldWidget, widget)) {
+      _stopRecovery();
+      _recoveries = 0;
       setState(() {
         _imageDataNoCache = null;
         _dropOwnData();
@@ -804,26 +891,26 @@ class _MxcImageState extends State<MxcImage> {
   /// Placeholder + полупрозрачная кнопка «повторить» поверх. Для видео
   /// под ней остаётся BlurHash, для картинки — обычный placeholder.
   Widget _retryOverlay(BuildContext context) => GestureDetector(
-        onTap: _retry,
-        child: Stack(
+    onTap: _retry,
+    child: Stack(
+      alignment: Alignment.center,
+      fit: StackFit.passthrough,
+      children: [
+        placeholder(context),
+        Container(
+          width: widget.width,
+          height: widget.height,
           alignment: Alignment.center,
-          fit: StackFit.passthrough,
-          children: [
-            placeholder(context),
-            Container(
-              width: widget.width,
-              height: widget.height,
-              alignment: Alignment.center,
-              color: Colors.black.withValues(alpha: 0.25),
-              child: Icon(
-                Icons.refresh,
-                size: min(widget.height ?? 48, 48),
-                color: Colors.white,
-              ),
-            ),
-          ],
+          color: Colors.black.withValues(alpha: 0.25),
+          child: Icon(
+            Icons.refresh,
+            size: min(widget.height ?? 48, 48),
+            color: Colors.white,
+          ),
         ),
-      );
+      ],
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -875,8 +962,8 @@ class _MxcImageState extends State<MxcImage> {
               ),
             )
           : _failed
-              ? (widget.failedBuilder?.call(context) ?? _retryOverlay(context))
-              : placeholder(context),
+          ? (widget.failedBuilder?.call(context) ?? _retryOverlay(context))
+          : placeholder(context),
     );
   }
 }

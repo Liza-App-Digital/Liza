@@ -67,19 +67,32 @@ class _TgWidgetWindowViewState extends State<TgWidgetWindowView> {
     super.dispose();
   }
 
+  /// Канал главного окна регистрируется асинхронно и может быть ещё не готов
+  /// на первом кадре: короткий ретрай, иначе окно показало бы «виджета нет»
+  /// из-за гонки старта.
+  static const int _documentAttempts = 20;
+  static const Duration _documentRetryDelay = Duration(milliseconds: 100);
+
   Future<void> _load() async {
-    try {
-      final document = await widget.host.fetchWidgetDocument();
-      if (!mounted) return;
-      // null — хост отказал (виджет нельзя показать живым): окно так и не
-      // должно было открыться, но если оно здесь — показываем, что виджета нет.
-      setState(() {
-        _document = document;
-        _failed = document == null;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _failed = true);
+    for (var attempt = 0; attempt <= _documentAttempts; attempt++) {
+      try {
+        final document = await widget.host.fetchWidgetDocument();
+        if (!mounted) return;
+        // null — хост отказал (виджет нельзя показать живым): окно так и не
+        // должно было открыться, но если оно здесь — показываем, что виджета нет.
+        setState(() {
+          _document = document;
+          _failed = document == null;
+        });
+        return;
+      } catch (_) {
+        if (!mounted) return;
+        if (attempt == _documentAttempts) {
+          setState(() => _failed = true);
+          return;
+        }
+        await Future<void>.delayed(_documentRetryDelay);
+      }
     }
   }
 

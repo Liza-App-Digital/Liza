@@ -8,8 +8,8 @@ import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/widgets/avatar.dart';
+import 'package:liza/widgets/compact_profile_header.dart';
 import 'package:liza/widgets/developer_mark.dart';
-import 'package:liza/widgets/if_developer.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/navigation_rail.dart';
 import 'package:liza/widgets/user_identifier.dart';
@@ -22,13 +22,128 @@ class SettingsView extends StatelessWidget {
   const SettingsView(this.controller, {super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: Matrix.of(context).userRoleService.rolesVersion,
+    builder: (context, _, _) => _buildSettings(context),
+  );
+
+  Widget _profileHeader(BuildContext context, Profile? profile) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final l10n = L10n.of(context);
+    final matrix = Matrix.of(context);
+    final mxid = matrix.client.userID ?? l10n.user;
+    final name = profile?.displayName ?? mxid.localpart ?? mxid;
+    final identifier = userIdentifier(
+      mxid,
+      handles: matrix.userHandleService,
+      handle: controller.ownHandle,
+    );
+    final avatar = profile?.avatarUrl;
+
+    Widget profileLine({
+      required String value,
+      required String hint,
+      required IconData icon,
+      required TextStyle? style,
+      required VoidCallback onTap,
+      required EdgeInsetsGeometry padding,
+    }) => Tooltip(
+      message: value,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        hint: hint,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Padding(
+              padding: padding,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      value,
+                      style: style,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(icon, size: 18, color: colors.onSurfaceVariant),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return CompactProfileHeader(
+      avatarBuilder: (size) => Avatar(
+        mxContent: avatar,
+        name: name,
+        size: size,
+        onTap: avatar == null
+            ? null
+            : () => showDialog(
+                context: context,
+                builder: (_) => MxcImageViewer(avatar),
+              ),
+      ),
+      avatarTooltip: l10n.changeYourAvatar,
+      onEditAvatar: profile == null ? null : controller.setAvatarAction,
+      title: profileLine(
+        value: name,
+        hint: l10n.edit,
+        icon: Icons.edit_outlined,
+        style: theme.textTheme.titleMedium?.copyWith(
+          fontSize: 18,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0,
+        ),
+        padding: const EdgeInsetsDirectional.fromSTEB(6, 8, 12, 0),
+        onTap: controller.setDisplaynameAction,
+      ),
+      subtitle: profileLine(
+        value: identifier,
+        hint: l10n.copyToClipboard,
+        icon: Icons.copy_outlined,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: colors.onSurfaceVariant,
+          letterSpacing: 0,
+        ),
+        padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 12, 8),
+        onTap: () => LizaShare.share(identifier, context, copyOnly: true),
+      ),
+    );
+  }
+
+  Widget _buildSettings(BuildContext context) {
+    final l10n = L10n.of(context);
+    final matrix = Matrix.of(context);
+    final server = l10n.aboutHomeserver(
+      matrix.client.userID?.domain ?? 'homeserver',
+    );
     final theme = Theme.of(context);
     final showChatBackupBanner = controller.showChatBackupBanner;
     final activeRoute = GoRouter.of(
       context,
     ).routeInformationProvider.value.uri.path;
     final accountManageUrl = controller.accountManageUrl;
+
+    Widget heading(String text) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Text(
+        text,
+        style: theme.textTheme.titleSmall?.copyWith(
+          color: theme.colorScheme.primary,
+        ),
+      ),
+    );
     return Row(
       children: [
         if (LizaThemes.isColumnMode(context)) ...[
@@ -54,98 +169,11 @@ class SettingsView extends StatelessWidget {
               child: ListView(
                 key: const Key('SettingsListViewContent'),
                 children: <Widget>[
+                  heading(l10n.settingsProfile),
                   FutureBuilder<Profile>(
                     future: controller.profileFuture,
-                    builder: (context, snapshot) {
-                      final profile = snapshot.data;
-                      final avatar = profile?.avatarUrl;
-                      final mxid =
-                          Matrix.of(context).client.userID ??
-                          L10n.of(context).user;
-                      final identifier = userIdentifier(
-                        mxid,
-                        handles: Matrix.of(context).userHandleService,
-                        handle: controller.ownHandle,
-                      );
-                      final displayname =
-                          profile?.displayName ?? mxid.localpart ?? mxid;
-                      return Row(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.all(32.0),
-                            child: Stack(
-                              children: [
-                                Avatar(
-                                  mxContent: avatar,
-                                  name: displayname,
-                                  size: Avatar.defaultSize * 2.5,
-                                  onTap: avatar != null
-                                      ? () => showDialog(
-                                          context: context,
-                                          builder: (_) =>
-                                              MxcImageViewer(avatar),
-                                        )
-                                      : null,
-                                ),
-                                if (profile != null)
-                                  Positioned(
-                                    bottom: 0,
-                                    right: 0,
-                                    child: FloatingActionButton.small(
-                                      elevation: 2,
-                                      onPressed: controller.setAvatarAction,
-                                      heroTag: null,
-                                      child: const Icon(
-                                        Icons.camera_alt_outlined,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          Expanded(
-                            child: Column(
-                              mainAxisAlignment: .center,
-                              crossAxisAlignment: .start,
-                              children: [
-                                TextButton.icon(
-                                  onPressed: controller.setDisplaynameAction,
-                                  icon: const Icon(
-                                    Icons.edit_outlined,
-                                    size: 16,
-                                  ),
-                                  style: TextButton.styleFrom(
-                                    foregroundColor:
-                                        theme.colorScheme.onSurface,
-                                    iconColor: theme.colorScheme.onSurface,
-                                  ),
-                                  label: Text(
-                                    displayname,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 18),
-                                  ),
-                                ),
-                                TextButton.icon(
-                                  onPressed: () =>
-                                      LizaShare.share(identifier, context),
-                                  icon: const Icon(
-                                    Icons.copy_outlined,
-                                    size: 14,
-                                  ),
-                                  style: TextButton.styleFrom(
-                                    foregroundColor:
-                                        theme.colorScheme.secondary,
-                                    iconColor: theme.colorScheme.secondary,
-                                  ),
-                                  label: Text(identifier, softWrap: true),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      );
-                    },
+                    builder: (context, snapshot) =>
+                        _profileHeader(context, snapshot.data),
                   ),
                   if (accountManageUrl != null)
                     ListTile(
@@ -157,14 +185,6 @@ class SettingsView extends StatelessWidget {
                         mode: LaunchMode.inAppBrowserView,
                       ),
                     ),
-                  ListTile(
-                    leading: const Icon(Icons.link_outlined),
-                    title: Text(L10n.of(context).invitePeople),
-                    onTap: () => LizaShare.shareInvitePeople(context),
-                  ),
-                  // «Пригласить людей» — разовое действие наружу, а почта и
-                  // никнейм ниже — параметры аккаунта; разделяем группы.
-                  Divider(color: theme.dividerColor),
                   // Подпись «Ваш ID», а не «Почта»: это вход в Prodamus ID, но
                   // имя стороннего сервиса не пишем из-за модерации Apple
                   // (Надежда, В5 18.10). Экран почты не меняется.
@@ -179,27 +199,22 @@ class SettingsView extends StatelessWidget {
                       title: Text(L10n.of(context).handleSettingsTitle),
                       onTap: () => context.go('/rooms/settings/handle'),
                     ),
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Divider(color: theme.dividerColor),
-                      if (showChatBackupBanner == null)
-                        ListTile(
-                          leading: const Icon(Icons.backup_outlined),
-                          title: Text(L10n.of(context).chatBackup),
-                          trailing: const CircularProgressIndicator.adaptive(),
-                        )
-                      else
-                        SwitchListTile.adaptive(
-                          controlAffinity: ListTileControlAffinity.trailing,
-                          value: controller.showChatBackupBanner == false,
-                          secondary: const Icon(Icons.backup_outlined),
-                          title: Text(L10n.of(context).chatBackup),
-                          onChanged: controller.firstRunBootstrapAction,
-                        ),
-                    ],
-                  ),
                   Divider(color: theme.dividerColor),
+                  heading(l10n.settings),
+                  if (showChatBackupBanner == null)
+                    ListTile(
+                      leading: const Icon(Icons.backup_outlined),
+                      title: Text(L10n.of(context).chatBackup),
+                      trailing: const CircularProgressIndicator.adaptive(),
+                    )
+                  else
+                    SwitchListTile.adaptive(
+                      controlAffinity: ListTileControlAffinity.trailing,
+                      value: controller.showChatBackupBanner == false,
+                      secondary: const Icon(Icons.backup_outlined),
+                      title: Text(L10n.of(context).chatBackup),
+                      onChanged: controller.firstRunBootstrapAction,
+                    ),
                   ListTile(
                     leading: const Icon(Icons.format_paint_outlined),
                     title: Text(L10n.of(context).changeTheme),
@@ -237,33 +252,8 @@ class SettingsView extends StatelessWidget {
                         ? theme.colorScheme.surfaceContainerHigh
                         : null,
                   ),
-                  // Витрина MCP — только developer и отдельным окном вне
-                  // настроек (Надежда, В5 18.10): подсветки активного пункта
-                  // нет, экран не открывается в колонке настроек.
-                  IfDeveloper(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Divider(color: theme.dividerColor),
-                        ListTile(
-                          leading: const Icon(Icons.dns_outlined),
-                          title: _developerTitle(
-                            L10n.of(context).aboutHomeserver(
-                              Matrix.of(context).client.userID?.domain ??
-                                  'homeserver',
-                            ),
-                          ),
-                          onTap: () => context.go('/rooms/settings/homeserver'),
-                          tileColor:
-                              activeRoute.startsWith(
-                                '/rooms/settings/homeserver',
-                              )
-                              ? theme.colorScheme.surfaceContainerHigh
-                              : null,
-                        ),
-                      ],
-                    ),
-                  ),
+                  Divider(color: theme.dividerColor),
+                  heading(l10n.settingsInformation),
                   // «О проекте» доступен всем (снят IfDeveloper) и ведёт на
                   // собственный экран, а не в системный showAboutDialog: тот
                   // навязывает кнопку «Посмотреть лицензии».
@@ -275,6 +265,16 @@ class SettingsView extends StatelessWidget {
                         ? theme.colorScheme.surfaceContainerHigh
                         : null,
                   ),
+                  if (matrix.isCurrentUserDeveloper)
+                    ListTile(
+                      leading: const Icon(Icons.dns_outlined),
+                      title: _developerTitle(server),
+                      onTap: () => context.go('/rooms/settings/homeserver'),
+                      tileColor:
+                          activeRoute.startsWith('/rooms/settings/homeserver')
+                          ? theme.colorScheme.surfaceContainerHigh
+                          : null,
+                    ),
                   ListTile(
                     leading: const Icon(Icons.bug_report_outlined),
                     title: Text(L10n.of(context).appLogs),
@@ -282,6 +282,8 @@ class SettingsView extends StatelessWidget {
                   ),
                   Divider(color: theme.dividerColor),
                   ListTile(
+                    textColor: theme.colorScheme.error,
+                    iconColor: theme.colorScheme.error,
                     leading: const Icon(Icons.logout_outlined),
                     title: Text(L10n.of(context).logout),
                     onTap: controller.logoutAction,

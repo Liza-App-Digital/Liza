@@ -306,4 +306,48 @@ void main() {
     skip: !Platform.isMacOS,
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+
+  // ledger:RL-macos-push-wait-system-banner
+  /// Неактивная Лиза с живым pusher'ом: прокручиваем всё окно ожидания
+  /// системного баннера, [meanwhile] — то, что случилось, пока ждали.
+  Future<void> showAfterWait(
+    WidgetTester tester,
+    Event event, [
+    void Function()? meanwhile,
+  ]) async {
+    push.pusherRegisteredByClient[client.clientName] = true;
+    final matrix = await state(tester);
+    matrix.showLocalNotification(event);
+    await tester.pump(const Duration(seconds: 1));
+    meanwhile?.call();
+    await tester.pump(BackgroundPush.systemBannerWait);
+    await untilShowSettled(tester);
+    if (!submitted.isCompleted) submitted.complete();
+    await tester.pumpAndSettle();
+  }
+
+  for (final (name, meanwhile, shown) in [
+    ('системного баннера нет → локальный после ожидания', 'none', 1),
+    ('прочитали, пока ждали → баннера нет', 'read', 0),
+    ('в комнате уже показано новее → старое не затирает', 'newer', 0),
+  ]) {
+    testWidgets(
+      name,
+      (tester) async {
+        // AC:RL-macos-push-wait-system-banner/5
+        // AC:RL-macos-push-wait-system-banner/6
+        final old = event(r'$waiting');
+        await showAfterWait(tester, old, () {
+          if (meanwhile == 'read') room.notificationCount = 0;
+          if (meanwhile == 'newer') {
+            room.lastEvent = event(r'$newer');
+            push.markLocallyShown(r'$newer', clientName: client.clientName);
+          }
+        });
+        expect(calls.length, shown);
+      },
+      skip: !Platform.isMacOS,
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    );
+  }
 }

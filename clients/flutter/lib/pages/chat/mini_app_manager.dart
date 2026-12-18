@@ -5,7 +5,10 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/pages/chat/mini_app_interactive.dart';
+import 'package:liza/pages/chat/mini_app_permissions.dart';
 import 'package:liza/widgets/app_lock.dart';
+
+const capsuleUploadPath = '?room=1&upload=1';
 
 /// Можно ли сейчас открепить mini App в окно ОС: окна поддержаны и не включён
 /// пин-код (окно ОС живёт вне экрана блокировки Лизы).
@@ -239,6 +242,12 @@ class MiniAppManager extends ChangeNotifier {
   /// appId уже открепленного app, который открыли снова: его окно надо поднять.
   Stream<String> get windowFocusRequests => _focusRequests.stream;
 
+  // Капсулы убирают upload из адреса после первого открытия. Повторный
+  // выбор команды в той же сессии не должен сбрасывать выбранные файлы.
+  final _capsuleUploadRequests = StreamController<MiniAppInstance>.broadcast();
+  Stream<MiniAppInstance> get capsuleUploadRequests =>
+      _capsuleUploadRequests.stream;
+
   Iterable<MiniAppInstance> get _docked => _apps.where((a) => !a.detached);
 
   List<MiniAppInstance> get apps => List.unmodifiable(_docked);
@@ -316,6 +325,11 @@ class MiniAppManager extends ChangeNotifier {
           widgetEvent: widgetEvent,
           widgetTimeline: widgetTimeline,
         );
+      } else if (appId == capsulesMiniAppId &&
+          appType == 'first_party' &&
+          kind == MiniAppKind.miniApp &&
+          appStartPath == capsuleUploadPath) {
+        _capsuleUploadRequests.add(existing);
       }
       if (detached) {
         _focusRequests.add(appId);

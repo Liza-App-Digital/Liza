@@ -47,6 +47,16 @@ void main() {
         reason: '${e.key}: record-only на клиенте ⇔ на сервере',
       );
     }
+    // AC:RL-etalon-unread-dot/12 — новые исходы датчика точки сервер принимает:
+    // иначе событие отбрасывается, а датчик молча слепнет.
+    expect(
+      server['unread_dot'],
+      containsAll(<String>{
+        'read_counter_stuck',
+        'read_receipt_missing',
+        'read_expired',
+      }),
+    );
   });
 
   group('AC:RL-etalon-client-points/1 — record-only типы', () {

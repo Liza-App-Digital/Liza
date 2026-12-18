@@ -12,19 +12,12 @@ import 'package:liza/pages/chat_details/participant_row_actions.dart';
 import 'package:liza/widgets/member_actions_popup_menu_button.dart';
 import '../../widgets/avatar.dart';
 import '../../widgets/matrix.dart';
+import '../../widgets/member_room_role.dart';
 import '../../widgets/story_avatar_ring.dart';
 import '../../widgets/user_identifier.dart';
 import '../../widgets/user_role_badge.dart';
 
-/// Бейдж роли в строке участника: «Владелец» (100) / «Администратор» (99) /
-/// «Модератор» (50) / пусто. Пустая строка — бейдж не рисуется.
-String memberRoleLabel(L10n l10n, int powerLevel) => isOwnerLevel(powerLevel)
-    ? l10n.roomOwner
-    : powerLevel >= adminPowerLevel
-    ? l10n.admin
-    : powerLevel >= moderatorPowerLevel
-    ? l10n.moderator
-    : '';
+export '../../widgets/member_room_role.dart' show memberRoleLabel;
 
 class ParticipantListItem extends StatelessWidget {
   final User user;
@@ -138,6 +131,8 @@ class ParticipantListItem extends StatelessWidget {
 
     final showChevron = onToggleAccess != null;
 
+    void openMenu() => showMemberActionsPopupMenu(context: context, user: user);
+
     final roleLabel = _roleLabel(context);
     final childRoomsOnly =
         spaceMember != null && spaceMember!.membershipInSpace == null;
@@ -146,156 +141,170 @@ class ParticipantListItem extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ListTile(
-          trailing: showChevron
-              ? IconButton(
-                  icon: Icon(
-                    accessExpanded
-                        ? Icons.keyboard_arrow_up_outlined
-                        : Icons.keyboard_arrow_down_outlined,
-                  ),
-                  tooltip: L10n.of(context).accessManagement,
-                  onPressed: onToggleAccess,
-                )
-              : null,
-          // Выбор колбэка идёт через participantRowTapCallback (чистая функция,
-          // покрыта юнит-тестом participant_row_actions_test.dart) — так регресс
-          // «строка снова открывает истории при активном кольце» ловится тестом
-          // даже без возможности смонтировать ParticipantListItem целиком.
-          onTap: participantRowTapCallback(
-            hasActiveRing: hasActiveRing,
-            openContextMenu: () =>
-                showMemberActionsPopupMenu(context: context, user: user),
-            openStories: () => openUserStories(context, user.id),
-          ),
-          title: Wrap(
-            spacing: 6,
-            runSpacing: 2,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                user.calcDisplayname(),
-                overflow: TextOverflow.ellipsis,
-                maxLines: 1,
-              ),
-              UserRoleBadge(userId: user.id),
-              if (isHidden)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.visibility_off_outlined,
-                        size: 12,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        L10n.of(context).memberHiddenBadge,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontSize: 10,
-                          color: theme.colorScheme.onSurfaceVariant,
+        GestureDetector(
+          onSecondaryTap: openMenu,
+          child: ListTile(
+            onLongPress: openMenu,
+            trailing: showChevron
+                ? IconButton(
+                    icon: Icon(
+                      accessExpanded
+                          ? Icons.keyboard_arrow_up_outlined
+                          : Icons.keyboard_arrow_down_outlined,
+                    ),
+                    tooltip: L10n.of(context).accessManagement,
+                    onPressed: onToggleAccess,
+                  )
+                : null,
+            // Выбор колбэка идёт через participantRowTapCallback (чистая функция,
+            // покрыта юнит-тестом participant_row_actions_test.dart) — так регресс
+            // «строка снова открывает истории при активном кольце» ловится тестом
+            // даже без возможности смонтировать ParticipantListItem целиком.
+            onTap: participantRowTapCallback(
+              hasActiveRing: hasActiveRing,
+              openContextMenu: openMenu,
+              openStories: () => openUserStories(context, user.id),
+            ),
+            title: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      user.calcDisplayname(),
+                      overflow: TextOverflow.ellipsis,
+                      maxLines: 1,
+                    ),
+                    UserRoleBadge(
+                      userId: user.id,
+                      hideRoleCodes: const {'admin', 'moderator'},
+                    ),
+                    if (isHidden)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.visibility_off_outlined,
+                              size: 12,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              L10n.of(context).memberHiddenBadge,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontSize: 10,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    if (membershipBatch != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.secondaryContainer,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          membershipBatch,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10,
+                            color: theme.colorScheme.onSecondaryContainer,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-              if (permissionBatch.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: user.powerLevel.level >= adminPowerLevel
-                        ? theme.colorScheme.tertiary
-                        : theme.colorScheme.tertiaryContainer,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    permissionBatch,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10,
+                if (permissionBatch.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
                       color: user.powerLevel.level >= adminPowerLevel
-                          ? theme.colorScheme.onTertiary
-                          : theme.colorScheme.onTertiaryContainer,
+                          ? theme.colorScheme.tertiary
+                          : theme.colorScheme.tertiaryContainer,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      permissionBatch,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10,
+                        color: user.powerLevel.level >= adminPowerLevel
+                            ? theme.colorScheme.onTertiary
+                            : theme.colorScheme.onTertiaryContainer,
+                      ),
                     ),
                   ),
+              ],
+            ),
+            subtitle: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  userIdentifier(
+                    user.id,
+                    handles: Matrix.of(context).userHandleService,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-              if (membershipBatch != null)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.secondaryContainer,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    membershipBatch,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10,
-                      color: theme.colorScheme.onSecondaryContainer,
+                if (roleLabel != null)
+                  Text(
+                    roleLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.primary,
                     ),
                   ),
-                ),
-            ],
-          ),
-          subtitle: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                userIdentifier(
-                  user.id,
-                  handles: Matrix.of(context).userHandleService,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                if (childRoomsOnly)
+                  Text(
+                    L10n.of(context).memberViaChildRoomsOnly,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+            leading: Opacity(
+              opacity: user.membership == Membership.join ? 1 : 0.5,
+              child: Avatar(
+                mxContent: user.avatarUrl,
+                name: user.calcDisplayname(),
+                presenceUserId: user.stateKey,
+                isHexagonal: Matrix.of(context).isAiUser(user.id),
+                storyRing: storyRing,
+                // Истории открываются ТОЛЬКО отсюда: строка выше всегда ведёт
+                // в контекстное меню, иначе участнику с активной историей нельзя
+                // было бы выдать права.
+                onStoryTap: hasActiveRing
+                    ? () => openUserStories(context, user.id)
+                    : null,
               ),
-              if (roleLabel != null)
-                Text(
-                  roleLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
-              if (childRoomsOnly)
-                Text(
-                  L10n.of(context).memberViaChildRoomsOnly,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-            ],
-          ),
-          leading: Opacity(
-            opacity: user.membership == Membership.join ? 1 : 0.5,
-            child: Avatar(
-              mxContent: user.avatarUrl,
-              name: user.calcDisplayname(),
-              presenceUserId: user.stateKey,
-              isHexagonal: Matrix.of(context).isAiUser(user.id),
-              storyRing: storyRing,
-              // Истории открываются ТОЛЬКО отсюда: строка выше всегда ведёт
-              // в контекстное меню, иначе участнику с активной историей нельзя
-              // было бы выдать права.
-              onStoryTap: hasActiveRing
-                  ? () => openUserStories(context, user.id)
-                  : null,
             ),
           ),
         ),

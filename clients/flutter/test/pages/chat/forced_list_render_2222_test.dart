@@ -18,7 +18,15 @@ Event _ev(Client c, Map<String, Object?> content) => Event(
       eventId: '\$e${content.hashCode}:x',
       senderId: '@nadya:x',
       originServerTs: DateTime.now(),
-      room: Room(id: '!r:x', client: c),
+      // Автор в памяти комнаты: иначе цитата идёт за ним в sqflite, и его
+      // 10-секундный таймер блокировки повисает под FakeAsync (флейк).
+      room: Room(id: '!r:x', client: c)
+        ..setState(StrippedStateEvent(
+          type: EventTypes.RoomMember,
+          senderId: '@nadya:x',
+          stateKey: '@nadya:x',
+          content: {'membership': 'join', 'displayname': 'Надя'},
+        )),
       content: content,
     );
 

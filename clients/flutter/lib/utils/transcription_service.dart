@@ -7,9 +7,13 @@ import 'package:http_parser/http_parser.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
+import 'package:liza/utils/media_qoe_session.dart';
+import 'package:liza/utils/net_error_class.dart';
+import 'package:liza/utils/reach_probe.dart';
 
 enum TranscriptionErrorKind {
   network,
@@ -29,7 +33,16 @@ class TranscriptionException implements Exception {
   final String message;
   final int? statusCode;
 
-  const TranscriptionException(this.kind, this.message, {this.statusCode});
+  /// `server_reason` «Эталона»: причина отказа из тела ответа или вывод клиента
+  /// (`job_lost`, `rate_limited`) — значение из [TranscriptionService.serverReasons].
+  final String? serverReason;
+
+  const TranscriptionException(
+    this.kind,
+    this.message, {
+    this.statusCode,
+    this.serverReason,
+  });
 
   @override
   String toString() => 'TranscriptionException($kind): $message';
@@ -67,8 +80,51 @@ class TranscriptionService {
   @visibleForTesting
   Future<String> Function(Event event)? debugFetch;
 
-  TranscriptionService(this.client)
-    : _httpClient = CustomHttpClient.createHTTPClient();
+  TranscriptionService(
+    this.client, {
+    @visibleForTesting http.Client? httpClient,
+  }) : _httpClient = httpClient ?? CustomHttpClient.createHTTPClient();
+
+  /// Опрос задачи (`Prefer: respond-async`, LABA-3012): долгое соединение на
+  /// десятки секунд рвёт сеть человека (Петр 08.12: обрыв на 15,8 с, сервер
+  /// задачу довёл), короткие GET — нет.
+  ///
+  /// Бюджет — время на ЭКРАНЕ ([AppForegroundClock]): в фоне таймеры стоят, ОС
+  /// рвёт сокеты, и сон не должен съедать ожидание. Потолок по настенным часам
+  /// не даёт спиннеру висеть бесконечно, если приложение то и дело засыпает.
+  /// Число опросов бюджетом не служит: каждый GET может длиться до 20 с, и
+  /// 150 опросов давали спиннер на 50+ минут.
+  @visibleForTesting
+  Duration pollInterval = const Duration(seconds: 2);
+  @visibleForTesting
+  Duration pollBudget = const Duration(seconds: 300);
+  @visibleForTesting
+  Duration pollCeiling = const Duration(minutes: 15);
+  static const Duration _pollTimeout = Duration(seconds: 20);
+
+  /// Подряд идущие обрывы опроса, которые не прерывают ожидание: задача на
+  /// сервере жива, а мобильная сеть/VPN роняет отдельные GET.
+  static const int maxPollFailures = 5;
+
+  /// Проба доступности после сетевого провала (`reach` «Эталона»). Подменяется
+  /// в тестах; на итог расшифровки не влияет.
+  @visibleForTesting
+  Future<String> Function(Uri homeserver)? reachProbe;
+
+  /// Закрытый список `server_reason` сервера «Эталона».
+  static const serverReasons = {
+    'stale',
+    'enqueue_failed',
+    'blob_missing',
+    'provider_unavailable',
+    'provider_rate_limited',
+    'internal_error',
+    'other',
+    'queue_unavailable',
+    'service_busy',
+    'job_lost',
+    'rate_limited',
+  };
 
   /// 422 `audio_empty`/`bad_audio` от transcribe — брак самого файла, не сбой
   /// сервера (RL-voice-empty-recording-guard).
@@ -139,9 +195,10 @@ class TranscriptionService {
     // Попытка «Эталона» — только после промаха кэша и без дублей для
     // присоединившихся к уже идущему запросу.
     final attempt = Journey.start('transcribe', stage: 'download');
+    final trace = TranscribeTrace();
     final fetch = debugFetch;
     final future = fetch == null
-        ? _doTranscribe(event, cacheKey, attempt)
+        ? _doTranscribe(event, cacheKey, attempt, trace)
         : fetch(event).then((text) {
             _addToCache(cacheKey, text);
             return text;
@@ -149,19 +206,20 @@ class TranscriptionService {
     _pending[cacheKey] = future;
     try {
       final text = await future;
-      _finishJourney(attempt, event, text: text);
+      _finishJourney(attempt, event, trace, text: text);
       return text;
     } catch (e) {
-      _finishJourney(attempt, event, error: e);
+      _finishJourney(attempt, event, trace, error: e);
       rethrow;
     } finally {
       _pending.remove(cacheKey);
     }
   }
 
-  static void _finishJourney(
+  void _finishJourney(
     JourneyAttempt attempt,
-    Event event, {
+    Event event,
+    TranscribeTrace trace, {
     String? text,
     Object? error,
   }) {
@@ -173,11 +231,35 @@ class TranscriptionService {
       final audioMs = event.content
           .tryGetMap<String, Object?>('info')
           ?.tryGet<int>('duration');
-      attempt.finish(outcome, {
+      final all = <String, Object>{
         ...fields,
+        ...MediaQoe.tags(roomId: event.room.id, eventId: event.eventId),
+        ...trace.fields(error),
         'latency_ms': attempt.elapsedMs,
         if (audioMs != null && audioMs >= 0) 'audio_ms': audioMs,
-      });
+      };
+      final homeserver = client.homeserver;
+      final errClass = all['err_class'];
+      // Сетевой провал: наша ли инфраструктура лежит или у человека нет сети
+      // вообще. Итог в журнал — после пробы (≤5 с); пузырю ошибка уже ушла.
+      if (homeserver == null ||
+          errClass is! String ||
+          !netTransportErrorClasses.contains(errClass)) {
+        attempt.finish(outcome, all);
+        return;
+      }
+      final probe = reachProbe ?? ReachProbe.check;
+      unawaited(
+        probe(
+          homeserver,
+        ).then<String>((r) => r, onError: (_) => 'unknown').then((reach) {
+          attempt.finish(outcome, {
+            ...all,
+            'reach': reach,
+            'all_down': reach == 'all_down',
+          });
+        }),
+      );
     } catch (_) {}
   }
 
@@ -202,9 +284,9 @@ class TranscriptionService {
       return ('failed', {...fields, 'error_kind': 'other'});
     }
     final kind = switch (error.kind) {
+      _ when status == 429 => 'rate_limited',
       TranscriptionErrorKind.emptyAudio => 'empty_audio',
       TranscriptionErrorKind.serviceBusy => 'service_busy',
-      TranscriptionErrorKind.server when status == 429 => 'rate_limited',
       final k => k.name,
     };
     return ('failed', {...fields, 'error_kind': kind});
@@ -214,11 +296,26 @@ class TranscriptionService {
     Event event,
     String cacheKey,
     JourneyAttempt attempt,
+    TranscribeTrace trace,
   ) async {
     // Стадия 1: скачать и расшифровать вложение
     MatrixFile matrixFile;
+    final download = Stopwatch()..start();
     try {
-      matrixFile = await event.downloadAndDecryptAttachmentHealed();
+      try {
+        matrixFile = await event.downloadAndDecryptAttachmentHealed();
+      } catch (e) {
+        // Одна повторная попытка на транспортный обрыв: на мобильной сети
+        // соединение с хранилищем регулярно не поднимается за 15 с
+        // (`CustomHttpClient.connectionTimeout`) — Эталон 09.12: 3 из 4 отказов
+        // Новокшонова, `last_stage=download`, ровно ~15 с. HTTP-коды и
+        // настоящий decrypt не повторяем (RL-media-http-error-gate).
+        if (!isRetryableDownloadFailure(e)) rethrow;
+        Logs().w('[Transcribe] Сетевой обрыв загрузки, повтор: $e');
+        trace.transportRetries++;
+        await Future<void>.delayed(const Duration(seconds: 1));
+        matrixFile = await event.downloadAndDecryptAttachmentHealed();
+      }
     } catch (e) {
       Logs().w('[Transcribe] Ошибка загрузки/расшифровки: $e');
       // Стадия 1 — это СКАЧАТЬ и расшифровать: сетевой обрыв здесь так же
@@ -226,63 +323,267 @@ class TranscriptionService {
       // алёрт врал `reason=transcription-decrypt`, а пользователь читал «Не
       // удалось расшифровать» при живом файле и моргнувшей сети (инцидент
       // 2026-09-09, issue GlitchTip #111). Классифицируем по ТИПУ ошибки.
-      throw TranscriptionException(stageOneKindFor(e), e.toString());
+      final kind = stageOneKindFor(e);
+      trace.phase = kind == TranscriptionErrorKind.decrypt
+          ? 'decrypt'
+          : 'download';
+      if (kind != TranscriptionErrorKind.decrypt) trace.cause = e;
+      throw TranscriptionException(kind, e.toString());
     }
+    trace.downloadMs = download.elapsedMilliseconds;
+    trace.fileBytes = matrixFile.bytes.length;
 
-    final uri = Uri(
-      scheme: 'https',
-      host: AppConfig.transcribeHost,
-      path: '/v1/transcribe',
-    );
-
-    final request = http.MultipartRequest('POST', uri)
-      ..headers['Authorization'] = 'Bearer ${client.accessToken}'
-      ..fields['event_id'] = event.eventId
-      ..fields['room_id'] = event.room.id;
-
-    final serverName = _serverName();
-    if (serverName != null) {
-      request.headers['X-Matrix-Server-Name'] = serverName;
-    }
-    request.files.add(
-      http.MultipartFile.fromBytes(
-        'file',
-        matrixFile.bytes,
-        filename: matrixFile.name,
-        contentType: _mediaTypeFromName(matrixFile.name),
-      ),
-    );
-
-    // Стадия 2: отправить на сервер
+    // Стадия 2: отправить на сервер и дождаться итога
     attempt.stage('http');
-    http.Response response;
-    try {
-      final streamed = await _httpClient
-          .send(request)
-          .timeout(
-            _requestTimeout,
-            onTimeout: () {
-              Logs().w('[Transcribe] Таймаут при отправке на $uri');
-              throw TranscriptionException(
-                TranscriptionErrorKind.timeout,
-                'Превышено время ожидания ответа от сервера транскрибации',
-              );
-            },
+    trace.phase = 'upload';
+    final post = Stopwatch()..start();
+    var response = await _post(event, matrixFile, trace);
+    trace.postMs = post.elapsedMilliseconds;
+    trace.isAsync = response.statusCode == 202;
+    if (response.statusCode == 202) {
+      attempt.stage('poll');
+      trace.phase = 'poll';
+      trace.noteAccepted(response);
+      response = await _awaitJob(response, event, matrixFile, trace);
+    }
+    trace.phase = 'server_job';
+    return _textFrom(response, cacheKey);
+  }
+
+  Uri _endpoint(String path) =>
+      Uri(scheme: 'https', host: AppConfig.transcribeHost, path: path);
+
+  Map<String, String> _authHeaders() => {
+    'Authorization': 'Bearer ${client.accessToken}',
+    if (_serverName() case final name?) 'X-Matrix-Server-Name': name,
+  };
+
+  /// POST собирается заново на каждый заход: `MultipartRequest` отправляется
+  /// один раз. Сервер идемпотентен (`create_or_join_job` по event+room+sha256):
+  /// повтор присоединится к той же задаче или вернёт кэш.
+  Future<http.Response> _post(
+    Event event,
+    MatrixFile file,
+    TranscribeTrace trace,
+  ) {
+    final uri = _endpoint('/v1/transcribe');
+    return _withTransportRetry(
+      () async {
+        final request = http.MultipartRequest('POST', uri)
+          ..headers.addAll(_authHeaders())
+          ..headers['Prefer'] = 'respond-async'
+          ..fields['event_id'] = event.eventId
+          ..fields['room_id'] = event.room.id
+          ..files.add(
+            http.MultipartFile.fromBytes(
+              'file',
+              file.bytes,
+              filename: file.name,
+              contentType: _mediaTypeFromName(file.name),
+            ),
           );
-      response = await http.Response.fromStream(streamed);
-    } on TranscriptionException {
-      rethrow;
-    } catch (e) {
-      Logs().w('[Transcribe] Сетевая ошибка при запросе к $uri: $e');
-      throw TranscriptionException(
-        TranscriptionErrorKind.network,
-        e.toString(),
+        final streamed = await _httpClient
+            .send(request)
+            .timeout(_requestTimeout, onTimeout: () => throw _timeout(uri));
+        return http.Response.fromStream(streamed);
+      },
+      uri,
+      trace,
+    );
+  }
+
+  /// 202 → опрос `GET /v1/jobs/{id}` до done/failed. Итог задачи сервер кладёт
+  /// в тело с настоящим кодом в `http_status` — превращаем его в обычный ответ,
+  /// чтобы синхронный путь и опрос разбирал ОДИН [_textFrom].
+  Future<http.Response> _awaitJob(
+    http.Response accepted,
+    Event event,
+    MatrixFile file,
+    TranscribeTrace trace,
+  ) async {
+    var jobId = _jobIdOf(accepted);
+    final clock = AppForegroundClock.mark();
+    // Статус по последнему ответу; у 202 без поля задача стоит в очереди.
+    var status = _jsonOrNull(accepted.body)?['status'] ?? 'queued';
+    if (status != 'queued') trace.queuedMs ??= 0;
+    var reposted = false;
+    var failures = 0;
+    void noteStatus(Object? next) {
+      if (status == 'queued' && next != 'queued' && next != null) {
+        trace.queuedMs ??= clock.elapsedMs;
+      }
+      if (next != null) status = next;
+    }
+
+    while (clock.foregroundMs < pollBudget.inMilliseconds &&
+        clock.elapsedMs < pollCeiling.inMilliseconds) {
+      await Future<void>.delayed(pollInterval);
+      final uri = _endpoint('/v1/jobs/$jobId');
+      trace.polls++;
+      final http.Response r;
+      try {
+        r = await _httpClient
+            .get(uri, headers: _authHeaders())
+            .timeout(_pollTimeout);
+      } catch (e) {
+        // Обрыв или таймаут ОДНОГО опроса — не итог: задача на сервере идёт.
+        trace.cause = e;
+        if (++failures > maxPollFailures) {
+          Logs().w('[Transcribe] $failures обрывов опроса подряд: $e');
+          throw TranscriptionException(
+            TranscriptionErrorKind.network,
+            e.toString(),
+          );
+        }
+        trace.transportRetries++;
+        Logs().w('[Transcribe] Обрыв опроса $uri ($failures подряд): $e');
+        continue;
+      }
+      failures = 0;
+      trace.cause = null;
+      if (r.statusCode == 404) {
+        if (reposted) {
+          // Задача пропала и после повторной постановки — итог сервера.
+          trace.phase = 'server_job';
+          throw const TranscriptionException(
+            TranscriptionErrorKind.server,
+            'Сервер потерял задачу расшифровки',
+            statusCode: 404,
+            serverReason: 'job_lost',
+          );
+        }
+        // Задачи нет (перезапуск хранилища, чужая задача у старого сервера):
+        // один повторный POST вернёт кэш или новую задачу.
+        reposted = true;
+        trace.reposts++;
+        trace.phase = 'upload';
+        final again = await _post(event, file, trace);
+        // 429/503/200 — итог: при 429 повтор лишь сжёг бы лимит 10/мин.
+        if (again.statusCode != 202) return again;
+        trace.phase = 'poll';
+        trace.noteAccepted(again);
+        jobId = _jobIdOf(again);
+        noteStatus(_jsonOrNull(again.body)?['status']);
+        continue;
+      }
+      if (r.statusCode != 200) return r;
+      final body = _jsonOrNull(r.body);
+      noteStatus(body?['status']);
+      if (status == 'done' || status == 'failed') {
+        final code = body?['http_status'];
+        return http.Response.bytes(
+          r.bodyBytes,
+          code is int ? code : 500,
+          headers: r.headers,
+        );
+      }
+    }
+    if (status == 'queued') {
+      // До конца бюджета задача так и не взята в работу — очередь сервиса, а
+      // не «превышено время»: человеку честнее «сервис занят, попробуйте позже».
+      trace.queuedMs ??= clock.elapsedMs;
+      Logs().w('[Transcribe] Задача $jobId простояла в очереди весь бюджет');
+      throw const TranscriptionException(
+        TranscriptionErrorKind.serviceBusy,
+        'Сервис транскрибации занят: задача не дождалась очереди',
       );
     }
+    Logs().w('[Transcribe] Задача $jobId не завершилась за отведённое время');
+    throw const TranscriptionException(
+      TranscriptionErrorKind.timeout,
+      'Превышено время ожидания ответа от сервера транскрибации',
+    );
+  }
 
+  static String _jobIdOf(http.Response accepted) {
+    final id = _jsonOrNull(accepted.body)?['job_id'];
+    if (id is String && id.isNotEmpty) return id;
+    throw const TranscriptionException(
+      TranscriptionErrorKind.parse,
+      'Сервер принял задачу без job_id',
+    );
+  }
+
+  static Map<String, dynamic>? _jsonOrNull(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static TranscriptionException _timeout(Uri uri) {
+    Logs().w('[Transcribe] Таймаут запроса к $uri');
+    return const TranscriptionException(
+      TranscriptionErrorKind.timeout,
+      'Превышено время ожидания ответа от сервера транскрибации',
+    );
+  }
+
+  /// Один повтор на транспортный обрыв (сокет, TLS, закрытое соединение).
+  /// Таймаут и любой HTTP-ответ не повторяются: ответ — это итог сервера, а
+  /// не сбой сети (RL-media-http-error-gate). POST тяжёлый и мог уже дойти до
+  /// сервера (и записаться в лимит 10/мин) — поэтому повтор ровно один.
+  Future<http.Response> _withTransportRetry(
+    Future<http.Response> Function() send,
+    Uri uri,
+    TranscribeTrace trace,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        final response = await send();
+        trace.cause = null;
+        return response;
+      } on TranscriptionException catch (e) {
+        if (e.kind == TranscriptionErrorKind.timeout) {
+          trace.cause = TimeoutException(e.message);
+        }
+        rethrow;
+      } catch (e) {
+        trace.cause = e;
+        if (attempt == 0 && mediaFailureKind(e) == 'network') {
+          Logs().w('[Transcribe] Сетевой обрыв запроса к $uri, повтор: $e');
+          trace.transportRetries++;
+          await Future<void>.delayed(const Duration(seconds: 1));
+          continue;
+        }
+        Logs().w('[Transcribe] Сетевая ошибка при запросе к $uri: $e');
+        throw TranscriptionException(
+          TranscriptionErrorKind.network,
+          e.toString(),
+        );
+      }
+    }
+  }
+
+  /// `reason` из тела отказа (сервер > LABA-3012); у старого сервера — код
+  /// ошибки (`error`/`error_info.code`), если он из закрытого списка.
+  static String? _serverReasonOf(http.Response response) {
+    final body = _jsonOrNull(response.body);
+    if (body == null) return null;
+    final detail = body['detail'];
+    final payload = detail is Map<String, dynamic> ? detail : body;
+    final info = payload['error_info'];
+    for (final v in [
+      payload['reason'],
+      if (info is Map<String, dynamic>) info['code'],
+      payload['error'],
+    ]) {
+      if (v is String && serverReasons.contains(v)) return v;
+    }
+    return null;
+  }
+
+  /// Разбор итога: синхронный ответ POST и итог задачи из опроса.
+  String _textFrom(http.Response response, String cacheKey) {
+    final snippet = response.body.substring(
+      0,
+      response.body.length.clamp(0, 500),
+    );
     if (response.statusCode == 401 || response.statusCode == 403) {
       Logs().w(
-        '[Transcribe] Ошибка авторизации: ${response.statusCode} — ${response.body.substring(0, response.body.length.clamp(0, 500))}',
+        '[Transcribe] Ошибка авторизации: ${response.statusCode} — $snippet',
       );
       throw TranscriptionException(
         TranscriptionErrorKind.auth,
@@ -291,33 +592,43 @@ class TranscriptionService {
       );
     }
 
-    if (response.statusCode == 503) {
-      Logs().w(
-        '[Transcribe] Сервис занят: ${response.body.substring(0, response.body.length.clamp(0, 500))}',
+    // 429 — лимит 10/мин на человека: «сервис занят, попробуйте позже», а не
+    // «ошибка сервера». Повторный POST здесь не делается (сжёг бы лимит).
+    if (response.statusCode == 429) {
+      Logs().w('[Transcribe] Лимит запросов: $snippet');
+      throw TranscriptionException(
+        TranscriptionErrorKind.serviceBusy,
+        'Слишком много запросов к транскрибации (429)',
+        statusCode: 429,
+        serverReason: 'rate_limited',
       );
+    }
+
+    if (response.statusCode == 503) {
+      Logs().w('[Transcribe] Сервис занят: $snippet');
       throw TranscriptionException(
         TranscriptionErrorKind.serviceBusy,
         'Сервис транскрибации занят (${response.statusCode})',
         statusCode: response.statusCode,
+        serverReason: _serverReasonOf(response),
       );
     }
 
     final rejected = rejectedInput(response);
     if (rejected != null) {
-      Logs().w(
-        '[Transcribe] Аудио пустое или битое: ${response.body.substring(0, response.body.length.clamp(0, 500))}',
-      );
+      Logs().w('[Transcribe] Аудио пустое или битое: $snippet');
       throw rejected;
     }
 
     if (response.statusCode != 200) {
-      Logs().w(
-        '[Transcribe] Сервер вернул ${response.statusCode}: ${response.body.substring(0, response.body.length.clamp(0, 500))}',
-      );
+      Logs().w('[Transcribe] Сервер вернул ${response.statusCode}: $snippet');
       throw TranscriptionException(
         TranscriptionErrorKind.server,
         'Сервер вернул ошибку (${response.statusCode})',
         statusCode: response.statusCode,
+        serverReason: response.statusCode >= 500
+            ? _serverReasonOf(response) ?? 'other'
+            : _serverReasonOf(response),
       );
     }
 
@@ -340,11 +651,16 @@ class TranscriptionService {
     } on TranscriptionException {
       rethrow;
     } catch (e) {
-      Logs().w(
-        '[Transcribe] Ошибка разбора ответа: $e — тело: ${response.body.substring(0, response.body.length.clamp(0, 500))}',
-      );
+      Logs().w('[Transcribe] Ошибка разбора ответа: $e — тело: $snippet');
       throw TranscriptionException(TranscriptionErrorKind.parse, e.toString());
     }
+  }
+
+  /// Повторять ли скачивание: только транспортный обрыв и таймаут.
+  @visibleForTesting
+  static bool isRetryableDownloadFailure(Object error) {
+    final kind = mediaFailureKind(error);
+    return kind == 'network' || kind == 'timeout';
   }
 
   /// Отображение класса сбоя получения вложения ([mediaFailureKind]) в вид
@@ -403,5 +719,62 @@ class TranscriptionService {
   void clearCache() {
     _cache.clear();
     _cacheOrder.clear();
+  }
+}
+
+/// Сводка одной попытки расшифровки → поля `transcribe` «Эталона» (LABA-3012):
+/// на какой фазе и с каким классом ошибки кончилась попытка, сколько опросов,
+/// обрывов и повторных постановок понадобилось.
+@visibleForTesting
+class TranscribeTrace {
+  bool? isAsync;
+  bool? joined;
+  int polls = 0;
+  int transportRetries = 0;
+  int reposts = 0;
+  int? downloadMs;
+  int? postMs;
+  int? queuedMs;
+  int? fileBytes;
+  String phase = 'download';
+
+  /// Последний транспортный сбой; сбрасывается удачным ответом.
+  Object? cause;
+
+  /// `joined` из тела 202 (сервер > LABA-3012). Старый сервер поля не шлёт —
+  /// тогда в журнале его нет, а не ложное false.
+  void noteAccepted(http.Response accepted) {
+    try {
+      final j = (jsonDecode(accepted.body) as Map<String, dynamic>)['joined'];
+      if (j is bool) joined = j;
+    } catch (_) {}
+  }
+
+  Map<String, Object> fields(Object? error) {
+    final status = error is TranscriptionException ? error.statusCode : null;
+    final cause = this.cause;
+    final errClass = status != null && status >= 400
+        ? netErrorClass(error!, httpStatus: status)
+        : cause != null &&
+              error is TranscriptionException &&
+              (error.kind == TranscriptionErrorKind.network ||
+                  error.kind == TranscriptionErrorKind.timeout)
+        ? netErrorClass(cause)
+        : null;
+    final reason = error is TranscriptionException ? error.serverReason : null;
+    return {
+      'async': ?isAsync,
+      'joined': ?joined,
+      if (isAsync == true) ...{'polls': polls, 'reposts': reposts},
+      'transport_retries': transportRetries,
+      'download_ms': ?downloadMs,
+      'post_ms': ?postMs,
+      'queued_ms': ?queuedMs,
+      'file_bytes': ?fileBytes,
+      if (error != null) 'fail_phase': phase,
+      'err_class': ?errClass,
+      if (reason != null && TranscriptionService.serverReasons.contains(reason))
+        'server_reason': reason,
+    };
   }
 }

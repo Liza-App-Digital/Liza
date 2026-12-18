@@ -43,6 +43,10 @@ class InvitationSelectionController extends State<InvitationSelection> {
   /// порядок строк прыгал бы под пальцем. Пустой кэш = порядок по свежести.
   Map<String, int> _activity = const {};
 
+  /// Чужие личные боты (LABA-3229). Пока не загружено или нет сети — пусто:
+  /// свой бот не должен пропадать.
+  Set<String> _foreignBots = const {};
+
   @override
   void initState() {
     super.initState();
@@ -52,12 +56,25 @@ class InvitationSelectionController extends State<InvitationSelection> {
       snapshot[a.userId] = (snapshot[a.userId] ?? 0) + a.messageCount;
     }
     _activity = snapshot;
+    unawaited(_loadForeignBots());
     // Прогрев для СЛЕДУЮЩЕГО открытия; без setState — текущий порядок не трогаем.
     unawaited(
       FrequentContactsCache.instance
           .refreshIfStale(client)
           .then((_) {}, onError: (_) {}),
     );
+  }
+
+  Future<void> _loadForeignBots() async {
+    final api = BotInteractiveApi(Matrix.of(context).client);
+    try {
+      final hidden = await api.foreignPrivateBots();
+      if (mounted && api.isCurrent) setState(() => _foreignBots = hidden);
+    } catch (_) {
+      /* Список остаётся как есть. */
+    } finally {
+      api.dispose();
+    }
   }
 
   @override
@@ -75,6 +92,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
       isAi: matrix.isAiUser,
       isBotOrAi: matrix.isBotOrAiUser,
       activity: _activity,
+      hiddenUserIds: _foreignBots,
     );
     // Префетч ролей для шильдиков (актуально для пользователей вне общих комнат).
     unawaited(matrix.userRoleService.fetchRoles(contacts.map((c) => c.userId)));
@@ -82,42 +100,25 @@ class InvitationSelectionController extends State<InvitationSelection> {
   }
 
   void inviteAction(BuildContext context, String id, String displayname) async {
-    final room = Matrix.of(context).client.getRoomById(roomId!)!;
+    final room = Matrix.of(context).client.getRoomById(roomId!);
+    if (room == null || room.isDirectChat) return;
 
     final api = BotInteractiveApi(room.client);
     RegisteredBot? bot;
     try {
       bot = await api.resolve(mxid: id, force: true);
     } catch (_) {
-      /* Обычное приглашение без новых прав. */
+      /* Не бот из реестра — обычное приглашение. */
     }
     if (!mounted || !context.mounted || !api.isCurrent) {
       api.dispose();
       return;
     }
-    int? selectedLevel;
-    if (bot != null) {
-      selectedLevel = await chooseBotInvitePermissions(
-        context: context,
-        room: room,
-        botMxid: id,
-        bot: bot,
-        isCurrent: () => mounted && context.mounted && api.isCurrent,
-      );
-      if (selectedLevel == null ||
-          !mounted ||
-          !context.mounted ||
-          !api.isCurrent) {
-        api.dispose();
-        return;
-      }
-    }
     api.dispose();
     final success = await showFutureLoadingDialog(
       context: context,
-      future: () => bot == null
-          ? room.inviteWithTimeout(id)
-          : inviteBotWithPermissions(room, id, selectedLevel!),
+      future: () =>
+          bot == null ? room.inviteWithTimeout(id) : inviteBotAsUser(room, id),
     );
     if (!mounted || !context.mounted) return;
     if (success.error == null) {

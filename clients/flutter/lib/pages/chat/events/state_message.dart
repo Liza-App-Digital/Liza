@@ -26,7 +26,7 @@ class StateMessage extends StatelessWidget {
   Widget build(BuildContext context) {
     // В чате-запросе системных событий быть не должно: создание чата, join,
     // смена имени/описания/аватара и «Больше событий» — шум под первым вопросом.
-    if (isLizaRequestRoom(event.room)) {
+    if (isLizaRequestRoom(event.room) || isLizaTaskRoom(event.room)) {
       return const SizedBox.shrink();
     }
     if (_hiddenEventTypes.contains(event.type)) {

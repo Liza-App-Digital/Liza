@@ -120,11 +120,18 @@ class ApnsTestCase(testutils.TestCase):
 
     def config_setup(self, config: Dict[str, Any]) -> None:
         super().config_setup(config)
-        config["apps"][PUSHKIN_ID] = {"type": "apns", "certfile": TEST_CERTFILE_PATH}
+        # send_badge_counts явно True: эти кейсы проверяют апстрим-ветку с числом.
+        # Дефолт с LABA-3009 — False (см. ApnsBadgeOwnershipTestCase).
+        config["apps"][PUSHKIN_ID] = {
+            "type": "apns",
+            "certfile": TEST_CERTFILE_PATH,
+            "send_badge_counts": True,
+        }
         config["apps"][PUSHKIN_ID_WITH_PUSH_TYPE] = {
             "type": "apns",
             "certfile": TEST_CERTFILE_PATH,
             "push_type": "alert",
+            "send_badge_counts": True,
         }
         config["apps"][PUSHKIN_ID_IDENTITY] = {
             "type": "apns",
@@ -914,12 +921,81 @@ class ApnsTestCase(testutils.TestCase):
         (req,) = self._sent_requests(notif)
         self.assertEqual(PushType.ALERT, req.push_type)
         self.assertEqual(10, req.priority)
+        # LABA-3009: без send_badge_counts серверное число на иконку не идёт.
         self.assertEqual(
-            {"alert": {"body": "Новые сообщения прочитаны"}, "mutable-content": 1, "badge": 4},
+            {"alert": {"body": "Новые сообщения прочитаны"}, "mutable-content": 1},
             req.message["aps"],
         )
         self.assertEqual(2, req.message["liza_clear"])
         self.assertEqual({"unread": 4}, req.message["counts"])
+
+    # ------------------------------------------------------------------
+    # ledger:RL-sygnal-badge-client-owned — LABA-3009: числом на иконке владеет
+    # клиент. Серверный counts.unread (скрытые, компании, каналы чужой роли) в
+    # aps.badge не попадает ни из одной ветки payload без явного флага, а на
+    # macOS — никогда.
+    # ------------------------------------------------------------------
+
+    def _all_kinds(self, device: Dict[str, Any]) -> List[Dict[str, Any]]:
+        full = self._make_dummy_notification([device])
+        event_only = self._make_dummy_notification_event_id_only([device])
+        clear_v1 = self._make_dummy_notification_badge_only(
+            [{**device, "data": {"default_payload": {
+                **device["data"]["default_payload"], "liza_clear_v": 1}}}]
+        )
+        clear_v2 = self._make_dummy_notification_badge_only(
+            [{**device, "data": {"default_payload": {
+                **device["data"]["default_payload"], "liza_clear_v": 2}}}]
+        )
+        huge = self._make_dummy_notification([device])
+        huge["notification"]["content"]["body"] = "x" * 10_000
+        huge["notification"]["room_name"] = "r" * 5_000
+        out = [full, event_only, clear_v1, clear_v2, huge]
+        tag = device["pushkey"] + str(device["data"]["default_payload"].get("platform"))
+        for i, n in enumerate(out):
+            n["notification"]["counts"] = {"unread": 7}
+            if n["notification"].get("event_id"):
+                n["notification"]["event_id"] = f"$badge{i}{tag}"
+        return out
+
+    def test_badge_never_sent_without_flag(self) -> None:
+        """AC:RL-sygnal-badge-client-owned/1 — дефолт (ключа send_badge_counts в
+        конфиге нет): ни в одной ветке (полный, event_id-only, снятие v1/v2,
+        фолбэк после truncate) aps.badge нет; counts для клиента остаётся."""
+        sent = 0
+        for notif in self._all_kinds(self._identity_device()):
+            for req in self._sent_requests(notif):
+                sent += 1
+                self.assertNotIn("badge", req.message.get("aps", {}))
+                if "counts" in req.message:
+                    self.assertIn("7", str(req.message["counts"]))
+        self.assertGreaterEqual(sent, 4)
+
+    def test_badge_never_sent_to_macos_even_with_flag(self) -> None:
+        """AC:RL-sygnal-badge-client-owned/2 — send_badge_counts:true: iOS получает
+        число, macOS — нет ни в одной ветке (на Маке нет NSE, Dock держал бы
+        сырое серверное число до запуска Лизы)."""
+        pushkin = self.get_test_pushkin(PUSHKIN_ID_IDENTITY)
+        pushkin.cfg["send_badge_counts"] = True
+        try:
+            (ios,) = self._sent_requests(self._all_kinds(self._identity_device())[0])
+            self.assertEqual(7, ios.message["aps"]["badge"])
+            mac = self._identity_device(pushkey="bWFj", platform="macos")
+            sent = 0
+            for notif in self._all_kinds(mac):
+                for req in self._sent_requests(notif):
+                    sent += 1
+                    self.assertNotIn("badge", req.message.get("aps", {}))
+            self.assertGreaterEqual(sent, 3)
+        finally:
+            pushkin.cfg.pop("send_badge_counts", None)
+
+    def test_badge_strip_does_not_mutate_pusher_default_payload(self) -> None:
+        """AC:RL-sygnal-badge-client-owned/3 — снятие числа не трогает
+        default_payload pusher'а (он общий для всех пушей устройства)."""
+        device = self._identity_device(aps={"mutable-content": 1, "badge": 3})
+        self._sent_requests(self._make_dummy_notification([device]))
+        self.assertEqual(3, device["data"]["default_payload"]["aps"]["badge"])
 
     def test_alert_clearing_falls_back_to_background(self) -> None:
         """AC:RL-push-clearing-alert-v2/2 — флаг выключен, macOS или v1 →

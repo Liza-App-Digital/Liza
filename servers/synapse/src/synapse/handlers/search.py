@@ -31,6 +31,7 @@ from synapse.api.errors import NotFoundError, SynapseError
 from synapse.api.filtering import Filter
 from synapse.events import EventBase
 from synapse.events.utils import SerializeEventConfig
+from synapse.handlers.liza_history_access import get_protected_history_rooms
 from synapse.types import JsonDict, Requester, StrCollection, StreamKeyType, UserID
 from synapse.types.state import StateFilter
 from synapse.visibility import filter_and_transform_events_for_client
@@ -374,6 +375,12 @@ class SearchHandler:
             requester.user.to_string(),
         )
 
+        # Индекс полнотекстового поиска считает и подбирает слова до проверки
+        # видимости. Эти данные могут выдать содержание или наличие скрытых копий.
+        has_protected_rooms = bool(
+            await get_protected_history_rooms(self.store, room_ids)
+        )
+
         # We're now about to serialize the events. We should not make any
         # blocking calls after this. Otherwise, the 'age' will be wrong.
 
@@ -410,8 +417,8 @@ class SearchHandler:
 
         rooms_cat_res: JsonDict = {
             "results": results,
-            "count": search_result.count,
-            "highlights": list(search_result.highlights),
+            "count": len(results) if has_protected_rooms else search_result.count,
+            "highlights": [] if has_protected_rooms else list(search_result.highlights),
         }
 
         if state_results:

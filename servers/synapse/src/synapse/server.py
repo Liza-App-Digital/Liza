@@ -97,6 +97,7 @@ from synapse.handlers.federation import FederationHandler
 from synapse.handlers.federation_event import FederationEventHandler
 from synapse.handlers.identity import IdentityHandler
 from synapse.handlers.initial_sync import InitialSyncHandler
+from synapse.handlers.liza_scheduled_messages import LizaScheduledMessagesHandler
 from synapse.handlers.message import EventCreationHandler, MessageHandler
 from synapse.handlers.pagination import PaginationHandler
 from synapse.handlers.password_policy import PasswordPolicyHandler
@@ -304,6 +305,7 @@ class HomeServer(metaclass=abc.ABCMeta):
         "auth",
         "deactivate_account",
         "delayed_events",
+        "liza_scheduled_messages",
         "e2e_keys",  # for the `delete_old_otks` scheduled-task handler
         "message",
         "pagination",
@@ -1287,3 +1289,7 @@ class HomeServer(metaclass=abc.ABCMeta):
     @cache_in_self
     def get_delayed_events_handler(self) -> DelayedEventsHandler:
         return DelayedEventsHandler(self)
+
+    @cache_in_self
+    def get_liza_scheduled_messages_handler(self) -> LizaScheduledMessagesHandler:
+        return LizaScheduledMessagesHandler(self)

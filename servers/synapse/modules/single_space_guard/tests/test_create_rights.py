@@ -29,6 +29,7 @@ class FakeApi:
 
     def __init__(self, power_levels):
         self.power_levels = power_levels
+        self.joined = [BOSS]
         self.has_child = False
         self.create = None
         self.sent = []
@@ -47,6 +48,8 @@ class FakeApi:
     async def run_db_interaction(self, desc, fn, *args):
         if desc == "single_space_guard_main_creator":
             return BOSS
+        if desc == "single_space_guard_main_joined":
+            return self.joined
         if desc == "single_space_guard_has_incoming_child":
             return self.has_child
         raise AssertionError(desc)
@@ -145,9 +148,44 @@ class TestAutoAddRespectsRights:
         assert sent[0]["state_key"] == "!new:hs"
         assert sent[0]["sender"] == BOSS
 
+    # AC:RL-company-create-rights/11 — Laba, 22.01.2026: создатель главного ушёл
+    def test_creator_left_main_space_sender_falls_back_to_top_member(self):
+        module, api = _module({"users": {BOSS: 100, "@adm:hs": 100, "@m:hs": 50}})
+        api.joined = ["@adm:hs", "@m:hs"]
+        sent = _run_create(module, api, _create_event("@m:hs"))
+        assert len(sent) == 1
+        assert sent[0]["sender"] == "@adm:hs"
+
+    # AC:RL-company-create-rights/11
+    def test_creator_left_and_nobody_can_write_child_adds_nothing(self):
+        module, api = _module({"users": {BOSS: 100, "@m:hs": 50}})
+        api.joined = ["@m:hs", "@u:hs"]
+        api.power_levels["events"] = {"m.space.child": 100}
+        assert _run_create(module, api, _create_event("@m:hs")) == []
+
+    # AC:RL-company-create-rights/11 — создатель в комнате, но разжалован ниже порога
+    def test_creator_demoted_below_threshold_falls_back(self):
+        module, api = _module({"users": {BOSS: 0, "@adm:hs": 100, "@m:hs": 50}})
+        api.joined = [BOSS, "@adm:hs", "@m:hs"]
+        sent = _run_create(module, api, _create_event("@m:hs"))
+        assert sent[0]["sender"] == "@adm:hs"
+
+    # AC:RL-company-create-rights/11
+    def test_pl_unreadable_adds_nothing(self):
+        module, api = _module({"users": {BOSS: 100, "@m:hs": 50}})
+        api.power_levels = None
+        assert _run_create(module, api, _create_event("@m:hs")) == []
+
+    # AC:RL-company-create-rights/11
+    def test_creator_still_joined_stays_the_sender(self):
+        module, api = _module({"users": {BOSS: 100, "@adm:hs": 100, "@m:hs": 50}})
+        api.joined = [BOSS, "@adm:hs", "@m:hs"]
+        sent = _run_create(module, api, _create_event("@m:hs"))
+        assert sent[0]["sender"] == BOSS
+
     # AC:RL-company-create-rights/2
     def test_open_threshold_lets_regular_in(self):
-        module, api = _module({"events": {guard.CREATE_CHAT_KEY: 0}})
+        module, api = _module({"users": {BOSS: 100}, "events": {guard.CREATE_CHAT_KEY: 0}})
         assert len(_run_create(module, api, _create_event("@u:hs"))) == 1
 
     # AC:RL-company-create-rights/2
@@ -157,7 +195,7 @@ class TestAutoAddRespectsRights:
 
     # AC:RL-company-create-rights/3
     def test_thresholds_are_independent(self):
-        pl = {"events": {guard.CREATE_CHAT_KEY: 0}}
+        pl = {"users": {BOSS: 100}, "events": {guard.CREATE_CHAT_KEY: 0}}
         module, api = _module(pl)
         assert len(_run_create(module, api, _create_event("@u:hs"))) == 1
         module, api = _module(pl)
@@ -228,15 +266,34 @@ class TestDeferredPathUsesRoomSender:
 
     # AC:RL-company-create-rights/4
     def test_deferred_rechecks_threshold_changed_during_grace(self):
-        module, api = self._deferred({"users": {"@m:hs": 50}}, "@m:hs")
-        api.power_levels = {"users": {"@m:hs": 50}, "events": {guard.CREATE_CHAT_KEY: 99}}
+        module, api = self._deferred({"users": {BOSS: 100, "@m:hs": 50}}, "@m:hs")
+        api.power_levels = {"users": {BOSS: 100, "@m:hs": 50}, "events": {guard.CREATE_CHAT_KEY: 99}}
         _, fn, args = api.delayed[0]
         asyncio.run(fn(*args))
         assert api.sent == []
 
     def test_deferred_skips_when_parent_wrote_child(self):
-        module, api = self._deferred({"users": {"@m:hs": 50}}, "@m:hs")
+        module, api = self._deferred({"users": {BOSS: 100, "@m:hs": 50}}, "@m:hs")
         api.has_child = True
         _, fn, args = api.delayed[0]
         asyncio.run(fn(*args))
         assert api.sent == []
+
+
+class TestPickSpaceSender:
+    # AC:RL-company-create-rights/11
+    def test_highest_level_wins_ties_by_user_id(self):
+        pl = {"users": {"@b:hs": 100, "@a:hs": 100, "@m:hs": 50}}
+        assert guard.pick_space_sender(pl, ["@m:hs", "@b:hs", "@a:hs"]) == "@a:hs"
+
+    # AC:RL-company-create-rights/11
+    def test_threshold_from_space_child_event(self):
+        pl = {"users": {"@m:hs": 50}, "events": {"m.space.child": 75}}
+        assert guard.pick_space_sender(pl, ["@m:hs"]) is None
+
+    # AC:RL-company-create-rights/11
+    def test_default_level_and_garbage(self):
+        assert guard.pick_space_sender({"users_default": 50}, ["@u:hs"]) == "@u:hs"
+        assert guard.pick_space_sender(None, ["@u:hs"]) is None
+        assert guard.pick_space_sender({"users": {"@u:hs": "100"}}, ["@u:hs"]) == "@u:hs"
+        assert guard.pick_space_sender({"users": {"@u:hs": 100}}, []) is None

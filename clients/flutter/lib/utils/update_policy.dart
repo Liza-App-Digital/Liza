@@ -18,6 +18,7 @@ class UpdatePolicy {
     this.latestBuild,
     this.latestVersion,
     this.updateUrl,
+    this.downloadUrl,
     this.announceAt,
     this.softAt,
     this.deadlineAt,
@@ -34,6 +35,9 @@ class UpdatePolicy {
   final int? latestBuild;
   final String? latestVersion;
   final String? updateUrl;
+
+  /// Android/Windows: ссылка, по которой сразу скачивается установщик (LABA-3218).
+  final String? downloadUrl;
   final DateTime? announceAt;
   final DateTime? softAt;
   final DateTime? deadlineAt;
@@ -65,6 +69,7 @@ class UpdatePolicy {
       latestBuild: (json['latest_build'] as num?)?.toInt(),
       latestVersion: json['latest_version'] as String?,
       updateUrl: json['update_url'] as String?,
+      downloadUrl: json['download_url'] as String?,
       announceAt: _date(json['announce_at']),
       softAt: _date(json['soft_at']),
       deadlineAt: _date(json['deadline_at']),
@@ -83,6 +88,7 @@ class UpdatePolicy {
     'latest_build': latestBuild,
     'latest_version': latestVersion,
     'update_url': updateUrl,
+    'download_url': downloadUrl,
     'announce_at': announceAt?.toIso8601String(),
     'soft_at': softAt?.toIso8601String(),
     'deadline_at': deadlineAt?.toIso8601String(),
@@ -100,6 +106,7 @@ class UpdatePolicy {
     latestBuild: latestBuild,
     latestVersion: latestVersion,
     updateUrl: updateUrl,
+    downloadUrl: downloadUrl,
     announceAt: announceAt,
     softAt: softAt,
     deadlineAt: deadlineAt,

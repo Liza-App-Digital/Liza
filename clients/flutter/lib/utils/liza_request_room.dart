@@ -10,3 +10,11 @@ const String lizaRequestStateType = 'com.liza.assistant.request';
 /// Комната — отдельный запрос к Лизе, а не её основной чат.
 bool isLizaRequestRoom(Room room) =>
     room.getState(lizaRequestStateType) != null;
+
+/// State-маркер комнаты задачи (сервер создаёт её и приглашает человека).
+const String lizaTaskStateType = 'com.liza.skill.task';
+
+/// Комната — отдельный чат задачи, а не обычный чат.
+bool isLizaTaskRoom(Room room) =>
+    room.getState(lizaTaskStateType) != null ||
+    room.getState(EventTypes.RoomTopic)?.content['topic'] == 'Отдельный чат задачи';

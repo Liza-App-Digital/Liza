@@ -30,7 +30,7 @@ std::vector<std::unique_ptr<flutter::MethodChannel<EncodableValue>>> g_channels;
 // жест хранит исходную привязку, поэтому размер не переезжает между аккаунтами.
 struct GeometryBinding {
   std::string account;
-  bool mini_app = true;
+  std::string kind;
   int64_t generation = 0;
 };
 struct PreferredSize {
@@ -70,10 +70,22 @@ bool ValidPreferredSize(const PreferredSize& size) {
          size.width <= 100000 && size.height <= 100000;
 }
 
+bool SupportsSharedGeometry(const GeometryBinding& binding) {
+  return binding.kind == "miniApp" || binding.kind == "widget" ||
+         binding.kind == "html";
+}
+
+bool HasValidAccount(const std::string& account) {
+  for (unsigned char ch : account) {
+    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return true;
+  }
+  return false;
+}
+
 // Hex полного UTF-8 ID исключает разделители registry path и коллизии
-// аккаунтов. appId не входит в ключ: последнее предпочтение общее для аккаунта.
+// аккаунтов. appId и kind не входят в ключ: последнее предпочтение общее для аккаунта.
 std::wstring PreferenceKey(const GeometryBinding& binding) {
-  if (!binding.mini_app || binding.account.empty()) return {};
+  if (!SupportsSharedGeometry(binding) || !HasValidAccount(binding.account)) return {};
   const wchar_t* digits = L"0123456789abcdef";
   std::wstring key = L"Software\\Liza\\MiniAppWindowSize\\";
   size_t index = 0;
@@ -255,7 +267,7 @@ void BindGeometry(GeometryState& state, GeometryBinding binding) {
 }
 
 bool SameBinding(const GeometryBinding& left, const GeometryBinding& right) {
-  return left.account == right.account && left.mini_app == right.mini_app &&
+  return left.account == right.account && left.kind == right.kind &&
          left.generation == right.generation;
 }
 
@@ -273,7 +285,8 @@ void BeginManualResize(GeometryState& state, const RECT& initial_frame,
                        bool normal_visible, UINT dpi = 96) {
   CancelManualResize(state);
   if (!state.presented || !normal_visible ||
-      !state.binding.mini_app || state.binding.account.empty()) return;
+      !SupportsSharedGeometry(state.binding) ||
+      !HasValidAccount(state.binding.account)) return;
   state.resizing = true;
   state.resize_binding = state.binding;
   state.initial_frame = initial_frame;
@@ -349,9 +362,7 @@ struct VisibilityObserver {
 };
 std::map<HWND, VisibilityObserver> g_visibility;
 
-// Прежний минимум HTML остаётся в client dp; mini App — внешний frame.
-constexpr int kMinWidth = 800;
-constexpr int kMinHeight = 600;
+// Единый минимум внешней рамки для всех отдельных окон (miniApp, widget, html).
 constexpr int kMiniAppMinWidth = 393;
 constexpr int kMiniAppMinHeight = 520;
 
@@ -385,17 +396,6 @@ void SaveMonitorPlacement(const GeometryBinding& binding, const RECT& frame,
       NormalizedPosition(frame.left - area.left, area.right - area.left - (frame.right - frame.left)),
       NormalizedPosition(frame.top - area.top, area.bottom - area.top - (frame.bottom - frame.top))};
   WriteMonitorPlacement(binding, value);
-}
-
-
-// Размер окна под контент dp_w×dp_h, но не больше 90% рабочей области:
-// на 1366×768@125% минимум 800×600 иначе не влезает и окно не сдвинуть.
-SIZE FitWindowSize(int dp_w, int dp_h, UINT dpi, const RECT& area) {
-  const LONG inset = FrameInset(dpi);
-  const LONG max_w = (area.right - area.left) * 9 / 10;
-  const LONG max_h = (area.bottom - area.top) * 9 / 10;
-  return {std::min<LONG>(::MulDiv(dp_w, dpi, 96) + 2 * inset, max_w),
-          std::min<LONG>(::MulDiv(dp_h, dpi, 96) + inset, max_h)};
 }
 
 // WINDOWPLACEMENT обычного окна использует workspace coordinates. При
@@ -448,9 +448,6 @@ SIZE MinimumWindowSize(HWND window) {
   if (!dpi) dpi = 96;
   const RECT area = WorkArea(::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
   const auto observer = g_visibility.find(window);
-  if (observer != g_visibility.end() && !observer->second.geometry.binding.mini_app) {
-    return FitWindowSize(kMinWidth, kMinHeight, dpi, area);
-  }
   const bool independent = observer != g_visibility.end() &&
       ReadMonitorPlacement(observer->second.geometry.binding).has_value();
   const SIZE available = independent ? SIZE{area.right - area.left, area.bottom - area.top} :
@@ -676,7 +673,7 @@ bool FramelessArg(const EncodableValue* arguments) {
 GeometryBinding GeometryBindingArg(const EncodableValue* arguments) {
   GeometryBinding binding;
   const auto* map = arguments ? std::get_if<EncodableMap>(arguments) : nullptr;
-  if (!map) { binding.mini_app = false; return binding; }
+  if (!map) return binding;
   auto account = map->find(EncodableValue("accountUserId"));
   if (account != map->end()) {
     if (const auto* value = std::get_if<std::string>(&account->second)) {
@@ -684,9 +681,11 @@ GeometryBinding GeometryBindingArg(const EncodableValue* arguments) {
     }
   }
   auto kind = map->find(EncodableValue("kind"));
-  const auto* kind_value = kind == map->end() ? nullptr :
-      std::get_if<std::string>(&kind->second);
-  binding.mini_app = kind_value && *kind_value == "miniApp";
+  if (kind != map->end()) {
+    if (const auto* kind_value = std::get_if<std::string>(&kind->second)) {
+      binding.kind = *kind_value;
+    }
+  }
   auto generation = map->find(EncodableValue("geometryGeneration"));
   if (generation != map->end()) {
     if (const auto* value = std::get_if<int64_t>(&generation->second)) {
@@ -696,20 +695,6 @@ GeometryBinding GeometryBindingArg(const EncodableValue* arguments) {
     }
   }
   return binding;
-}
-
-// HTML сохраняет прежнюю геометрию90% рабочей области без preferences.
-RECT DefaultFrame(HWND window) {
-  HMONITOR monitor = ::MonitorFromWindow(
-      MiniAppMainWindow() ? MiniAppMainWindow() : window,
-      MONITOR_DEFAULTTONEAREST);
-  const RECT area = WorkArea(monitor);
-  // 90% именно внешней рамки, а не client: рамки DWM уже внутри размера.
-  const SIZE size{(area.right - area.left) * 9 / 10,
-                  (area.bottom - area.top) * 9 / 10};
-  const LONG left = area.left + (area.right - area.left - size.cx) / 2;
-  const LONG top = area.top + (area.bottom - area.top - size.cy) / 2;
-  return RECT{left, top, left + size.cx, top + size.cy};
 }
 
 RECT MiniAppDefaultFrame(HWND window, const GeometryBinding& binding) {
@@ -767,7 +752,7 @@ RECT PresentationFrame(HWND window) {
   const auto observer = g_visibility.find(window);
   const GeometryBinding binding = observer == g_visibility.end() ?
       GeometryBinding{} : observer->second.geometry.binding;
-  return binding.mini_app ? MiniAppDefaultFrame(window, binding) : DefaultFrame(window);
+  return MiniAppDefaultFrame(window, binding);
 }
 
 bool HasMonitorPlacement(HWND window) {

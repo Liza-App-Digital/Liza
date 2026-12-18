@@ -3,6 +3,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/utils/bot_callback.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/support_intent.dart';
 import 'package:liza/utils/xl_credentials.dart';
@@ -11,28 +12,62 @@ extension VisibleInGuiExtension on List<Event> {
   List<Event> filterByVisibleInGui({
     String? exceptionEventId,
     String? threadId,
-  }) => where((event) {
-    if (threadId != null &&
-        event.relationshipType != RelationshipTypes.reaction) {
-      if ((event.relationshipType != RelationshipTypes.thread ||
-              event.relationshipEventId != threadId) &&
-          event.eventId != threadId) {
+    bool includeImportedMessages = true,
+  }) {
+    final visible = where((event) {
+      final history = event.historyImport;
+      if (history?.isMarker == true ||
+          (!includeImportedMessages && history != null)) {
         return false;
       }
-    } else if (event.relationshipType == RelationshipTypes.thread) {
-      return false;
-    }
-    // Удалённый пост канала не оставляет следа (как в Liza): ни надгробия,
-    // ни реакций, ни кнопки комментариев. Гейт стоит ВНЕ `||
-    // exceptionEventId`, иначе подсвечиваемое по ссылке событие воскресило бы
-    // надгробие.
-    if (event.isRedactedChannelPost) return false;
-    if (event.isRedactedBotDraft) return false;
-    // Пост Liza News для других платформ — тоже вне `|| exceptionEventId`:
-    // переход по ссылке не должен показывать адресованное не этому устройству.
-    if (event.isHiddenByNewsAudience) return false;
-    return event.isVisibleInGui || event.eventId == exceptionEventId;
-  }).toList();
+      if (threadId != null &&
+          event.relationshipType != RelationshipTypes.reaction) {
+        if ((event.relationshipType != RelationshipTypes.thread ||
+                event.relationshipEventId != threadId) &&
+            event.eventId != threadId) {
+          return false;
+        }
+      } else if (event.relationshipType == RelationshipTypes.thread) {
+        return false;
+      }
+      // Удалённый пост канала не оставляет следа (как в Liza): ни надгробия,
+      // ни реакций, ни кнопки комментариев. Гейт стоит ВНЕ `||
+      // exceptionEventId`, иначе подсвечиваемое по ссылке событие воскресило бы
+      // надгробие.
+      if (event.isRedactedChannelPost) return false;
+      if (event.isRedactedBotDraft) return false;
+      // Пост Liza News для других платформ — тоже вне `|| exceptionEventId`:
+      // переход по ссылке не должен показывать адресованное не этому устройству.
+      if (event.isHiddenByNewsAudience) return false;
+      return event._isVisibleMessageOrState ||
+          event.eventId == exceptionEventId;
+    }).toList();
+    return includeImportedMessages ? _mergeImportedMessages(visible) : visible;
+  }
+}
+
+List<Event> _mergeImportedMessages(List<Event> newestFirst) {
+  if (!newestFirst.any((event) => event.historyImport != null)) {
+    return newestFirst;
+  }
+
+  // В Matrix копии записаны после обычных сообщений. Для показа используем
+  // исходное время, сохраняя порядок ленты и каждого импорта при сбое часов.
+  final previousTime = <String?, int>{};
+  final dated = <({Event event, int position, int time})>[];
+  for (final (position, event) in newestFirst.indexed) {
+    final operation = event.historyImport?.operationId;
+    final observed = event.originServerTs.millisecondsSinceEpoch;
+    final previous = previousTime[operation];
+    final time = previous == null || observed < previous ? observed : previous;
+    previousTime[operation] = time;
+    dated.add((event: event, position: position, time: time));
+  }
+  dated.sort((a, b) {
+    final byTime = b.time.compareTo(a.time);
+    return byTime == 0 ? a.position.compareTo(b.position) : byTime;
+  });
+  return dated.map((entry) => entry.event).toList();
 }
 
 /// Системные state-события, которые лента канала не показывает.
@@ -87,6 +122,9 @@ extension IsStateExtension on Event {
       content.tryGet<String>('msgtype') == xlCredentialsMsgtype;
 
   bool get isVisibleInGui =>
+      historyImport?.isMarker != true && _isVisibleMessageOrState;
+
+  bool get _isVisibleMessageOrState =>
       // служебная передача ключа XL боту — не пользовательское сообщение
       !isXlCredentialsEvent &&
       // нажатие кнопки бота — сигнал боту, не реплика (скрыто и при выключенном

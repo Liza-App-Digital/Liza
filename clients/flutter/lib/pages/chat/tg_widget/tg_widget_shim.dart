@@ -790,6 +790,7 @@ const String tgWidgetShimSource = r'''
           for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           var url = mxcDone[w.url] || URL.createObjectURL(new Blob([bytes], { type: m.mime || 'image/png' }));
           mxcDone[w.url] = url;
+          w.img.addEventListener('load', measure, { once: true });
           srcDesc.set.call(w.img, url);
         } catch (e) {}
         break;
@@ -806,8 +807,10 @@ const String tgWidgetShimSource = r'''
   function measure() {
     var b = D.body; if (!b) return;
     var cs = getComputedStyle(b);
-    var h = Math.ceil(b.getBoundingClientRect().height + parseFloat(cs.marginTop || 0) + parseFloat(cs.marginBottom || 0));
-    if (h !== lastH) { lastH = h; post({ t: 'size', h: h }); }
+    var rectH = b.getBoundingClientRect().height + parseFloat(cs.marginTop || 0) + parseFloat(cs.marginBottom || 0);
+    var scrollH = b.scrollHeight || 0;
+    var h = Math.ceil(Math.max(rectH, scrollH));
+    if (h > 0 && h !== lastH) { lastH = h; post({ t: 'size', h: h }); }
   }
   // Дрейф между тиками меряет сам шим (performance.now): блокировка видна
   // по факту, а не по времени прихода сообщения в Dart.
@@ -838,7 +841,10 @@ const String tgWidgetShimSource = r'''
     countNodes();
     if (W.ResizeObserver) new ResizeObserver(measure).observe(D.body);
     measure();
+    if (origRaf) origRaf.call(W, measure);
+    origSetTimeout.call(W, measure, 150);
     post({ t: 'loaded' });
   });
+  W.addEventListener('load', measure);
 })();
 ''';

@@ -13,6 +13,7 @@ import 'media_qoe_test_support.dart';
 const _loginFields = {
   'attempt_id', 'kind', 'outcome', 'ts_ms', 'net', 'last_stage', //
   'duration_ms', 'duration_ms_total', 'http_status', 'error_kind', 'method',
+  'bg_ms', 'bg_during', 'net_start', // общие для всех kind (LABA-3012)
 };
 
 void main() {

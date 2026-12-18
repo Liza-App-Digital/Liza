@@ -253,4 +253,80 @@ PrimaryBadgeSnapshot.setClients(["B", "A"], defaults: badgeStore)
 assert(PrimaryBadgeSnapshot.forAlert(owner: "A", defaults: badgeStore) == nil)
 PrimaryBadgeSnapshot.setClients(["A"], defaults: badgeStore)
 assert(PrimaryBadgeSnapshot.forAlert(owner: nil, defaults: badgeStore) == 1)
-print("PrimaryBadgeSnapshot: owner, swap, single-account fallback PASS")
+// ledger:RL-badge-equals-list AC:RL-badge-equals-list/6 — NSE: +1 только за комнату вне снимка (LABA-3009)
+assert(PrimaryBadgeSnapshot.save(["clientName": "A", "count": 2, "rooms": ["!a", "!b"]], defaults: badgeStore))
+assert(PrimaryBadgeSnapshot.forAlert(owner: "A", roomId: "!a", defaults: badgeStore) == 2)
+assert(PrimaryBadgeSnapshot.forAlert(owner: "A", roomId: "!c", defaults: badgeStore) == 3)
+// Журнал NSE помнит новую «!c» (снимок v2): пуш без room_id — число + журнал.
+assert(PrimaryBadgeSnapshot.forAlert(owner: "A", roomId: nil, defaults: badgeStore) == 3)
+assert(PrimaryBadgeSnapshot.save(["clientName": "A", "count": 0, "rooms": [String]()], defaults: badgeStore))
+assert(PrimaryBadgeSnapshot.forAlert(owner: "A", roomId: "!a", defaults: badgeStore) == 1)
+print("PrimaryBadgeSnapshot: owner, swap, single-account fallback, rooms PASS")
+
+// ledger:RL-badge-equals-list AC:RL-badge-equals-list/9 — общая таблица кейсов снимка v2:
+// то же JSON, что строит Dart (`AppBadge.snapshotFrom`), решает РЕАЛЬНЫЙ PrimaryBadgeSnapshot.
+let casesURL = URL(fileURLWithPath: "../../tests/fixtures/badge_nse_cases.json")
+let casesDoc = try! JSONSerialization.jsonObject(with: Data(contentsOf: casesURL)) as! [String: Any]
+let cases = casesDoc["cases"] as! [[String: Any]]
+assert(cases.count >= 10)
+for c in cases {
+    let name = c["name"] as! String
+    let domain = "badge-case-" + UUID().uuidString
+    let store = UserDefaults(suiteName: domain)!
+    defer { store.removePersistentDomain(forName: domain) }
+    PrimaryBadgeSnapshot.setClients(c["clients"] as! [String], defaults: store)
+    var args: [String: Any] = ["clientName": "A", "count": c["count"] as! Int]
+    if c["legacy"] as? Bool != true {
+        args.merge(c["snapshot"] as! [String: Any]) { $1 }
+    }
+    precondition(PrimaryBadgeSnapshot.save(args, defaults: store), name)
+    for step in c["steps"] as! [[String: Any]] {
+        if step["resave"] as? Bool == true {
+            precondition(PrimaryBadgeSnapshot.save(args, defaults: store), name)
+            continue
+        }
+        let expect = step["expect"] as! Int
+        let reason = step["reason"] as? String
+        let decision = PrimaryBadgeSnapshot.decide(owner: step["owner"] as? String, roomId: step["room"] as? String,
+                                                   eventId: step["event"] as? String,
+                                                   serverUnread: PrimaryBadgeSnapshot.serverUnread(step["counts"]),
+                                                   defaults: store)
+        precondition(decision == .init(badge: expect, reason: reason, capped: step["capped"] as? Bool ?? false),
+                     "\(name): \(decision)")
+        let applied = PrimaryBadgeSnapshot.forAlert(owner: step["owner"] as? String, roomId: step["room"] as? String,
+                                                    eventId: step["event"] as? String, counts: step["counts"],
+                                                    defaults: store)
+        precondition(applied?.intValue == expect, "\(name): forAlert \(String(describing: applied))")
+        if let reason = reason {
+            precondition(PrimaryBadgeSnapshot.diagnostics(defaults: store)["nse_reason"] as? String == reason, name)
+        }
+    }
+}
+// Снимок с запасом по объёму: ≤500 исключённых + ≤1200 событий + 300 комнат < 150 КБ plist.
+let bigDomain = "badge-big-" + UUID().uuidString
+let big = UserDefaults(suiteName: bigDomain)!
+defer { big.removePersistentDomain(forName: bigDomain) }
+PrimaryBadgeSnapshot.setClients(["A"], defaults: big)
+let longId = { (p: String, i: Int) in "\(p)\(i)abcdefghijklmnopqrstuvwx:synapse.liza.laba.prodamus.tech" }
+let bigArgs: [String: Any] = ["clientName": "A", "count": 300,
+                              "rooms": (0..<300).map { longId("!r", $0) },
+                              "excluded": (0..<500).map { longId("!x", $0) },
+                              "seen": (0..<1200).map { "$" + String(repeating: "e", count: 43) + "\($0)" },
+                              "marked": 0]
+precondition(PrimaryBadgeSnapshot.save(bigArgs, defaults: big))
+let plist = try! PropertyListSerialization.data(fromPropertyList: big.dictionary(forKey: "primary_badge_snapshot")!,
+                                                format: .binary, options: 0)
+precondition(plist.count < 150_000, "snapshot \(plist.count) bytes")
+// Runner: число до первой записи Dart и кто писал иконку последним.
+PrimaryBadgeSnapshot.capturePreShown(5, defaults: big, now: Date(timeIntervalSinceNow: 10))
+let diag = PrimaryBadgeSnapshot.diagnostics(defaults: big)
+precondition(diag["pre_shown"] as? Int == 5 && diag["last_writer"] as? String == "dart")
+_ = PrimaryBadgeSnapshot.forAlert(owner: "A", roomId: "!new", defaults: big, now: Date(timeIntervalSinceNow: 20))
+PrimaryBadgeSnapshot.capturePreShown(301, defaults: big, now: Date(timeIntervalSinceNow: 30))
+precondition(PrimaryBadgeSnapshot.diagnostics(defaults: big)["last_writer"] as? String == "nse")
+// Выход последнего аккаунта стирает снимок, журнал и решение NSE.
+PrimaryBadgeSnapshot.setClients([], defaults: big)
+precondition(big.dictionary(forKey: "primary_badge_snapshot") == nil)
+precondition(big.dictionary(forKey: PrimaryBadgeSnapshot.journalKey) == nil)
+precondition(big.dictionary(forKey: PrimaryBadgeSnapshot.lastKey) == nil)
+print("PrimaryBadgeSnapshot v2: \(cases.count) cases, \(plist.count) bytes PASS")

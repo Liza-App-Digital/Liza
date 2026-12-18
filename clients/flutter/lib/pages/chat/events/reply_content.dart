@@ -4,7 +4,9 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/history_import/history_import_author_builder.dart';
 import 'package:liza/utils/forced_list_artifact.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import '../../../config/app_config.dart';
 import 'package:liza/utils/liza_body_with_sender.dart';
@@ -27,13 +29,18 @@ class ReplyContent extends StatelessWidget {
   );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => replyEvent.historyImport == null
+      ? _buildContent(context)
+      : HistoryImportAuthorBuilder(event: replyEvent, builder: _buildContent);
+
+  Widget _buildContent(BuildContext context) {
     final theme = Theme.of(context);
 
     final timeline = this.timeline;
     final displayEvent = timeline != null
         ? replyEvent.getDisplayEvent(timeline)
         : replyEvent;
+    final historyAuthor = replyEvent.historyAuthorLabel;
     final fontSize =
         AppConfig.messageFontSize * AppSettings.fontSizeFactor.value;
     final color = theme.brightness == Brightness.dark
@@ -41,6 +48,11 @@ class ReplyContent extends StatelessWidget {
         : ownMessage
         ? theme.colorScheme.tertiaryContainer
         : theme.colorScheme.tertiary;
+    final authorStyle = TextStyle(
+      fontWeight: FontWeight.bold,
+      color: color,
+      fontSize: fontSize,
+    );
 
     return Material(
       color: Colors.transparent,
@@ -62,22 +74,26 @@ class ReplyContent extends StatelessWidget {
               crossAxisAlignment: .start,
               mainAxisAlignment: .center,
               children: <Widget>[
-                FutureBuilder<User?>(
-                  initialData: displayEvent.senderFromMemoryOrFallback,
-                  future: displayEvent.fetchSenderUser(),
-                  builder: (context, snapshot) {
-                    return Text(
-                      '${snapshot.data?.calcDisplayname() ?? displayEvent.senderFromMemoryOrFallback.calcDisplayname()}:',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: color,
-                        fontSize: fontSize,
-                      ),
-                    );
-                  },
-                ),
+                if (historyAuthor != null)
+                  Text(
+                    L10n.of(context).historyImportAuthor(historyAuthor),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: authorStyle,
+                  )
+                else
+                  FutureBuilder<User?>(
+                    initialData: replyEvent.displayAuthorFromMemory,
+                    future: replyEvent.fetchDisplayAuthor(),
+                    builder: (context, snapshot) {
+                      return Text(
+                        '${snapshot.data?.calcDisplayname() ?? replyEvent.displayAuthorFromMemory.calcDisplayname()}:',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: authorStyle,
+                      );
+                    },
+                  ),
                 Text(
                   lizaBodyWithSender(
                     displayEvent,

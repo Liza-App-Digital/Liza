@@ -7,7 +7,6 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_encryption_settings/chat_encryption_settings_view.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
-import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../key_verification/key_verification_dialog.dart';
 
@@ -28,45 +27,6 @@ class ChatEncryptionSettingsController extends State<ChatEncryptionSettings> {
     if (key.blocked) {
       await key.setBlocked(false);
     }
-  }
-
-  void enableEncryption(dynamic _) async {
-    if (room.encrypted) {
-      showOkAlertDialog(
-        context: context,
-        title: L10n.of(context).sorryThatsNotPossible,
-        message: L10n.of(context).disableEncryptionWarning,
-      );
-      return;
-    }
-    if (room.joinRules == JoinRules.public) {
-      showOkAlertDialog(
-        context: context,
-        title: L10n.of(context).sorryThatsNotPossible,
-        message: L10n.of(context).noEncryptionForPublicRooms,
-      );
-      return;
-    }
-    if (!room.canChangeStateEvent(EventTypes.Encryption)) {
-      showOkAlertDialog(
-        context: context,
-        title: L10n.of(context).sorryThatsNotPossible,
-        message: L10n.of(context).noPermission,
-      );
-      return;
-    }
-    final consent = await showOkCancelAlertDialog(
-      context: context,
-      title: L10n.of(context).areYouSure,
-      message: L10n.of(context).enableEncryptionWarning,
-      okLabel: L10n.of(context).yes,
-      cancelLabel: L10n.of(context).cancel,
-    );
-    if (consent != OkCancelResult.ok) return;
-    await showFutureLoadingDialog(
-      context: context,
-      future: () => room.enableEncryption(),
-    );
   }
 
   void startVerification() async {

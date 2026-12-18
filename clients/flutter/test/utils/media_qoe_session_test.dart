@@ -251,4 +251,24 @@ void main() {
       expect(sink.finishes.last.containsKey('error_kind'), isFalse);
     });
   });
+
+  // AC:RL-media-download-sensor — документы видны в отправке, но только из
+  // закрытого набора.
+  test('отправка: документ меряется, неизвестный тип схлопнут, имя не течёт', () {
+    expect(MediaQoe.sendMime('application/pdf'), 'application/pdf');
+    expect(
+      MediaQoe.sendMime(
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      ),
+      'application/msword',
+    );
+    for (final raw in ['text/plain', 'application/x-CANARY; name="CANARY"']) {
+      expect(MediaQoe.sendMime(raw), 'application/octet-stream');
+    }
+    expect(MediaQoe.sendMime('video/mp4'), 'video/mp4');
+    expect(MediaQoe.sendMime(null), isNull);
+
+    MediaQoeSendTracker().begin('t1', mime: 'application/zip', sizeBytes: 10);
+    expect(sink.opens.single['mime'], 'application/zip');
+  });
 }

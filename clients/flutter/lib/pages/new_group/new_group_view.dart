@@ -7,8 +7,6 @@ import 'package:liza/utils/create_group_in_space.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/room_name_limit.dart';
 import 'package:liza/widgets/avatar.dart';
-import 'package:liza/widgets/developer_mark.dart';
-import 'package:liza/widgets/if_developer.dart';
 import 'package:liza/widgets/layouts/max_width_body.dart';
 
 class NewGroupView extends StatelessWidget {
@@ -198,49 +196,6 @@ class NewGroupView extends StatelessWidget {
                     : const SizedBox.shrink(),
               ),
             ],
-            IfDeveloper(
-              child: AnimatedSize(
-                duration: LizaThemes.animationDuration,
-                curve: LizaThemes.animationCurve,
-                // Шифрование только для обычных групп: канал — broadcast (не
-                // шифруется, _createChannel это поле и не использует),
-                // пространство — контейнер.
-                child: controller.createGroupType != CreateGroupType.group
-                    ? const SizedBox.shrink()
-                    : SwitchListTile.adaptive(
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 32,
-                        ),
-                        secondary: Icon(
-                          Icons.lock_outlined,
-                          color: theme.colorScheme.onSurface,
-                        ),
-                        title: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                L10n.of(context).enableEncryption,
-                                style: TextStyle(
-                                  color: theme.colorScheme.onSurface,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            const DeveloperMark(),
-                          ],
-                        ),
-                        subtitle: controller.publicGroup
-                            ? Text(L10n.of(context).noEncryptionForPublicRooms)
-                            : null,
-                        value:
-                            controller.enableEncryption &&
-                            !controller.publicGroup,
-                        onChanged: controller.loading || controller.publicGroup
-                            ? null
-                            : controller.setEnableEncryption,
-                      ),
-              ),
-            ),
             // Ошибка стоит НАД кнопкой: снизу, последним элементом Column, её
             // выдавливало за экран и пользователь жал «Создать» вслепую.
             AnimatedSize(

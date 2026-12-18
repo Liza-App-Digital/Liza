@@ -15,6 +15,8 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/app_exit/app_exit_boot.dart';
+import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_report_outbox.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/push_incident_exporter.dart';
@@ -77,7 +79,15 @@ abstract final class Monitoring {
       pushReportStatus.value = PushReportStatus.disabled;
       return;
     }
+    String? nativeDatabase;
+    if (PlatformInfos.isWindows) {
+      try {
+        nativeDatabase = await sentryNativeDatabasePath();
+      } catch (_) {}
+    }
     await SentryFlutter.init((options) {
+      // Абсолютный путь: по нему следующий запуск читает дамп (LABA-3005).
+      if (nativeDatabase != null) options.nativeDatabasePath = nativeDatabase;
       options.dsn = AppConfig.monitoringDsn;
       options.environment = AppConfig.monitoringEnv;
       // Performance-трейсинг не в скоупе — собираем только ошибки.
@@ -89,9 +99,12 @@ abstract final class Monitoring {
       options.attachViewHierarchy = false;
       // release SDK определяет сам из package_info (version+build) —
       // регрессии считаются по номеру сборки.
-      // GlitchTip не поддерживает dSYM → нативные стектрейсы приходят
-      // как <redacted>, App Hang события бесполезны без символизации.
-      options.enableAppHangTracking = false;
+      // Зависания интерфейса от 5 с — единственная метрика «Лиза висит».
+      // Стеки без символов (GlitchTip не принимает dSYM): важны число, версия
+      // и устройство (LABA-3005).
+      options.enableAppHangTracking =
+          PlatformInfos.isIOS || PlatformInfos.isMacOS;
+      options.appHangTimeoutInterval = const Duration(seconds: 5);
       // GlitchTip НЕ принимает Sentry sessions/release-health (session-endpoint
       // отвечает 4xx) — авто-трекинг сессий только шумит и не даёт liveness.
       // Живость флота меряем отдельным heartbeat-событием (см.

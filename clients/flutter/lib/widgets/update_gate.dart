@@ -22,6 +22,74 @@ Future<void> openUpdateUrl(String? url) async {
   await launchUrl(uri, mode: LaunchMode.externalApplication);
 }
 
+/// Платформа для инструкции обновления: у каждой свой путь установки.
+enum UpdatePlatform { android, windows, apple, other }
+
+UpdatePlatform currentUpdatePlatform() {
+  if (PlatformInfos.isAndroid) return UpdatePlatform.android;
+  if (PlatformInfos.isWindows) return UpdatePlatform.windows;
+  if (PlatformInfos.isIOS || PlatformInfos.isMacOS) return UpdatePlatform.apple;
+  return UpdatePlatform.other;
+}
+
+/// Android и Windows качают файл прямо по кнопке, Apple — открывает TestFlight.
+bool isDirectDownload(UpdatePlatform p) =>
+    p == UpdatePlatform.android || p == UpdatePlatform.windows;
+
+/// «Обновить»: на Android/Windows — прямая ссылка на файл (если сервер её
+/// отдал), иначе прежняя ссылка обновления.
+Future<void> openUpdateTarget(UpdatePolicy policy, {UpdatePlatform? platform}) {
+  final direct = isDirectDownload(platform ?? currentUpdatePlatform());
+  final download = (policy.downloadUrl ?? '').trim();
+  return openUpdateUrl(
+    direct && download.isNotEmpty ? download : policy.updateUrl,
+  );
+}
+
+/// Пошаговая инструкция обновления под устройство. Показывается только своя.
+class UpdateInstructions extends StatelessWidget {
+  const UpdateInstructions({required this.platform, super.key});
+
+  final UpdatePlatform platform;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = L10n.of(context);
+    final steps = switch (platform) {
+      UpdatePlatform.android => [
+        l10n.updateStepsAndroid1,
+        l10n.updateStepsAndroid2,
+        l10n.updateStepsAndroid3,
+      ],
+      UpdatePlatform.windows => [
+        l10n.updateStepsWindows1,
+        l10n.updateStepsWindows2,
+        l10n.updateStepsWindows3,
+      ],
+      UpdatePlatform.apple => [l10n.updateStepsApple1, l10n.updateStepsApple2],
+      UpdatePlatform.other => <String>[],
+    };
+    if (steps.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return Column(
+      key: Key('update_instructions_${platform.name}'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(l10n.updateStepsTitle, style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        for (var i = 0; i < steps.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              '${i + 1}. ${steps[i]}',
+              style: theme.textTheme.bodyMedium,
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 /// «15 октября» — без обратного отсчёта по часам (требование ТЗ).
 String formatUpdateDeadline(BuildContext context, DateTime deadline) =>
     DateFormat(
@@ -41,10 +109,14 @@ class UpdateGate extends StatefulWidget {
     required this.child,
     @visibleForTesting this.controller,
     @visibleForTesting this.hasActiveCall,
+    @visibleForTesting this.platform,
     super.key,
   });
 
   final Widget child;
+
+  /// Подмена платформы для тестов; в приложении — текущая.
+  final UpdatePlatform? platform;
 
   /// Подмена для тестов; в приложении — контроллер из [Matrix].
   final UpdatePolicyController? controller;
@@ -76,7 +148,10 @@ class _UpdateGateState extends State<UpdateGate> {
   bool _hardDismissed = false;
   bool _softMarked = false;
   bool _showHelp = false;
+  bool _downloadStarted = false;
   Timer? _busyTimer;
+
+  UpdatePlatform get _platform => widget.platform ?? currentUpdatePlatform();
 
   /// Экран, для которого уже записан `prompted`: скрытие на время набора и
   /// повторный показ того же экрана — не новый запрос обновления.
@@ -186,8 +261,17 @@ class _UpdateGateState extends State<UpdateGate> {
               policy: UpdatePolicyController.current.value,
               postponesLeft: _controller.postponesLeft,
               showHelp: _showHelp,
-              onUpdate: () =>
-                  openUpdateUrl(UpdatePolicyController.current.value.updateUrl),
+              platform: _platform,
+              downloadStarted: _downloadStarted,
+              onUpdate: () {
+                if (isDirectDownload(_platform)) {
+                  setState(() => _downloadStarted = true);
+                }
+                openUpdateTarget(
+                  UpdatePolicyController.current.value,
+                  platform: _platform,
+                );
+              },
               onPostpone: _postpone,
               onViewChats: _viewChats,
               onHelp: () => setState(() => _showHelp = !_showHelp),
@@ -204,6 +288,8 @@ class _UpdateScreen extends StatelessWidget {
     required this.policy,
     required this.postponesLeft,
     required this.showHelp,
+    required this.platform,
+    required this.downloadStarted,
     required this.onUpdate,
     required this.onPostpone,
     required this.onViewChats,
@@ -214,6 +300,8 @@ class _UpdateScreen extends StatelessWidget {
   final UpdatePolicy policy;
   final int postponesLeft;
   final bool showHelp;
+  final UpdatePlatform platform;
+  final bool downloadStarted;
   final VoidCallback onUpdate;
   final VoidCallback onPostpone;
   final VoidCallback onViewChats;
@@ -257,13 +345,9 @@ class _UpdateScreen extends StatelessWidget {
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodyLarge,
                   ),
-                  if (PlatformInfos.isIOS || PlatformInfos.isMacOS) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      l10n.updateTestFlightHint,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall,
-                    ),
+                  if (platform != UpdatePlatform.other) ...[
+                    const SizedBox(height: 16),
+                    UpdateInstructions(platform: platform),
                   ],
                   const SizedBox(height: 24),
                   FilledButton(
@@ -271,6 +355,15 @@ class _UpdateScreen extends StatelessWidget {
                     onPressed: onUpdate,
                     child: Text(l10n.updateNow),
                   ),
+                  if (downloadStarted && isDirectDownload(platform)) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      l10n.updateDownloadStarted,
+                      key: const Key('update_gate_download_hint'),
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   if (hard)
                     OutlinedButton(

@@ -22,7 +22,6 @@ import 'package:liza/pages/chat_list/chat_list_body.dart';
 import 'liza_flows.dart';
 
 const _team = String.fromEnvironment('DEMO_TEAM');
-const _books = String.fromEnvironment('DEMO_BOOKS');
 
 Future<void> _settle(WidgetTester t, [int ms = 1500]) async {
   final end = DateTime.now().add(Duration(milliseconds: ms));

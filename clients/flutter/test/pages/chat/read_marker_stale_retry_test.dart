@@ -92,7 +92,10 @@ class _ReceiptApi extends FakeMatrixApi {
 }
 
 class _MatrixState extends liza_matrix.MatrixState {
-  _MatrixState(this.testClient);
+  _MatrixState(this.testClient, this._store);
+  final SharedPreferences _store;
+  @override
+  SharedPreferences get store => _store;
   Client testClient;
   @override
   Client get client => testClient;
@@ -159,7 +162,7 @@ void main() {
     client.backgroundSync = false;
     await client.abortSync();
     client.rooms.clear();
-    matrixState = _MatrixState(client);
+    matrixState = _MatrixState(client, await SharedPreferences.getInstance());
     AppBadge.bindPrimary(matrixState, () => client);
     room = Room(
       id: '!ack:example.invalid',

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
+import 'package:liza/utils/release_channel.dart';
 import 'package:liza/utils/update_policy.dart';
 
 /// Определяет платформу гостя веб-клиента по User-Agent.
@@ -51,11 +52,15 @@ class VersionGateService {
     int? currentBuildOverride,
     String? webPlatformKey,
     String? packageNameOverride,
+    ReleaseChannel? channelOverride,
+    String? currentVersionOverride,
   })  : _http = httpClient ?? http.Client(),
         _platformKeyOverride = platformKeyOverride,
         _currentBuildOverride = currentBuildOverride,
         _webPlatformKey = webPlatformKey,
-        _packageNameOverride = packageNameOverride;
+        _packageNameOverride = packageNameOverride,
+        _channelOverride = channelOverride,
+        _currentVersionOverride = currentVersionOverride;
 
   // Сентинел для параметра platformKeyOverride: отличает "не задан, определяй
   // платформу сам" (значение по умолчанию) от явного null = "платформа не
@@ -69,6 +74,12 @@ class VersionGateService {
 
   /// Bundle id, заданный извне (тесты). null — спросить у [PackageInfo].
   final String? _packageNameOverride;
+
+  /// Канал установки, заданный извне (тесты). null — определить по чеку.
+  final ReleaseChannel? _channelOverride;
+
+  /// Маркетинговая версия клиента (2.4.1), заданная извне (тесты).
+  final String? _currentVersionOverride;
 
   /// Платформа гостя в вебе (см. [detectWebPlatformKey]). Передаётся снаружи,
   /// чтобы сервис не зависел от dart:html и оставался тестируемым.
@@ -110,6 +121,27 @@ class VersionGateService {
 
   static const _bundleKeyedPlatforms = {'ios', 'macos'};
 
+  /// Канал установки; осмысленен только на iOS/macOS. Определение не должно
+  /// ронять проверку версии: сбой = [ReleaseChannel.unknown] (прежнее поведение).
+  Future<ReleaseChannel> _channel(String platform) async {
+    if (!_bundleKeyedPlatforms.contains(platform)) return ReleaseChannel.unknown;
+    if (_channelOverride != null) return _channelOverride;
+    try {
+      return await ReleaseChannelDetector.instance.detect();
+    } catch (_) {
+      return ReleaseChannel.unknown;
+    }
+  }
+
+  Future<String?> _currentVersion() async {
+    if (_currentVersionOverride != null) return _currentVersionOverride;
+    try {
+      return (await PackageInfo.fromPlatform()).version;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<int?> _currentBuild() async {
     if (_currentBuildOverride != null) return _currentBuildOverride;
     final info = await PackageInfo.fromPlatform();
@@ -126,12 +158,20 @@ class VersionGateService {
       final clientBuild = kIsWeb ? null : await _currentBuild();
       if (!kIsWeb && clientBuild == null) return VersionGateResult.none;
       final bundleId = await _bundleId(platform);
-      final uri = Uri.parse('$baseUrl/version/$platform').replace(
-        queryParameters: bundleId == null ? null : {'bundle': bundleId},
-      );
+      final channel = await _channel(platform);
+      final query = {
+        if (bundleId != null) 'bundle': bundleId,
+        if (channel.queryValue != null) 'channel': channel.queryValue!,
+      };
+      // Пустая карта дала бы «…/version/android?» — прежний URL без параметров.
+      final uri = Uri.parse('$baseUrl/version/$platform')
+          .replace(queryParameters: query.isEmpty ? null : query);
       final resp = await _http.get(uri).timeout(_timeout);
       if (resp.statusCode != 200) return VersionGateResult.none;
       final data = jsonDecode(resp.body) as Map<String, dynamic>;
+      if (channel == ReleaseChannel.appstore) {
+        return _storeResult(data, await _currentVersion());
+      }
       final latestBuild = (data['build'] as num?)?.toInt();
       final installUrl = data['install_url'] as String?;
       if (latestBuild == null) {
@@ -149,6 +189,32 @@ class VersionGateService {
     } catch (_) {
       return VersionGateResult.none;
     }
+  }
+
+  /// Установка из App Store: новая версия — только та, что вышла в магазин, а
+  /// сравниваются маркетинговые версии (в магазине новая сборка под тем же
+  /// номером версии выйти не может). Нет версии или не разобрали — плашки нет.
+  VersionGateResult _storeResult(Map<String, dynamic> data, String? current) {
+    final latest = data['version'] as String?;
+    final url = data['update_url'] as String?;
+    if (latest == null || current == null || url == null) {
+      return VersionGateResult.none;
+    }
+    // Сервер, ещё не знающий про канал, отдаёт TestFlight-строку (itms-beta://).
+    // Человеку из магазина эта ссылка бесполезна — без https-ссылки магазина
+    // плашки нет, как бы ни сравнились версии.
+    final host = Uri.tryParse(url)?.host;
+    if (host != 'apps.apple.com' && host != 'itunes.apple.com') {
+      return VersionGateResult.none;
+    }
+    if (compareMarketingVersions(latest, current) <= 0) {
+      return VersionGateResult.none;
+    }
+    return VersionGateResult(
+      needsUpdate: true,
+      updateUrl: url,
+      latestVersion: latest,
+    );
   }
 
   /// Этап обязательного обновления для этой сборки (`GET /policy`).
@@ -169,10 +235,12 @@ class VersionGateService {
     if (build == null) return null;
     try {
       final bundleId = await _bundleId(platform);
+      final channel = await _channel(platform);
       final uri = Uri.parse('$baseUrl/policy/$platform').replace(
         queryParameters: {
           'build': '$build',
           if (bundleId != null) 'bundle': bundleId,
+          if (channel.queryValue != null) 'channel': channel.queryValue!,
         },
       );
       final resp = await _http.get(uri).timeout(_timeout);
@@ -183,7 +251,16 @@ class VersionGateService {
       }
       if (resp.statusCode != 200) return (build: build, policy: null);
       final data = jsonDecode(resp.body) as Map<String, dynamic>;
-      return (build: build, policy: UpdatePolicy.fromJson(data));
+      final policy = UpdatePolicy.fromJson(data);
+      // Обязательные этапы ведут в TestFlight, которого у человека из App Store
+      // нет: даже если сервер ещё не знает про канал, этап ему не показываем.
+      // Остальные поля (например dm_encryption) сохраняются.
+      return (
+        build: build,
+        policy: channel == ReleaseChannel.appstore
+            ? policy.withStage(UpdateStage.none)
+            : policy,
+      );
     } catch (_) {
       return (build: build, policy: null);
     }
@@ -203,4 +280,32 @@ class VersionGateService {
       return null;
     }
   }
+}
+
+/// Сравнение маркетинговых версий вида `2.4.1` (суффикс `+сборка` и `-метка`
+/// отбрасываются). Положительное — [a] новее [b]. Если одну из версий не
+/// разобрать, возвращает 0: «не новее» — плашку лучше пропустить, чем показать
+/// ложную.
+int compareMarketingVersions(String a, String b) {
+  List<int>? parse(String v) {
+    final core = v.trim().split(RegExp(r'[+\-]')).first;
+    final nums = <int>[];
+    for (final p in core.split('.')) {
+      final n = int.tryParse(p);
+      if (n == null) return null;
+      nums.add(n);
+    }
+    return nums;
+  }
+
+  final x = parse(a);
+  final y = parse(b);
+  if (x == null || y == null) return 0;
+  final len = x.length > y.length ? x.length : y.length;
+  for (var i = 0; i < len; i++) {
+    final xi = i < x.length ? x[i] : 0;
+    final yi = i < y.length ? y[i] : 0;
+    if (xi != yi) return xi.compareTo(yi);
+  }
+  return 0;
 }

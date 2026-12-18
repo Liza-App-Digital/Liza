@@ -63,6 +63,11 @@ from synapse.federation.federation_base import (
 )
 from synapse.federation.persistence import TransactionActions
 from synapse.federation.units import Edu, Transaction, serialize_and_filter_pdus
+from synapse.handlers.liza_history_access import (
+    HISTORY_ROOM_ADMISSION_LOCK,
+    assert_federation_allowed_for_history_room,
+    is_protected_history_room,
+)
 from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
 from synapse.http.servlet import assert_params_in_dict
 from synapse.logging.context import (
@@ -719,6 +724,7 @@ class FederationServer(FederationBase):
             update=False,
         )
         pdu = await self.handler.on_make_join_request(origin, room_id, user_id)
+        await assert_federation_allowed_for_history_room(self.store, room_id)
         return {"event": pdu.get_templated_pdu_json(), "room_version": room_version}
 
     async def on_invite_request(
@@ -747,7 +753,11 @@ class FederationServer(FederationBase):
             errmsg = f"event id {pdu.event_id}: {e}"
             logger.warning("%s", errmsg)
             raise SynapseError(403, errmsg, Codes.FORBIDDEN)
-        ret_pdu = await self.handler.on_invite_request(origin, pdu, room_version)
+        async with self._worker_lock_handler.acquire_read_write_lock(
+            HISTORY_ROOM_ADMISSION_LOCK, pdu.room_id, write=False
+        ):
+            await assert_federation_allowed_for_history_room(self.store, pdu.room_id)
+            ret_pdu = await self.handler.on_invite_request(origin, pdu, room_version)
         time_now = self._clock.time_msec()
         return {"event": ret_pdu.get_pdu_json(time_now)}
 
@@ -1026,20 +1036,25 @@ class FederationServer(FederationBase):
             logger.warning("%s", errmsg)
             raise SynapseError(403, errmsg, Codes.FORBIDDEN)
 
-        try:
-            return await self._federation_event_handler.on_send_membership_event(
-                origin, event
-            )
-        except PartialStateConflictError:
-            # The room was un-partial stated while we were persisting the event.
-            # Try once more, with full state this time.
-            logger.info(
-                "Room %s was un-partial stated during `on_send_membership_event`, trying again.",
-                room_id,
-            )
-            return await self._federation_event_handler.on_send_membership_event(
-                origin, event
-            )
+        async with self._worker_lock_handler.acquire_read_write_lock(
+            HISTORY_ROOM_ADMISSION_LOCK, room_id, write=False
+        ):
+            await assert_federation_allowed_for_history_room(self.store, room_id)
+
+            try:
+                return await self._federation_event_handler.on_send_membership_event(
+                    origin, event
+                )
+            except PartialStateConflictError:
+                # The room was un-partial stated while we were persisting the event.
+                # Try once more, with full state this time.
+                logger.info(
+                    "Room %s was un-partial stated during `on_send_membership_event`, trying again.",
+                    room_id,
+                )
+                return await self._federation_event_handler.on_send_membership_event(
+                    origin, event
+                )
 
     async def on_event_auth(
         self, origin: str, room_id: str, event_id: str
@@ -1050,7 +1065,7 @@ class FederationServer(FederationBase):
             await self.check_server_matches_acl(origin_host, room_id)
 
             time_now = self._clock.time_msec()
-            auth_pdus = await self.handler.on_event_auth(event_id)
+            auth_pdus = await self.handler.on_event_auth(room_id, event_id)
             res = {"auth_chain": serialize_and_filter_pdus(auth_pdus, time_now)}
         return 200, res
 
@@ -1311,12 +1326,20 @@ class FederationServer(FederationBase):
                         # lock when deleting a room, which we would never do
                         # while holding the `_INBOUND_EVENT_HANDLING_LOCK_NAME`
                         # lock.
-                        async with self._worker_lock_handler.acquire_read_write_lock(
-                            NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id, write=False
-                        ):
-                            await self._federation_event_handler.on_receive_pdu(
-                                origin, event
+                        async with (
+                            self._worker_lock_handler.acquire_multi_read_write_lock(
+                                (
+                                    (NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id),
+                                    (HISTORY_ROOM_ADMISSION_LOCK, room_id),
+                                ),
+                                write=False,
                             )
+                        ):
+                            # Событие могло попасть в очередь до включения защиты.
+                            if not await is_protected_history_room(self.store, room_id):
+                                await self._federation_event_handler.on_receive_pdu(
+                                    origin, event
+                                )
                 except FederationError as e:
                     # XXX: Ideally we'd inform the remote we failed to process
                     # the event, but we can't return an error in the transaction
@@ -1378,8 +1401,18 @@ class FederationServer(FederationBase):
             sender_user_id, target_user_id, room_id, signed
         )
 
-    async def on_exchange_third_party_invite_request(self, event_dict: dict) -> None:
-        await self.handler.on_exchange_third_party_invite_request(event_dict)
+    async def on_exchange_third_party_invite_request(
+        self, room_id: str, event_dict: dict
+    ) -> None:
+        if event_dict.get("room_id") != room_id:
+            raise SynapseError(
+                400, "Room ID in body does not match path", Codes.BAD_JSON
+            )
+
+        async with self._worker_lock_handler.acquire_read_write_lock(
+            HISTORY_ROOM_ADMISSION_LOCK, room_id, write=False
+        ):
+            await self.handler.on_exchange_third_party_invite_request(event_dict)
 
     async def check_server_matches_acl(self, server_name: str, room_id: str) -> None:
         """Check if the given server is allowed by the server ACLs in the room
@@ -1391,6 +1424,8 @@ class FederationServer(FederationBase):
         Raises:
             AuthError if the server does not match the ACL
         """
+        await assert_federation_allowed_for_history_room(self.store, room_id)
+
         server_acl_evaluator = (
             await self._storage_controllers.state.get_server_acl_for_room(room_id)
         )

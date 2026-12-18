@@ -196,6 +196,13 @@ abstract class ClientManager {
         // room state. Без записи здесь partial-комната вернула бы getState=null
         // и скрытый участник всплывал бы в списке (тот же класс, что topology).
         'com.liza.chat.hidden_members',
+        // Маркер чата задачи скилла (mini_app_choice_content): по нему кнопка
+        // переиспользует уже созданный чат задачи. Читается по чужим комнатам —
+        // они partial, без записи здесь getState вернёт null и кнопка заведёт
+        // дубль. ⚠️ Внесено постфактум: маркеры, сохранённые до этой правки,
+        // не читаются, пока сервер не пришлёт state заново (фича — двухдневной
+        // давности, худший исход — один лишний чат задачи).
+        'com.liza.skill.task',
         // Запрет копирования/пересылки/сохранения (LABA-2541). Тот же класс,
         // третий рецидив: без записи здесь `Room.noForwards` в partial-комнате
         // читался как false, и защита молча не действовала до открытия
@@ -282,14 +289,17 @@ abstract class ClientManager {
             }
           : null,
     );
-    _registerLizaCommands(client);
+    registerLizaCommands(client);
     return client;
   }
 
   /// Кастомные slash-команды Liza, чтобы они появлялись в подсказках при вводе «/».
   /// Команды обрабатывают боты (Лиза/BotFather) — регистрация лишь шлёт триггер
   /// обычным текстом (parseCommands: false, иначе рекурсия), бот отвечает карточками.
-  static void _registerLizaCommands(Client client) {
+  /// Также закрывает `/invite` в личных чатах (добавление третьих лиц в DM
+  /// отключено до отдельной проработки).
+  @visibleForTesting
+  static void registerLizaCommands(Client client) {
     client.addCommand('myapps', (args, stdout) async {
       final room = args.room;
       if (room == null) return null;
@@ -301,6 +311,15 @@ abstract class ClientManager {
       if (room == null) return null;
       return room.sendTextEvent('/newapp', parseCommands: false);
     });
+    final originalInvite = client.commands['invite'];
+    if (originalInvite != null) {
+      client.addCommand('invite', (args, stdout) async {
+        if (args.room?.isDirectChat == true) {
+          throw CommandException('Cannot invite users to a direct chat');
+        }
+        return originalInvite(args, stdout);
+      });
+    }
   }
 
   static void sendInitNotification(String title, String body) async {

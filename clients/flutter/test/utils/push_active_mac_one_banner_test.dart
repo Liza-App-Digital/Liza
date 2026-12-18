@@ -168,6 +168,7 @@ void main() {
   });
 
   // AC:RL-macos-push-active-one-banner/7
+  // AC:RL-badge-equals-list/7 — foreground-пуш без .badge (ledger:RL-badge-equals-list)
   test('Swift: .banner только для banner в активной ветке, открытый чат — []',
       () {
     final delegate =
@@ -186,7 +187,7 @@ void main() {
     expect(
       delegate,
       contains(
-        'pushAheadOfSync ? [.banner, .sound, .list, .badge] : [.sound, .list, .badge]',
+        'pushAheadOfSync ? [.banner, .sound, .list] : [.sound, .list]',
       ),
     );
     final activeRoom = delegate.indexOf('MacApnsPushPlugin.isActiveRoom(userInfo)');

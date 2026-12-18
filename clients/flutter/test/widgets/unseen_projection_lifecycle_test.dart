@@ -155,12 +155,25 @@ Future<Room> _seed(Client client, String name) async {
 
 // Matrix подписывается внутри fakeAsync, SQLite завершает работу через FFI.
 // Чередуем реальные callbacks и fake microtasks; никакого ручного reconcile.
-Future<void> _drain(WidgetTester tester) async {
-  for (var i = 0; i < 10; i++) {
+Future<void> _drain(WidgetTester tester, {List<Room>? rooms}) async {
+  // При одновременном запуске нескольких наборов SQLite может ещё читать
+  // второй аккаунт. Ждём окончания обеих операций, не задавая их результат.
+  final attempts = rooms == null ? 10 : 120;
+  for (var i = 0; i < attempts; i++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 15)),
     );
-    await tester.pump();
+    // Один шаг обрабатывает и Timer.run, которым обновляются строки
+    // после чтения из БД. Затем отдельно ждём анимацию счётчика.
+    await tester.pump(Duration.zero);
+    if (rooms != null &&
+        rooms.every((room) => UnseenOrderCache.lookup(room) != null)) {
+      await tester.pump(Duration.zero);
+      return;
+    }
+  }
+  if (rooms != null) {
+    fail('За время ожидания не завершилось чтение обоих аккаунтов');
   }
 }
 
@@ -278,11 +291,10 @@ void main() {
         for (final session in sessions) {
           session!.enabled = cohort;
         }
-        await _drain(tester);
-        await tester.pump();
+        await _drain(tester, rooms: [primaryRoom, secondaryRoom]);
         await tester.pump(const Duration(milliseconds: 300));
-        double? dot(String key) => tester
-            .widget<AnimatedContainer>(
+        double dot(String key) => tester
+            .getSize(
               find.descendant(
                 of: find.descendant(
                   of: find.byKey(ValueKey(key)),
@@ -291,8 +303,7 @@ void main() {
                 matching: find.byType(AnimatedContainer),
               ),
             )
-            .constraints
-            ?.maxHeight;
+            .height;
         FontWeight? weight(String name) =>
             tester.widget<Text>(find.text(name)).style?.fontWeight;
         expect(key.currentState!.client, same(primary));
@@ -325,8 +336,9 @@ void main() {
         expect(secondary.prevBatch, 'secondary-e3');
         expect(primaryRoom.lastEvent?.eventId, r'$e3');
         expect(secondaryRoom.lastEvent?.eventId, r'$e3');
-        expect(dot('primary-row'), 14);
-        expect(dot('secondary-row'), 14);
+        expect(dot('primary-row'), 20);
+        expect(dot('secondary-row'), 20);
+        expect(find.text('1+'), findsNWidgets(2));
         debugPrint('[lifecycle] e3 обоих аккаунтов подтверждён');
         await tester.runAsync(() async {
           final later = _event(
@@ -352,7 +364,7 @@ void main() {
           same(primary),
           reason: 'активный аккаунт не менялся',
         );
-        expect(dot('primary-row'), 14);
+        expect(dot('primary-row'), 20);
         expect(dot('secondary-row'), 0);
         expect(weight('Secondary'), isNull);
         expect(sessions.every((s) => s!.enabled == cohort), isTrue);

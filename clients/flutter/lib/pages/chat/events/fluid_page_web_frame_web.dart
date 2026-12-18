@@ -5,8 +5,8 @@ import 'package:flutter/widgets.dart';
 
 import 'package:web/web.dart' as web;
 
-Widget buildFluidPageWebFrame(String document) =>
-    _FluidPageWebFrame(document: document);
+Widget buildFluidPageWebFrame(String document, {required String sandbox}) =>
+    _FluidPageWebFrame(document: document, sandbox: sandbox);
 
 int _viewSeq = 0;
 
@@ -15,12 +15,13 @@ class _Slot {
   _Slot(this.iframe);
 }
 
-/// `sandbox` без `allow-scripts` и без `allow-same-origin`: непрозрачный origin,
-/// JS не исполняется (его и CSP запрещает), к хранилищу приложения доступа нет.
-/// `allow-popups*` — только чтобы ссылки «купить» открывались в новой вкладке.
+/// Изолированный `<iframe>` без `allow-same-origin`: непрозрачный origin
+/// закрывает странице доступ к хранилищу и токенам Лизы.
 class _FluidPageWebFrame extends StatefulWidget {
   final String document;
-  const _FluidPageWebFrame({required this.document});
+  final String sandbox;
+
+  const _FluidPageWebFrame({required this.document, required this.sandbox});
 
   @override
   State<_FluidPageWebFrame> createState() => _FluidPageWebFrameState();
@@ -34,7 +35,7 @@ class _FluidPageWebFrameState extends State<_FluidPageWebFrame> {
   void initState() {
     super.initState();
     final iframe = web.document.createElement('iframe') as web.HTMLIFrameElement
-      ..setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox')
+      ..setAttribute('sandbox', widget.sandbox)
       ..setAttribute('referrerpolicy', 'no-referrer')
       ..setAttribute('allow', '')
       ..style.border = 'none'

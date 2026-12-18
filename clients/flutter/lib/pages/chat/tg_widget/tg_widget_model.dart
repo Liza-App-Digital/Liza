@@ -232,16 +232,28 @@ bool tgWidgetHasDetails(String html) {
   return false;
 }
 
-/// Размеры пузыря профиля 1: ширина 200–600 (0 = по ширине пузыря), высота
-/// 50–600 (0 = по содержимому).
+/// Размеры пузыря профиля 1: ширина 200–720 (0 = по доступной ширине),
+/// высота 50–600 (0 = по содержимому).
 abstract final class TgWidgetSize {
   static const double minWidth = 200;
-  static const double maxWidth = 600;
+  static const double maxWidth = 720;
   static const double minHeight = 50;
   static const double maxHeight = 600;
 
   static double clampHeight(num h) =>
       h.toDouble().clamp(minHeight, maxHeight).toDouble();
+
+  /// Конечная ширина виджета с учётом доступной ширины строки ленты:
+  /// `0` заполняет доступное место, заданная ширина держит свой формат
+  /// (`compact`/`tall`/`card`/`banner`/`wide`) и сжимается на узком экране.
+  static double resolveWidth(int requested, double maxAvailable) {
+    final avail = maxAvailable.isFinite && maxAvailable > 0
+        ? maxAvailable
+        : maxWidth;
+    if (requested <= 0) return avail;
+    final clamped = requested.toDouble().clamp(minWidth, maxWidth).toDouble();
+    return clamped < avail ? clamped : avail;
+  }
 
   /// Высота, которую резервируем ДО загрузки: `height` или 50 при авто.
   /// Резерв нужен, чтобы появление виджета не сдвигало reverse-ленту.

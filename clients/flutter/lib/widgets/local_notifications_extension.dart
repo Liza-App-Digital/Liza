@@ -27,6 +27,7 @@ import 'package:liza/utils/push_helper.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/read_marker_logic.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/utils/strip_matrix_mentions.dart';
 import 'package:liza/widgets/liza_app.dart';
@@ -99,7 +100,7 @@ extension LocalNotificationsExtension on MatrixState {
     // «Активная комната» принадлежит активному клиенту: та же комната у ДРУГОГО
     // своего аккаунта уведомление не глушит (общий предикат с нативным путём —
     // RL-push-active-room-native-suppress).
-    if (pushInActiveRoomFor(
+    bool inActiveRoom() => pushInActiveRoomFor(
       roomId: roomId,
       activeRoomId: activeRoomId,
       activeClientName: client.clientName,
@@ -113,9 +114,8 @@ extension LocalNotificationsExtension on MatrixState {
             screenLocked: ScreenLockState.isLocked,
           ) ==
           ReadableForeground.full,
-    )) {
-      return skip(PushReason.activeRoom);
-    }
+    );
+    if (inActiveRoom()) return skip(PushReason.activeRoom);
     // Скрытую комнату (stories/обсуждение канала) нельзя открыть и «прочитать» —
     // её баннер завис бы неснимаемым, как фантомный бейдж. Тот же инвариант, что
     // у бейджа и у clearing-ветки push_helper.
@@ -125,7 +125,7 @@ extension LocalNotificationsExtension on MatrixState {
     // 2026-11-02: «пригласили куда-то», в списке пусто).
     if (skipsLocalBannerForHiddenRoom(
       isHiddenChat: event.room.isHiddenChat,
-      countsTowardAppBadge: event.room.countsTowardAppBadge,
+      unreadForBanner: event.room.unreadForBanner,
       isInvite: event.room.membership == Membership.invite,
     )) {
       return skip(PushReason.hiddenRoom);
@@ -151,10 +151,18 @@ extension LocalNotificationsExtension on MatrixState {
       );
       return skip(PushReason.apnsHandled);
     }
-    // macOS у скрытого окна: система баннер уже показала, а onMessage ещё не
-    // дошёл (App Nap) — проверка выше этого не видит. Спрашиваем шторку.
+    // macOS: у неактивной Лизы APNs-баннер система рисует сама. Ждём его и по
+    // найденному в шторке молчим — иначе на одно сообщение два баннера.
+    final unreadBefore = event.room.isUnreadOrInvited;
     if (PlatformInfos.isMacOS &&
-        (await backgroundPush?.isDeliveredByOs(event.eventId) ?? false)) {
+        (await backgroundPush?.awaitSystemBanner(
+              event.eventId,
+              clientName: event.room.client.clientName,
+              encrypted:
+                  event.room.encrypted ||
+                  event.originalSource?.type == EventTypes.Encrypted,
+            ) ??
+            false)) {
       Logs().v(
         '[Push] Skip local notification: macOS already shows APNs banner',
         event.eventId,
@@ -162,6 +170,21 @@ extension LocalNotificationsExtension on MatrixState {
       return skip(PushReason.apnsHandled);
     }
     if (!mounted) return skip(PushReason.failed);
+    if (PlatformInfos.isMacOS) {
+      // Пока ждали: открыли чат, прочитали или в комнате уже показано более
+      // новое (локальный id один на комнату — старое затёрло бы его).
+      if (inActiveRoom()) return skip(PushReason.activeRoom);
+      if (unreadBefore && !event.room.isUnreadOrInvited) {
+        return skip(PushReason.suppressRead);
+      }
+      final latest = event.room.lastEvent?.eventId;
+      if (latest != null &&
+          latest != event.eventId &&
+          ((backgroundPush?.isLocallyShown(latest) ?? false) ||
+              (backgroundPush?.isNativelyReceived(latest) ?? false))) {
+        return skip(PushReason.tooOld);
+      }
+    }
     // Отметку «показано» шлём ДО загрузки аватара (та ждёт сеть до 3 с): иначе
     // опоздавший APNs-пуш успеет проскочить нативный гейт и дать второй баннер.
     final reservation = backgroundPush?.markLocallyShown(
@@ -220,7 +243,9 @@ extension LocalNotificationsExtension on MatrixState {
             );
       }
 
-      _audioPlayer.play();
+      // Браузер отклоняет play() (NotAllowedError), пока на вкладке не было
+      // жеста пользователя; звук — необязательная часть уведомления.
+      unawaited(_audioPlayer.play().catchError((_) {}));
 
       html.Notification(
         title,
@@ -286,10 +311,12 @@ extension LocalNotificationsExtension on MatrixState {
         }
         switch (action!) {
           case DesktopNotificationActions.seen:
-            event.room.setReadMarker(
-              event.eventId,
-              mRead: event.eventId,
-              public: AppSettings.sendPublicReadReceipts.value,
+            unawaited(
+              sendReadMarkerViaOutbox(
+                event.room,
+                event.eventId,
+                writer: ReadReceiptWriter.desktopSeen,
+              ).catchError((_) {}),
             );
             break;
           case DesktopNotificationActions.openChat:
@@ -457,13 +484,13 @@ extension LocalNotificationsExtension on MatrixState {
 enum DesktopNotificationActions { seen, openChat }
 
 /// Скрытая комната не даёт локального баннера. Исключение — обычный инвайт:
-/// у него `countsTowardAppBadge` может быть ложным до догрузки состояния, но
+/// у него `unreadForBanner` может быть ложным до догрузки состояния, но
 /// скрытым (`isHiddenChat`) он не является. Скрытый инвайт глушится всегда.
 bool skipsLocalBannerForHiddenRoom({
   required bool isHiddenChat,
-  required bool countsTowardAppBadge,
+  required bool unreadForBanner,
   required bool isInvite,
 }) {
   if (isHiddenChat) return true;
-  return !countsTowardAppBadge && !isInvite;
+  return !unreadForBanner && !isInvite;
 }

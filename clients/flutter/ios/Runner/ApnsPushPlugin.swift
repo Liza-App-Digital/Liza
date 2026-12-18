@@ -47,6 +47,22 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
         return activeSingleClient
     }
 
+    /// Число на иконке ДО первой записи Dart (холодный старт и каждый возврат
+    /// из фона): `willEnterForeground` приходит раньше `resumed` у Flutter.
+    /// Это то, что увидел человек, — датчик `unread_badge` (LABA-3009).
+    private static var badgeObserver: NSObjectProtocol?
+    private static func observeBadgeBeforeDart() {
+        let capture = {
+            PrimaryBadgeSnapshot.capturePreShown(UIApplication.shared.applicationIconBadgeNumber,
+                                                 defaults: UserDefaults(suiteName: lizaAppGroup()))
+        }
+        capture()
+        guard badgeObserver == nil else { return }
+        badgeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { _ in capture() }
+    }
+
     public static func register(with registrar: FlutterPluginRegistrar) {
         let ch = FlutterMethodChannel(
             name: "com.prodamus.laba.liza/apns",
@@ -55,6 +71,7 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
         let instance = ApnsPushPlugin()
         registrar.addMethodCallDelegate(instance, channel: ch)
         channel = ch
+        observeBadgeBeforeDart()
 
         // If token arrived before Flutter was ready
         if let token = pendingToken {
@@ -172,6 +189,8 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
                 finish()
             }
             result(true)
+        case "badgeDiagnostics":
+            result(PrimaryBadgeSnapshot.diagnostics(defaults: UserDefaults(suiteName: lizaAppGroup())))
         case "saveBadgeCount":
             // Клиент-авторитетное число видимых непрочитанных → App Group, откуда
             // его читает NSE при закрытом приложении (вместо сырого counts.unread).

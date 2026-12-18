@@ -12,6 +12,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_list/unread_bubble.dart';
+import 'package:liza/pages/chat_list/chat_list_item.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_deletion.dart';
 import 'package:liza/utils/company_invite_gate.dart';
@@ -90,12 +91,14 @@ class SpaceView extends StatefulWidget {
   final String spaceId;
   final void Function() onBack;
   final void Function(Room room) onChatTab;
+  final void Function(Room, BuildContext, VoidCallback?)? onChatContext;
   final String? activeChat;
 
   const SpaceView({
     required this.spaceId,
     required this.onBack,
     required this.onChatTab,
+    this.onChatContext,
     required this.activeChat,
     super.key,
   });
@@ -749,6 +752,41 @@ class _SpaceViewState extends State<SpaceView> {
                         if (!displayname.toLowerCase().contains(filter)) {
                           return const SizedBox.shrink();
                         }
+                        void editRoom() =>
+                            _showSpaceChildEditMenu(context, item.roomId);
+                        // Иерархия определяет состав списка. Превью и черновик
+                        // допустимы только для чата с подтверждённым участием.
+                        if (knownRoom != null &&
+                            knownRoom.membership == Membership.join &&
+                            !knownRoom.isSpace) {
+                          final showActions = widget.onChatContext;
+                          return ChatListItem(
+                            knownRoom,
+                            key: ValueKey(knownRoom.id),
+                            activeChat: widget.activeChat == knownRoom.id,
+                            surface: 'space',
+                            onTap: () => widget.onChatTab(knownRoom),
+                            onLongPress: (ctx) {
+                              void manage() {
+                                if (mounted &&
+                                    ctx.mounted &&
+                                    canCreateChatInSpace(room)) {
+                                  _showSpaceChildEditMenu(ctx, knownRoom.id);
+                                }
+                              }
+
+                              if (showActions != null) {
+                                showActions(
+                                  knownRoom,
+                                  ctx,
+                                  isAdmin ? manage : null,
+                                );
+                              } else if (isAdmin) {
+                                manage();
+                              }
+                            },
+                          );
+                        }
                         var joinedRoom = knownRoom;
                         if (joinedRoom?.membership == Membership.leave) {
                           joinedRoom = null;
@@ -769,86 +807,91 @@ class _SpaceViewState extends State<SpaceView> {
                                 ? theme.colorScheme.secondaryContainer
                                 : Colors.transparent,
                             child: HoverBuilder(
-                              builder: (context, hovered) => ListTile(
-                                visualDensity: const VisualDensity(
-                                  vertical: -0.5,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                                onTap: joinedRoom != null
-                                    ? () => widget.onChatTab(joinedRoom!)
-                                    : () => _joinChildRoom(item),
-                                onLongPress: isAdmin
-                                    ? () {
-                                        HapticFeedback.mediumImpact();
-                                        _showSpaceChildEditMenu(
-                                          context,
-                                          item.roomId,
-                                        );
-                                      }
-                                    : null,
-                                leading: hovered && isAdmin
-                                    ? SizedBox.square(
-                                        dimension: avatarSize,
-                                        child: IconButton(
-                                          splashRadius: avatarSize,
-                                          iconSize: 14,
-                                          style: IconButton.styleFrom(
-                                            foregroundColor: theme
-                                                .colorScheme
-                                                .onTertiaryContainer,
-                                            backgroundColor: theme
-                                                .colorScheme
-                                                .tertiaryContainer,
+                              builder: (context, hovered) => GestureDetector(
+                                onSecondaryTap: isAdmin ? editRoom : null,
+                                child: ListTile(
+                                  visualDensity: const VisualDensity(
+                                    vertical: -0.5,
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  onTap: joinedRoom != null
+                                      ? () => widget.onChatTab(joinedRoom!)
+                                      : () => _joinChildRoom(item),
+                                  onLongPress: isAdmin
+                                      ? () {
+                                          HapticFeedback.mediumImpact();
+                                          editRoom();
+                                        }
+                                      : null,
+                                  leading: hovered && isAdmin
+                                      ? SizedBox.square(
+                                          dimension: avatarSize,
+                                          child: IconButton(
+                                            splashRadius: avatarSize,
+                                            iconSize: 14,
+                                            style: IconButton.styleFrom(
+                                              foregroundColor: theme
+                                                  .colorScheme
+                                                  .onTertiaryContainer,
+                                              backgroundColor: theme
+                                                  .colorScheme
+                                                  .tertiaryContainer,
+                                            ),
+                                            onPressed: editRoom,
+                                            icon: const Icon(
+                                              Icons.edit_outlined,
+                                            ),
                                           ),
-                                          onPressed: () =>
-                                              _showSpaceChildEditMenu(
-                                                context,
-                                                item.roomId,
-                                              ),
-                                          icon: const Icon(Icons.edit_outlined),
+                                        )
+                                      : Avatar(
+                                          size: avatarSize,
+                                          mxContent: item.avatarUrl,
+                                          name: '#',
+                                          backgroundColor: theme
+                                              .colorScheme
+                                              .surfaceContainer,
+                                          textColor:
+                                              item.name?.darkColor ??
+                                              theme.colorScheme.onSurface,
+                                          border: item.roomType == 'm.space'
+                                              ? BorderSide(
+                                                  color: theme
+                                                      .colorScheme
+                                                      .surfaceContainerHighest,
+                                                )
+                                              : null,
+                                          borderRadius:
+                                              item.roomType == 'm.space'
+                                              ? BorderRadius.circular(
+                                                  AppConfig.borderRadius / 4,
+                                                )
+                                              : null,
                                         ),
-                                      )
-                                    : Avatar(
-                                        size: avatarSize,
-                                        mxContent: item.avatarUrl,
-                                        name: '#',
-                                        backgroundColor:
-                                            theme.colorScheme.surfaceContainer,
-                                        textColor:
-                                            item.name?.darkColor ??
-                                            theme.colorScheme.onSurface,
-                                        border: item.roomType == 'm.space'
-                                            ? BorderSide(
-                                                color: theme
-                                                    .colorScheme
-                                                    .surfaceContainerHighest,
-                                              )
-                                            : null,
-                                        borderRadius: item.roomType == 'm.space'
-                                            ? BorderRadius.circular(
-                                                AppConfig.borderRadius / 4,
-                                              )
-                                            : null,
-                                      ),
-                                title: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Opacity(
-                                        opacity: joinedRoom == null ? 0.5 : 1,
-                                        child: Text(
-                                          displayname,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
+                                  title: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Opacity(
+                                          opacity: joinedRoom == null ? 0.5 : 1,
+                                          child: Text(
+                                            displayname,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    if (joinedRoom != null)
-                                      UnreadBubble(room: joinedRoom, surface: 'space')
-                                    else
-                                      const Icon(Icons.chevron_right_outlined),
-                                  ],
+                                      if (joinedRoom != null)
+                                        UnreadBubble(
+                                          room: joinedRoom,
+                                          surface: 'space',
+                                        )
+                                      else
+                                        const Icon(
+                                          Icons.chevron_right_outlined,
+                                        ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),

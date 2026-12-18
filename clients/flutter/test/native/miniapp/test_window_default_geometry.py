@@ -1,8 +1,11 @@
-"""Исполнимый host-страж production-функций геометрии C++ и Swift.
+"""Исполнимый host-страж единой дефолтной геометрии C++ и Swift.
 
 WinAPI/screenArea заменены моделями; это НЕ native ОС/Flutter runtime.
-Legacy HTML geometry: mini App с17.11 имеет отдельную policy.
+С 14.12.2026 все три вида отдельных окон (miniApp, widget, html) разделяют
+единую политику геометрии: дефолт по рамке Лизы (fallback 960×700), минимум
+393×520 dp; прежняя legacy-ветка HTML 90%/800×600 снята.
 ledger:RL-miniapp-detached-window
+ledger:RL-widget-expanded-window
 ledger:RL-liza-liquid-page
 """
 from pathlib import Path
@@ -42,80 +45,95 @@ class DefaultGeometryTest(unittest.TestCase):
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
-    def test_windows_html_frame_90_percent_centered_on_main_monitor_each_present(self):
+    def test_windows_shared_default_frame_and_minimum_across_all_kinds(self):
         source = WINDOWS.read_text()
-        constants = '\n'.join(re.findall(r'constexpr int kMin(?:Width|Height) = \d+;', source))
+        self.assertNotIn('RECT DefaultFrame(', source)
+        self.assertNotIn('SIZE FitWindowSize(', source)
+        constants = '\n'.join(re.findall(r'constexpr int kMiniAppMin(?:Width|Height) = \d+;', source))
         functions = '\n'.join(function(source, signature) for signature in [
-            'LONG FrameInset(', 'RECT WorkArea(', 'SIZE FitWindowSize(',
-            'RECT DefaultFrame(', 'RECT PresentationFrame(', 'void PlaceDefault(',
+            'RECT WorkArea(', 'RECT MiniAppVisibleArea(', 'SIZE MiniAppAvailableSize(',
+            'SIZE MinimumWindowSize(', 'RECT MiniAppDefaultFrame(',
+            'RECT PresentationFrame(', 'bool HasMonitorPlacement(', 'void PlaceDefault(',
         ])
         prefix = r'''
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <vector>
+#include <cstdint>
 #include <map>
-using LONG=int; using UINT=unsigned; using HWND=int; using HMONITOR=int;
+#include <optional>
+#include <string>
+#include <vector>
+using LONG=int; using UINT=unsigned; using HWND=int; using HMONITOR=void*;
 struct RECT { LONG left,top,right,bottom; };
 struct SIZE { LONG cx,cy; };
 struct MONITORINFO { UINT cbSize; RECT rcWork; };
-constexpr int SM_CXSIZEFRAME=1, SM_CXPADDEDBORDER=2;
-constexpr UINT MONITOR_DEFAULTTONEAREST=2, SWP_NOZORDER=1, SWP_NOACTIVATE=2, SWP_NOSIZE=4;
-RECT main_area{}, child_area{}, frame{};
-UINT main_dpi=96, child_dpi=144;
-HWND main_window=1;
-struct GeometryBinding { bool mini_app=false; };
-bool HasMonitorPlacement(HWND) { return false; }
+constexpr UINT MONITOR_DEFAULTTOPRIMARY=1, MONITOR_DEFAULTTONEAREST=2, SWP_NOZORDER=1, SWP_NOACTIVATE=2, SWP_NOSIZE=4;
+struct GeometryBinding { std::string account; std::string kind; int64_t generation=0; };
+struct PreferredSize { double width; double height; };
+struct PreferredPosition { double x; double y; };
+struct MonitorPlacement { wchar_t monitor[256]{}; PreferredSize size{}; PreferredPosition position{}; };
 struct GeometryState { GeometryBinding binding{}; };
 struct Observer { GeometryState geometry{}; };
 std::map<HWND,Observer> g_visibility{{1,{}},{2,{}}};
-RECT MiniAppDefaultFrame(HWND,const GeometryBinding&) { assert(false); return {}; }
+RECT main_area{}, child_area{}, main_frame{}, frame{};
+UINT main_dpi=96, child_dpi=144;
+HWND main_window=1;
 std::vector<UINT> placements;
 HWND MiniAppMainWindow() { return main_window; }
-HMONITOR MonitorFromWindow(HWND window,UINT) { return window==1 ? 1 : 2; }
+std::optional<RECT> MainWindowFrame() { return main_window ? std::optional<RECT>(main_frame) : std::nullopt; }
+std::optional<MonitorPlacement> ReadMonitorPlacement(const GeometryBinding&) { return std::nullopt; }
+std::optional<PreferredSize> ReadPreferredSize(const GeometryBinding&) { return std::nullopt; }
+std::optional<PreferredPosition> ReadPreferredPosition(const GeometryBinding&) { return std::nullopt; }
+HMONITOR FindMonitor(const std::wstring&) { return nullptr; }
+HMONITOR MonitorFromWindow(HWND window,UINT) { return reinterpret_cast<HMONITOR>(window==1 ? 1 : 2); }
+HMONITOR MonitorFromWindow(std::nullptr_t,UINT) { return reinterpret_cast<HMONITOR>(1); }
 bool GetMonitorInfo(HMONITOR monitor,MONITORINFO* info) {
-  info->rcWork=monitor==1 ? main_area : child_area; return true;
+  info->rcWork=monitor==reinterpret_cast<HMONITOR>(1) ? main_area : child_area; return true;
 }
-UINT FlutterDesktopGetDpiForMonitor(HMONITOR monitor) { return monitor==1 ? main_dpi : child_dpi; }
+bool GetWindowRect(HWND,RECT* rect) { *rect=frame; return true; }
 UINT GetDpiForWindow(HWND window) { return window==1 ? main_dpi : child_dpi; }
 int MulDiv(int value,UINT numerator,int denominator) {
   return static_cast<int>(std::lround(value*double(numerator)/denominator));
 }
-LONG GetSystemMetricsForDpi(int metric,UINT dpi) { return MulDiv(metric==1 ? 8 : 4,dpi,96); }
 bool SetWindowPos(HWND,std::nullptr_t,LONG x,LONG y,LONG w,LONG h,UINT flags) {
   placements.push_back(flags);
   if (!(flags & SWP_NOSIZE)) frame={x,y,x+w,y+h};
-  // Перенос меняет DPI окна прежде второго прохода PlaceDefault.
   child_dpi=main_dpi;
+  child_area=main_area;
   return true;
 }
 '''
         suffix = r'''
-void Check(const RECT& actual,const RECT& area) {
-  const double w=area.right-area.left, h=area.bottom-area.top;
-  // Legacy HTML: обе стороны допуска90% frame, не client.
-  assert(std::abs((actual.right-actual.left)-w*0.9)<=1);
-  assert(std::abs((actual.bottom-actual.top)-h*0.9)<=1);
-  assert(std::abs((actual.left+actual.right)-(area.left+area.right))<=1);
-  assert(std::abs((actual.top+actual.bottom)-(area.top+area.bottom))<=1);
-}
 int main() {
-  for (auto area : {RECT{0,0,1920,1040}, RECT{-2560,40,0,1440},
-                    RECT{100,-1200,3940,960}, RECT{0,0,640,480}, RECT{5,9,1371,737}}) {
-    for (UINT dpi : {96u,144u,192u}) {
-      main_window=1; main_area=area; main_dpi=dpi;
-      child_area={0,0,800,600}; child_dpi=96;
-      Check(DefaultFrame(2),main_area);
-      placements.clear(); PlaceDefault(2); Check(frame,main_area);
-      assert(placements.size()==2 && (placements[0]&SWP_NOSIZE) && !(placements[1]&SWP_NOSIZE));
-      frame={0,0,450,400}; // Предыдущее ручное уменьшение не влияет на новое окно.
-      PlaceDefault(2); Check(frame,main_area);
-      // Legacy HTML: прежний минимум client dp + рамка, clamp.
-      const SIZE min=FitWindowSize(kMinWidth,kMinHeight,dpi,main_area);
-      const LONG inset=FrameInset(dpi);
-      assert(min.cx==std::min(MulDiv(800,dpi,96)+2*inset,(area.right-area.left)*9/10));
-      assert(min.cy==std::min(MulDiv(600,dpi,96)+inset,(area.bottom-area.top)*9/10));
-      main_window=0; Check(DefaultFrame(2),child_area); // fallback без Лизы.
+  const RECT areas[]{{0,0,1920,1040}, {-2560,40,0,1440}, {100,-1200,3940,960}, {0,0,640,480}};
+  for (const auto& area : areas) {
+    for (UINT dpi : {96u, 144u, 192u}) {
+      main_window=1; main_area=area; child_area={0,0,800,600};
+      main_dpi=dpi; child_dpi=96;
+      const LONG mw=std::min(area.right-area.left, MulDiv(960,dpi,96));
+      const LONG mh=std::min(area.bottom-area.top, MulDiv(700,dpi,96));
+      main_frame={area.left+20, area.top+15, area.left+20+mw, area.top+15+mh};
+      const RECT visible{std::max(area.left,main_frame.left), std::max(area.top,main_frame.top),
+                         std::min(area.right,main_frame.right), std::min(area.bottom,main_frame.bottom)};
+      const LONG cap_w=visible.right-visible.left, cap_h=visible.bottom-visible.top;
+      for (const char* kind : {"miniApp", "widget", "html"}) {
+        g_visibility[2].geometry.binding={"@u:test", kind, 1};
+        placements.clear();
+        PlaceDefault(2);
+        assert(placements.size()==2 && (placements[0]&SWP_NOSIZE) && !(placements[1]&SWP_NOSIZE));
+        assert(frame.right-frame.left==cap_w && frame.bottom-frame.top==cap_h);
+        assert(frame.left==visible.left && frame.top==visible.top);
+        const SIZE min=MinimumWindowSize(2);
+        assert(min.cx==std::min<LONG>(MulDiv(393,dpi,96), cap_w));
+        assert(min.cy==std::min<LONG>(MulDiv(520,dpi,96), cap_h));
+      }
+      // Fallback без главного окна Лизы — 960×700 dp, ограниченный work area.
+      main_window=0; child_area=area; child_dpi=dpi;
+      g_visibility[2].geometry.binding={"@u:test", "html", 1};
+      const RECT fallback=PresentationFrame(2);
+      assert(fallback.right-fallback.left==std::min<LONG>(area.right-area.left, MulDiv(960,dpi,96)));
+      assert(fallback.bottom-fallback.top==std::min<LONG>(area.bottom-area.top, MulDiv(700,dpi,96)));
     }
   }
 }
@@ -124,38 +142,32 @@ int main() {
                              prefix + constants + functions + suffix, 'cpp',
                              ['-std=c++17', '-Wall', '-Wextra', '-Werror'])
 
-    def test_macos_html_frame_90_percent_centered_each_present_and_minimum_clamp(self):
+    def test_macos_shared_default_frame_and_minimum_across_all_kinds(self):
         source = MACOS.read_text()
-        constants = '\n'.join(re.findall(r'  private static let (?:defaultSize|minimumSize) = NSSize[^\n]+', source))
-        functions = '\n'.join(function(source, signature) for signature in [
-            'private static func fit(', 'private static func defaultFrame(',
-        ])
-        harness = '''
-import Cocoa
-class MiniAppWindowPlugin {
-  static var area = NSRect.zero
-  private static func screenArea() -> NSRect { return area }
-''' + constants + '\n' + functions + '''
-  static func check() {
-    let f = defaultFrame()
-    // Legacy HTML: внешний frame ровно90% каждой оси.
-    precondition(abs(f.width - area.width * 0.9) < 0.001, "frame width must be 90%")
-    precondition(abs(f.height - area.height * 0.9) < 0.001, "frame height must be 90%")
-    precondition(abs(f.midX - area.midX) < 0.001)
-    precondition(abs(f.midY - area.midY) < 0.001)
-    // Legacy HTML: прежний minimum800×600 с fit.
-    let minimum = fit(minimumSize)
-    precondition(minimum.width == min(800, area.width * 0.9))
-    precondition(minimum.height == min(600, area.height * 0.9))
-    precondition(defaultFrame() == f) // Нет памяти о прошлой геометрии.
-  }
+        self.assertNotIn('private static func defaultFrame(', source)
+        self.assertNotIn('private static let minimumSize', source)
+        helpers = source.split('// BEGIN MINIAPP WINDOW PREFERENCES', 1)[1]
+        helpers = helpers.split('\n', 1)[1].split('// END MINIAPP WINDOW PREFERENCES', 1)[0]
+        harness = 'import Cocoa\n' + helpers + r'''
+for kind in ["miniApp", "widget", "html"] {
+  let ctx = MiniAppGeometryContext(accountUserId: "@u:test", kind: kind, generation: 1)
+  precondition(ctx.supportsSharedGeometry && ctx.preferenceAccount == "@u:test")
 }
-for rect in [NSRect(x: 0,y: 25,width: 1440,height: 875),
-             NSRect(x: -2560,y: 40,width: 2560,height: 1400),
-             NSRect(x: 100,y: -1200,width: 3840,height: 2160),
-             NSRect(x: 0,y: 0,width: 640,height: 480)] {
-  MiniAppWindowPlugin.area = rect
-  MiniAppWindowPlugin.check()
+for rejected in ["", "unknown"] {
+  let ctx = MiniAppGeometryContext(accountUserId: "@u:test", kind: rejected, generation: 1)
+  precondition(!ctx.supportsSharedGeometry && ctx.preferenceAccount == nil)
+}
+for area in [NSRect(x: 0, y: 25, width: 1440, height: 875),
+             NSRect(x: -2560, y: 40, width: 2560, height: 1400),
+             NSRect(x: 0, y: 0, width: 320, height: 250)] {
+  let main = NSRect(x: area.minX + 20, y: area.minY + 15,
+                    width: min(960, area.width), height: min(700, area.height))
+  let cap = MiniAppWindowGeometry.available(main: main, area: area)
+  let frame = MiniAppWindowGeometry.frame(preferred: nil, main: main, area: area)
+  precondition(frame.size == cap)
+  precondition(area.contains(frame))
+  let minSize = MiniAppWindowGeometry.minimum(main: main, area: area)
+  precondition(minSize == NSSize(width: min(393, cap.width), height: min(520, cap.height)))
 }
 '''
         self.compile_and_run(shutil.which('swiftc'), harness, 'swift', [])

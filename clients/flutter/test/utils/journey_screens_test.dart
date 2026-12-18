@@ -34,7 +34,7 @@ Set<String> _serverFields(String kind) {
     'net',
     'last_stage',
     'error_kind', //
-    'duration_ms', 'bg_ms',
+    'duration_ms', 'bg_ms', 'bg_during', 'net_start',
   };
 }
 
@@ -92,26 +92,29 @@ void main() {
       expect(unreadJumpOffsetPx(null), isNull);
     });
 
-    test('AC:RL-etalon-sensor-coverage/3 — чат без непрочитанного: no_unread', () {
-      for (final unread in [0, -1]) {
-        for (final found in [true, false]) {
-          expect(
-            unreadJumpOutcome(
-              markerFound: found,
-              alignment: (dividerBottom: 900, viewportHeight: 800),
-              unread: unread,
-            ),
-            'no_unread',
-          );
+    test(
+      'AC:RL-etalon-sensor-coverage/3 — чат без непрочитанного: no_unread',
+      () {
+        for (final unread in [0, -1]) {
+          for (final found in [true, false]) {
+            expect(
+              unreadJumpOutcome(
+                markerFound: found,
+                alignment: (dividerBottom: 900, viewportHeight: 800),
+                unread: unread,
+              ),
+              'no_unread',
+            );
+          }
         }
-      }
-      recordUnreadJump(markerFound: false, alignment: null, unread: 0);
-      expect(sink.finishes.last['outcome'], 'no_unread');
-      expect(
-        unreadJumpOutcome(markerFound: false, alignment: null, unread: 1),
-        'missing',
-      );
-    });
+        recordUnreadJump(markerFound: false, alignment: null, unread: 0);
+        expect(sink.finishes.last['outcome'], 'no_unread');
+        expect(
+          unreadJumpOutcome(markerFound: false, alignment: null, unread: 1),
+          'missing',
+        );
+      },
+    );
 
     test(
       'AC:RL-etalon-client-points/1 — только record, без открытой записи',
@@ -130,6 +133,8 @@ void main() {
         expect(sink.finishes.first['unread'], 7);
         expect(sink.finishes.first['offset_px'], 724);
         expect(sink.finishes.last.containsKey('offset_px'), isFalse);
+        expect(sink.finishes.first['reason'], 'out_of_viewport');
+        expect(sink.finishes.last.containsKey('reason'), isFalse);
         for (final e in sink.finishes) {
           // AC:RL-etalon-client-points/2
           expect(_serverFields('unread_jump'), containsAll(e.keys));
@@ -166,7 +171,7 @@ void main() {
           rowId,
           isAlive: () => true,
         );
-        for (var i = 0; i < 4; i++) {
+        for (var i = 0; i < 8; i++) {
           await tester.pump();
         }
         return pending;
@@ -198,11 +203,45 @@ void main() {
         'нет такой строки',
         isAlive: () => true,
       );
-      for (var i = 0; i < 4; i++) {
+      for (var i = 0; i < 8; i++) {
         await tester.pump();
       }
       expect(await missing, isNull);
     });
+  });
+
+  test('AC:RL-etalon-unread-dot/31 — чем нашли место чтения: mode из '
+      'закрытого списка сервера', () {
+    final server = File(
+      '../../servers/liza-bot-api/adapter/etalon_protocol.py',
+    ).readAsStringSync();
+    expect(_serverFields('unread_jump'), contains('mode'));
+    for (final mode in UnreadJumpMode.values) {
+      recordUnreadJump(
+        markerFound: mode != UnreadJumpMode.fallback,
+        alignment: null,
+        unread: 3,
+        mode: mode,
+      );
+      expect(sink.finishes.last['mode'], mode.name);
+      expect(server, contains('"${mode.name}"'));
+    }
+  });
+
+  test('AC:RL-unread-divider-hidden-marker/6 — причина промаха и счётчик '
+      'сервера; поля в серверной схеме', () {
+    recordUnreadJump(
+      markerFound: true,
+      alignment: null,
+      unread: 2,
+      unreadNc: 0,
+    );
+    final e = sink.finishes.last;
+    expect(e['outcome'], 'off_screen');
+    expect(e['reason'], 'row_absent');
+    expect(e['unread'], 2, reason: 'знаменатель — по ленте, не счётчик');
+    expect(e['unread_nc'], 0);
+    expect(_serverFields('unread_jump'), containsAll(e.keys));
   });
 
   group('room_open', () {

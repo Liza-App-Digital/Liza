@@ -266,8 +266,10 @@ void main() {
       timeline.allowNewEvent = false;
       expect(target(timeline), isNull);
       timeline.allowNewEvent = true;
+      // Кусок, догруженный до живого конца: SDK флаг не сбрасывает, а читается
+      // лента уже целиком.
       timeline.isFragmentedTimeline = true;
-      expect(target(timeline), isNull);
+      expect(target(timeline), isNotNull);
       timeline.isFragmentedTimeline = false;
       timeline.isRequestingHistory = true;
       expect(target(timeline), isNull);

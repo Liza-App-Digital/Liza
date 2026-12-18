@@ -47,7 +47,8 @@ class RecordingViewModel extends StatefulWidget {
   RecordingViewModelState createState() => RecordingViewModelState();
 }
 
-class RecordingViewModelState extends State<RecordingViewModel> {
+class RecordingViewModelState extends State<RecordingViewModel>
+    with WidgetsBindingObserver {
   // Синхронизировано с backend max_audio_duration_seconds
   // (servers/transcribe/app/config.py) — дольше сервис всё равно откажется
   // транскрибировать файл, поэтому запись авто-завершается на том же пороге,
@@ -57,7 +58,17 @@ class RecordingViewModelState extends State<RecordingViewModel> {
   Timer? _recorderSubscription;
   Duration duration = Duration.zero;
 
+  // Настоящее время записи без пауз. [duration] — счётчик тиков: он отстаёт
+  // (фоновая вкладка Web), и по нему одному запись выбрасывать нельзя.
+  final Stopwatch _recorded = Stopwatch();
+
   bool isSending = false;
+  String? _stoppedPath;
+  Future<void> Function(String, int, List<int>, String?)? _pendingOnSend;
+
+  /// Сохранённый файл после ошибки отправки: повтор не останавливает рекордер
+  /// второй раз и вызывает ту же операцию (включая ID scheduled сообщения).
+  bool get hasPendingSend => _stoppedPath != null;
 
   bool get isRecording => _audioRecorder != null;
 
@@ -78,6 +89,34 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
   // «Эталон» VOICE-RECORD: одна попытка = от старта записи до итога.
   JourneyAttempt? _journey;
+
+  VoiceLevelStats _levels = VoiceLevelStats();
+
+  // Уходы приложения в фон посреди записи: iOS/Android могут отнять микрофон,
+  // и «пшик» без этого счётчика не отличить от дефекта рекордера.
+  int _interruptions = 0;
+
+  Map<String, Object> get _recordFields => {
+    ..._levels.fields,
+    'interruptions': _interruptions,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final journey = _journey;
+    if (state == AppLifecycleState.paused &&
+        journey != null &&
+        !journey.done &&
+        !isSending) {
+      _interruptions++;
+    }
+  }
 
   Future<void> startRecording(
     Room room, {
@@ -123,7 +162,9 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
     setState(() {});
 
-    _journey?.finish('canceled');
+    _journey?.finish('canceled', _recordFields);
+    _levels = VoiceLevelStats();
+    _interruptions = 0;
     _journey = Journey.start('voice_record');
     try {
       // Параллельно определяем кодек и путь для записи
@@ -175,6 +216,9 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       // выполняет вызовы по очереди, он дождётся конца start. Guard не
       // регистрируем: протухший дескриптор держал бы canPop=false во всех чатах.
       if (!mounted) return;
+      _recorded
+        ..reset()
+        ..start();
       _journey?.stage('recording');
       setState(() => duration = Duration.zero);
       _subscribe();
@@ -200,6 +244,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _reset();
     super.dispose();
   }
@@ -220,6 +265,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
         timer.cancel();
         return;
       }
+      _levels.add(amplitude.current, _recorded.elapsedMilliseconds);
       var value = 100 + amplitude.current * 2;
       value = value < 1 ? 1 : value;
       amplitudeTimeline.add(value);
@@ -239,9 +285,13 @@ class RecordingViewModelState extends State<RecordingViewModel> {
   }
 
   void _reset() {
+    final stoppedPath = _stoppedPath;
+    _stoppedPath = null;
+    _pendingOnSend = null;
+    if (kIsWeb && stoppedPath != null) revokeObjectUrl(stoppedPath);
     // Итог уже записан (отправлено/битое) — finish идемпотентен; иначе это
     // отмена человеком или уход с экрана посреди записи.
-    _journey?.finish('canceled');
+    _journey?.finish('canceled', _recordFields);
     _journey = null;
     _unregisterGuard();
     WakelockPlus.disable();
@@ -280,6 +330,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
   void pause() {
     _audioRecorder?.pause();
+    _recorded.stop();
     _recorderSubscription?.cancel();
     setState(() {
       isPaused = true;
@@ -287,14 +338,16 @@ class RecordingViewModelState extends State<RecordingViewModel> {
   }
 
   void resume() {
+    if (hasPendingSend) return;
     _audioRecorder?.resume();
+    _recorded.start();
     _subscribe();
     setState(() {
       isPaused = false;
     });
   }
 
-  void stopAndSend(
+  Future<void> stopAndSend(
     Future<void> Function(
       String path,
       int duration,
@@ -303,8 +356,12 @@ class RecordingViewModelState extends State<RecordingViewModel> {
     )
     onSend,
   ) async {
+    if (isSending) return;
+    setState(() => isSending = true);
     _recorderSubscription?.cancel();
-    final path = await _audioRecorder?.stop();
+    _recorded.stop();
+    final recorded = _recorded.elapsed;
+    final path = _stoppedPath ?? await _audioRecorder?.stop();
     if (!mounted) return;
 
     if (path == null) {
@@ -314,6 +371,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       _journey?.finish('broken_probe', {
         'timer_ms': duration.inMilliseconds,
         'error_kind': 'no_file',
+        ..._recordFields,
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(L10n.of(context).voiceRecordingFailed)),
@@ -321,6 +379,8 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       cancel();
       return;
     }
+    _stoppedPath = path;
+    _pendingOnSend ??= onSend;
     // Таймер снимаем после stop(): уже начатый тик амплитуды мог дописать +100 мс.
     // isSending — до проверки: кнопка отправки гаснет, второй тап не отправит
     // дважды, пока читаются заголовки файла.
@@ -335,6 +395,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
         'size_bytes': info.sizeBytes,
         'codec': journeyVoiceCodec(info.codec),
       },
+      ..._recordFields,
     };
     if (!mounted) return;
     if (info != null && isBrokenVoiceRecording(info, timer)) {
@@ -360,6 +421,21 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       cancel();
       return;
     }
+    // Случайный тап по микрофону и сразу «отправить» (#2358: 0,1 с по таймеру) —
+    // тот же порог, что и при уходе из чата. Файл длиннее порога при отставшем
+    // таймере всё равно отправляем.
+    const minDuration = VoiceRecordingGuard.minPromptDuration;
+    if (timer < minDuration &&
+        recorded < minDuration &&
+        (info == null || info.duration < minDuration)) {
+      _journey?.finish('discarded_short', measured);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(L10n.of(context).voiceRecordingTooShort)),
+      );
+      if (kIsWeb) revokeObjectUrl(path);
+      cancel();
+      return;
+    }
     const waveCount = AudioPlayerWidget.wavesCount;
     final step = amplitudeTimeline.length < waveCount
         ? 1
@@ -374,7 +450,7 @@ class RecordingViewModelState extends State<RecordingViewModel> {
     _unregisterGuard();
     _journey?.stage('send');
     try {
-      await onSend(path, duration.inMilliseconds, waveform, fileName);
+      await _pendingOnSend!(path, duration.inMilliseconds, waveform, fileName);
       _journey?.finish('sent', measured);
     } catch (e, s) {
       Logs().e('Unable to send voice message', e, s);
@@ -383,10 +459,9 @@ class RecordingViewModelState extends State<RecordingViewModel> {
       if (!mounted) return;
       setState(() {
         isSending = false;
+        isPaused = true;
       });
       return;
-    } finally {
-      if (kIsWeb) revokeObjectUrl(path);
     }
     if (!mounted) return;
 
@@ -395,6 +470,33 @@ class RecordingViewModelState extends State<RecordingViewModel> {
 
   @override
   Widget build(BuildContext context) => widget.builder(context, this);
+}
+
+/// Уровень микрофона за попытку записи для «Эталона» VOICE-RECORD — из тех же
+/// тиков амплитуды, что рисуют волну (dBFS, тишина плагина = -160).
+@visibleForTesting
+class VoiceLevelStats {
+  /// Выше этого уровня микрофон отдаёт реальный сигнал: шум тихой комнаты на
+  /// телефоне -70…-50 dBFS, мёртвый вход — -160 или около -90.
+  static const double levelDbfs = -60;
+
+  /// Меньше секунды тиков — вывод о тишине делать не из чего.
+  static const int minTicksForSilence = 10;
+
+  int ticks = 0;
+  int? firstLevelMs;
+
+  void add(double dbfs, int atMs) {
+    ticks++;
+    if (firstLevelMs == null && dbfs.isFinite && dbfs > levelDbfs) {
+      firstLevelMs = atMs < 0 ? 0 : atMs;
+    }
+  }
+
+  Map<String, Object> get fields => {
+    if (firstLevelMs != null) 'first_level_ms': firstLevelMs!,
+    if (ticks >= minTicksForSilence) 'rms_silent': firstLevelMs == null,
+  };
 }
 
 extension on AudioEncoder {

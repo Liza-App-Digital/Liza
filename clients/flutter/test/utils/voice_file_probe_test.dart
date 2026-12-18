@@ -210,6 +210,19 @@ void main() {
     });
 
     test(
+      'сырой PCM-fourcc ipcm (15.12, iMac, 16 мс) — брак и при длинном файле',
+      () async {
+        final info = (await _parse(
+          _m4a(codec: 'ipcm', timescale: 48000, duration: 480000),
+        ))!;
+        expect(
+          isBrokenVoiceRecording(info, const Duration(seconds: 10)),
+          isTrue,
+        );
+      },
+    );
+
+    test(
       'AC-4: AAC < 1 с при таймере ≥ 2 с — брак; запись < 2 с — нет',
       () async {
         // AC:RL-voice-empty-recording-guard/4
@@ -355,6 +368,82 @@ void main() {
       expect(sentMs, 35300);
     });
 
+    testWidgets('AC-12: случайный тап (таймер 0,1 с) не уходит собеседнику', (
+      tester,
+    ) async {
+      // AC:RL-voice-empty-recording-guard/12
+      // Файл из инцидента #2358: AAC 0,232 с при таймере 0,1 с; null — Web.
+      final path = '${dir.path}/tap.m4a';
+      File(path).writeAsBytesSync(
+        _m4a(codec: 'mp4a', timescale: 44100, duration: 10240),
+      );
+      for (final probe in <VoiceFileProbe?>[null, (_) async => null]) {
+        final state = await pumpModel(tester, path, probe: probe);
+        await tester.runAsync(() => state.startRecording(room));
+        state.duration = const Duration(milliseconds: 100);
+
+        var sent = 0;
+        await tester.runAsync(() async {
+          state.stopAndSend((_, _, _, _) async => sent++);
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pump();
+
+        expect(sent, 0);
+        expect(find.text('idle'), findsOneWidget);
+        expect(VoiceRecordingGuard.notifier.value, isNull);
+        expect(
+          find.text('Слишком короткая запись — голосовое не отправлено.'),
+          findsOneWidget,
+        );
+      }
+    });
+
+    testWidgets('AC-13: ∀ {таймер ≥ 0,7 с; файл ≥ 0,7 с при отставшем '
+        'таймере} → отправляется', (tester) async {
+      // AC:RL-voice-empty-recording-guard/13
+      final path = '${dir.path}/short.m4a';
+      for (final (fileSamples, timerMs) in [(10240, 700), (44100, 100)]) {
+        File(path).writeAsBytesSync(
+          _m4a(codec: 'mp4a', timescale: 44100, duration: fileSamples),
+        );
+        final state = await pumpModel(tester, path);
+        await tester.runAsync(() => state.startRecording(room));
+        state.duration = Duration(milliseconds: timerMs);
+
+        var sent = 0;
+        await tester.runAsync(() async {
+          state.stopAndSend((_, _, _, _) async => sent++);
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pump();
+        expect(sent, 1, reason: 'file=$fileSamples timer=$timerMs');
+      }
+    });
+
+    testWidgets('AC-15: счётчик отстал, а писали дольше 0,7 с и файл не '
+        'разобран → отправляется', (tester) async {
+      // AC:RL-voice-empty-recording-guard/15
+      final state = await pumpModel(
+        tester,
+        '${dir.path}/lag.ogg',
+        probe: (_) async => null,
+      );
+      await tester.runAsync(() async {
+        await state.startRecording(room);
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      });
+      state.duration = const Duration(milliseconds: 100);
+
+      var sent = 0;
+      await tester.runAsync(() async {
+        state.stopAndSend((_, _, _, _) async => sent++);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+      expect(sent, 1);
+    });
+
     testWidgets('AC-7: двойной тап во время проверки не отправляет дважды', (
       tester,
     ) async {
@@ -366,6 +455,7 @@ void main() {
         probe: (_) => probing.future,
       );
       await tester.runAsync(() => state.startRecording(room));
+      state.duration = const Duration(seconds: 3);
 
       var sent = 0;
       await tester.runAsync(() async {

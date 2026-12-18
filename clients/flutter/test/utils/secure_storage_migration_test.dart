@@ -28,6 +28,7 @@ void main() {
   late List<DbStorageEvent> events;
 
   setUp(() async {
+    resetLockedBootCountedForTest();
     dir = await Directory.systemTemp.createTemp('secure-storage-migration');
     keychain = {};
     calls = [];
@@ -63,7 +64,9 @@ void main() {
   Future<void> createDatabaseFile() =>
       File('${dir.path}/liza.sqlite').writeAsString('x');
 
+  /// Следующий запуск приложения, позже разноса: новый процесс и старая отметка.
   Future<void> aged() async {
+    resetLockedBootCountedForTest();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(
       'keychain_locked_last_boot_ms',
@@ -188,6 +191,7 @@ void main() {
       () async {
         await createDatabaseFile();
         for (var i = 0; i < 8; i++) {
+          resetLockedBootCountedForTest();
           await expectLater(
             getDatabaseCipher(onEvent: events.add),
             throwsA(isA<PlatformException>()),

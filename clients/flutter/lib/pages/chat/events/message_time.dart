@@ -33,6 +33,11 @@ class MessageTime extends StatelessWidget {
   final bool isRead;
   final bool isDraft;
 
+  /// Отправка жива, но стоит без сети (`isSendWaitingForNetwork`): вместо
+  /// голого спиннера — часы и «Ждёт сети», тап [onWaitingTap] — начать заново.
+  final bool waitingForNetwork;
+  final VoidCallback? onWaitingTap;
+
   /// Плашка-оверлей поверх медиа (тёмный фон, белый текст) вместо inline-строки.
   final bool overlay;
 
@@ -49,13 +54,36 @@ class MessageTime extends StatelessWidget {
     this.isSending = false,
     this.isRead = false,
     this.isDraft = false,
+    this.waitingForNetwork = false,
+    this.onWaitingTap,
     this.overlay = false,
     super.key,
   });
 
-  Widget _status(Color glyphColor) {
+  Widget _status(BuildContext context, Color glyphColor) {
     if (isError) {
       return Icon(Icons.error, size: 14, color: glyphColor);
+    }
+    if (waitingForNetwork) {
+      final l10n = L10n.of(context);
+      return Tooltip(
+        message: l10n.sendWaitingForNetworkHint,
+        child: InkWell(
+          key: const ValueKey('send-waiting-for-network'),
+          onTap: onWaitingTap,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.schedule_rounded, size: 14, color: glyphColor),
+              const SizedBox(width: 2),
+              Text(
+                l10n.sendWaitingForNetwork,
+                style: TextStyle(fontSize: 11, color: glyphColor),
+              ),
+            ],
+          ),
+        ),
+      );
     }
     if (isSendingFile) {
       return SizedBox(
@@ -96,7 +124,10 @@ class MessageTime extends StatelessWidget {
             fontWeight: FontWeight.w500,
           ),
         ),
-        if (showStatus) ...[const SizedBox(width: 3), _status(glyphColor)],
+        if (showStatus) ...[
+          const SizedBox(width: 3),
+          _status(context, glyphColor),
+        ],
       ],
     );
 

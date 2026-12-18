@@ -56,9 +56,13 @@ if CommandLine.arguments[2] == "write" {
   defer { defaults.removePersistentDomain(forName: suite); defaults.synchronize() }
   let saved = prefs.readPlacement(context)!
   precondition(saved.monitor == chosen.monitor && saved.size == chosen.size && saved.position == chosen.position)
-  let html = MiniAppGeometryContext(accountUserId: context.accountUserId, kind: "html", generation: 2)
+  let widget = MiniAppGeometryContext(accountUserId: context.accountUserId, kind: "widget", generation: 2)
+  let html = MiniAppGeometryContext(accountUserId: context.accountUserId, kind: "html", generation: 3)
+  let unknown = MiniAppGeometryContext(accountUserId: context.accountUserId, kind: "unknown", generation: 4)
+  let emptyKind = MiniAppGeometryContext(accountUserId: context.accountUserId, kind: "", generation: 5)
   let other = MiniAppGeometryContext(accountUserId: "@other:test", kind: "miniApp", generation: 1)
-  precondition(prefs.readPlacement(html) == nil && prefs.readPlacement(other) == nil)
+  precondition(prefs.readPlacement(widget) == saved && prefs.readPlacement(html) == saved)
+  precondition(prefs.readPlacement(unknown) == nil && prefs.readPlacement(emptyKind) == nil && prefs.readPlacement(other) == nil)
   // Finite dimensions/anchors and coherent version validation.
   prefs.writePlacement(account: context.accountUserId, placement: MiniAppMonitorPlacement(
     monitor: "", size: chosen.size, position: chosen.position))
@@ -150,15 +154,18 @@ let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
 let prefs = MiniAppWindowPreferences(defaults: defaults)
 let a = MiniAppGeometryContext(accountUserId: "@a:test", kind: "miniApp", generation: 1)
+let aWidget = MiniAppGeometryContext(accountUserId: "@a:test", kind: "widget", generation: 1)
+let aHtml = MiniAppGeometryContext(accountUserId: "@a:test", kind: "html", generation: 1)
 let b = MiniAppGeometryContext(accountUserId: "@b:test", kind: "miniApp", generation: 1)
-let html = MiniAppGeometryContext(accountUserId: "@a:test", kind: "html", generation: 1)
+let unknown = MiniAppGeometryContext(accountUserId: "@a:test", kind: "unknown", generation: 1)
 let main = NSRect(x: -1400, y: 100, width: 1200, height: 800)
 let chosen = NSRect(x: -900, y: 150, width: 700, height: 600)
 let position = MiniAppWindowGeometry.position(frame: chosen, main: main)!
 prefs.writePosition(account: a.accountUserId, position: position)
 let reloaded = MiniAppWindowPreferences(defaults: UserDefaults(suiteName: suite)!)
 precondition(reloaded.readPosition(a) == position)
-precondition(reloaded.readPosition(b) == nil && reloaded.readPosition(html) == nil)
+precondition(reloaded.readPosition(aWidget) == position && reloaded.readPosition(aHtml) == position)
+precondition(reloaded.readPosition(b) == nil && reloaded.readPosition(unknown) == nil)
 let area = NSRect(x: -1600, y: 0, width: 1600, height: 1000)
 let restored = MiniAppWindowGeometry.frame(preferred: chosen.size,
   position: reloaded.readPosition(a), main: main, area: area)
@@ -179,9 +186,13 @@ let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
 let preferences = MiniAppWindowPreferences(defaults: defaults)
 let a = MiniAppGeometryContext(accountUserId: "@a:test", kind: "miniApp", generation: 1)
+let aWidget = MiniAppGeometryContext(accountUserId: "@a:test", kind: "widget", generation: 1)
+let aHtml = MiniAppGeometryContext(accountUserId: "@a:test", kind: "html", generation: 1)
 let b = MiniAppGeometryContext(accountUserId: "@b:test", kind: "miniApp", generation: 2)
-let html = MiniAppGeometryContext(accountUserId: "@a:test", kind: "html", generation: 1)
+let unknown = MiniAppGeometryContext(accountUserId: "@a:test", kind: "unknown", generation: 1)
+let emptyKind = MiniAppGeometryContext(accountUserId: "@a:test", kind: "", generation: 1)
 let empty = MiniAppGeometryContext(accountUserId: "", kind: "miniApp", generation: 1)
+let whitespace = MiniAppGeometryContext(accountUserId: "   ", kind: "widget", generation: 1)
 let start = NSSize(width: 960, height: 700)
 let chosen = NSSize(width: 730, height: 610)
 let gate = MiniAppManualResize()
@@ -199,7 +210,7 @@ func finish(_ context: MiniAppGeometryContext = a, _ size: NSSize = chosen,
   return false
 }
 precondition(!finish()) // move, close и present не имеют live capture.
-for context in [html, empty] { begin(context); precondition(!finish(context)) }
+for context in [unknown, emptyKind, empty, whitespace] { begin(context); precondition(!finish(context)) }
 begin(a, false); precondition(!finish()) // hidden creation.
 begin(a, true, false); precondition(!finish()) // programmatic/zoom.
 begin(a, true, true, true); precondition(!finish()) // apply geometry.
@@ -208,11 +219,20 @@ begin(); precondition(!finish(a, chosen, false)) // hidden/minimized/fullscreen 
 begin(); precondition(!finish(a, chosen, true, true))
 begin(); gate.cancel(); precondition(!finish()) // screen/DPI or context change.
 begin(); precondition(!finish(b))
+begin(); precondition(!finish(aWidget)) // смена kind отменяет незавершённый жест.
+begin(); precondition(!finish(aHtml))
 begin(); precondition(!finish(MiniAppGeometryContext(accountUserId: a.accountUserId, kind: a.kind, generation: 2)))
 precondition(preferences.read(a) == nil)
 begin(); precondition(finish())
-precondition(preferences.read(a) == chosen)
-precondition(preferences.read(b) == nil && preferences.read(html) == nil && preferences.read(empty) == nil)
+precondition(preferences.read(a) == chosen && preferences.read(aWidget) == chosen && preferences.read(aHtml) == chosen)
+precondition(preferences.read(b) == nil && preferences.read(unknown) == nil && preferences.read(empty) == nil)
+// Общее хранилище: ручной ресайз виджета и html-страницы виден всем трём видам окон.
+let fromWidget = NSSize(width: 420, height: 640)
+begin(aWidget); precondition(finish(aWidget, fromWidget))
+precondition(preferences.read(a) == fromWidget && preferences.read(aHtml) == fromWidget)
+let fromHtml = NSSize(width: 730, height: 610)
+begin(aHtml); precondition(finish(aHtml, fromHtml))
+precondition(preferences.read(a) == chosen && preferences.read(aWidget) == chosen)
 precondition(!finish()) // повторный end не пишет.
 let small = MiniAppWindowGeometry.frame(preferred: preferences.read(a),
   main: NSRect(x: 0, y: 0, width: 480, height: 520),
@@ -247,7 +267,9 @@ for invalid: [Double] in [[], [12], [-1, 600], [600, 0], [1, 2, 3]] {
         harness = r'''
 let suite = CommandLine.arguments[1]
 let defaults = UserDefaults(suiteName: suite)!
-let context = MiniAppGeometryContext(accountUserId: "@persist:test", kind: "miniApp", generation: 1)
+let context = MiniAppGeometryContext(accountUserId: "@persist:test", kind: "widget", generation: 1)
+let miniApp = MiniAppGeometryContext(accountUserId: "@persist:test", kind: "miniApp", generation: 1)
+let html = MiniAppGeometryContext(accountUserId: "@persist:test", kind: "html", generation: 1)
 let preferences = MiniAppWindowPreferences(defaults: defaults)
 if CommandLine.arguments[2] == "write" {
   preferences.write(account: context.accountUserId, size: NSSize(width: 783, height: 642))
@@ -255,10 +277,12 @@ if CommandLine.arguments[2] == "write" {
   precondition(defaults.synchronize())
 } else {
   defer { defaults.removePersistentDomain(forName: suite); defaults.synchronize() }
-  precondition(preferences.read(context) == NSSize(width: 783, height: 642))
   let reloaded = MiniAppWindowPreferences(defaults: UserDefaults(suiteName: suite)!)
-  precondition(reloaded.read(context) == NSSize(width: 783, height: 642))
-  precondition(reloaded.readPosition(context) == NSPoint(x: 0.8, y: 0.25))
+  for kindContext in [context, miniApp, html] {
+    precondition(preferences.read(kindContext) == NSSize(width: 783, height: 642))
+    precondition(reloaded.read(kindContext) == NSSize(width: 783, height: 642))
+    precondition(reloaded.readPosition(kindContext) == NSPoint(x: 0.8, y: 0.25))
+  }
 }
 '''
         self.run_swift(harness, (suite, 'write'))
@@ -346,14 +370,21 @@ extension MiniAppWindowPlugin {
 
     window.setFrame(NSRect(origin: area.origin, size: NSSize(width: 900, height: 700)), display: false)
     let before = window.frame
-    title("html", 2)
-    precondition(window.minSize == NSSize(width: min(800, area.width * 0.9),
-                                          height: min(600, area.height * 0.9)))
+    // Смена kind на widget/html отменяет незавершённый жест и сохраняет единый минимум 393×520.
+    center.post(name: NSWindow.willStartLiveResizeNotification, object: window)
+    title("widget", 2)
+    window.setFrame(NSRect(origin: area.origin, size: NSSize(width: 820, height: 680)), display: false)
+    center.post(name: NSWindow.didEndLiveResizeNotification, object: window)
+    precondition(prefs.readPlacement(context)?.size == chosen, "navigate на другой kind обязан отменить жест")
+    precondition(window.minSize == NSSize(width: 393, height: 520))
+    window.setFrame(before, display: false)
+    title("html", 3)
+    precondition(window.minSize == NSSize(width: 393, height: 520))
     precondition(window.frame == before, "kind navigation must not replace frame")
-    title("miniApp", 3)
+    title("miniApp", 4)
     precondition(window.minSize == NSSize(width: 393, height: 520))
     precondition(window.frame == before)
-    title("miniApp", 4) // same-account deep-link не делает placement.
+    title("miniApp", 5) // same-account deep-link не делает placement.
     precondition(window.frame == before)
     let tinyArea = NSRect(x: 0, y: 0, width: 300, height: 250)
     plugin.applyMinimum(window, area: tinyArea)
@@ -475,6 +506,23 @@ extension MiniAppWindowPlugin {
     NSApp.windows = [main, reopened]
     next.handle(call) { _ in }
     precondition(reopened.frame == chosen, "новое окно не восстановило ручную позицию")
+    // Тот же сохранённый размер и позиция восстанавливаются для widget и html.
+    for otherKind in ["widget", "html"] {
+      let otherWindow = ShiftOnShowWindow(contentRect: main.frame, styleMask: [.titled, .resizable],
+        backing: .buffered, defer: false)
+      let otherRegistrar = FlutterPluginRegistrar()
+      otherRegistrar.view = otherWindow.contentView
+      let otherPlugin = MiniAppWindowPlugin(otherRegistrar,
+        preferences: MiniAppWindowPreferences(defaults: UserDefaults(suiteName: suite)!))
+      NSApp.windows = [main, otherWindow]
+      let otherCall = FlutterMethodCall()
+      otherCall.method = "present"
+      otherCall.arguments = ["title": "test", "accountUserId": "@show:test",
+        "kind": otherKind, "geometryGeneration": 1, "frameless": true]
+      otherPlugin.handle(otherCall) { _ in }
+      precondition(otherWindow.frame == chosen, "окно \(otherKind) не восстановило общую геометрию")
+    }
+    NSApp.windows = [main, reopened]
     let savedPlacement = next.preferences.readPlacement(context)
     reopened.setFrameOrigin(main.frame.origin)
     let staleGeneration = next.moveGeneration

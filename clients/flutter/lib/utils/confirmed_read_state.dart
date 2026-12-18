@@ -125,6 +125,25 @@ class ConfirmedReadState {
     });
   }
 
+  /// Меню списка знает превью, но не видит весь таймлайн. Оно не должно
+  /// подменить более свежий хвост или подтвердить состояние с разрывом.
+  ReadCoverageSnapshot? capturePreview(Room room) {
+    final id = room.lastEvent?.eventId;
+    final state = _rooms[room.id];
+    if (id == null ||
+        !id.startsWith(r'$') ||
+        (state?.rawTail != null && state?.rawTail != id)) {
+      return null;
+    }
+    return capture(
+      room,
+      targetEventId: id,
+      rawTailEventId: id,
+      scope: null,
+      hasGap: state?.unknown ?? false,
+    );
+  }
+
   ReadCoverageSnapshot capture(
     Room room, {
     required String targetEventId,

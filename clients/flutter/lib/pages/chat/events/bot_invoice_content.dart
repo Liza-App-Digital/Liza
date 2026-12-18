@@ -8,8 +8,10 @@ import 'package:http/http.dart' as http;
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/bot_payment_web_view.dart';
+import 'package:liza/pages/chat/events/sbp_checkout_sheet.dart';
 import 'package:liza/pages/chat/external_link_web_view.dart'
     show isSafeHttpsUrl;
+import 'package:liza/pages/settings_email/sbp_methods.dart';
 import 'package:liza/utils/phone_number.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -36,7 +38,11 @@ class BotInvoiceItem {
 /// сервер в ответе `/bot-checkout` (`total_amount`). Карточка несёт opaque-ref
 /// (`invoice_ref`) — по нему сервер читает персистентный заказ.
 class BotInvoiceData {
+  /// `invoice_ref` карточки Prodamus; для `pf2_sbp` — `order_ref` заказа бота.
   final String invoiceRef;
+
+  /// `pf2_sbp` — оплата сохранённым счётом СБП (LABA-3192), иначе форма Prodamus.
+  final String? provider;
   final String title;
   final List<BotInvoiceItem> items;
   final String currency;
@@ -50,10 +56,18 @@ class BotInvoiceData {
     required this.items,
     required this.currency,
     required this.totalMinor,
+    this.provider,
   });
 
+  static const sbpProvider = 'pf2_sbp';
+
+  bool get isSbp => provider == sbpProvider;
+
   static BotInvoiceData? parse(Map<String, Object?> content) {
-    final ref = content['invoice_ref']?.toString();
+    final provider = content['provider']?.toString();
+    final ref = provider == sbpProvider
+        ? content['order_ref']?.toString()
+        : content['invoice_ref']?.toString();
     if (ref == null || ref.isEmpty) return null;
 
     final items = <BotInvoiceItem>[];
@@ -81,6 +95,7 @@ class BotInvoiceData {
       items: items,
       currency: (content['currency']?.toString() ?? 'RUB').toUpperCase(),
       totalMinor: _asInt(content['total_minor']) ?? 0,
+      provider: provider == sbpProvider ? provider : null,
     );
   }
 
@@ -141,8 +156,35 @@ class _BotInvoiceContentState extends State<BotInvoiceContent> {
     );
   }
 
+  Future<void> _onSbpCheckout(BotInvoiceData data) async {
+    final client = widget.event.room.client;
+    final token = client.accessToken;
+    if (token == null) {
+      _snack(L10n.of(context).botInvoicePaymentError);
+      return;
+    }
+    final api = SbpMethodsApi(
+      baseUrl: AppConfig.authProxyHostForHomeserver(client.homeserver?.host),
+      token: token,
+      serverName: client.userID?.split(':').last ?? '',
+    );
+    setState(() => _busy = true);
+    try {
+      await showSbpCheckoutSheet(
+        context: context,
+        api: api,
+        orderRef: data.invoiceRef,
+        formatAmount: botInvoiceFormatAmount,
+      );
+    } finally {
+      api.close();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _onCheckout(BotInvoiceData data) async {
     if (_busy) return;
+    if (data.isSbp) return _onSbpCheckout(data);
     final l10n = L10n.of(context);
     final phone = await _askPhone(data);
     if (phone == null || !mounted) return;
@@ -398,7 +440,9 @@ class _BotInvoiceContentState extends State<BotInvoiceContent> {
                 child: FilledButton(
                   // Гейт флага: пока путь оплаты не включён сборкой — кнопка
                   // неактивна и показывает «Скоро».
-                  onPressed: (AppConfig.botInvoiceEnabled && !_busy)
+                  // Счёт СБП гейтит сервер (модуль платежей), а не флаг сборки.
+                  onPressed:
+                      ((AppConfig.botInvoiceEnabled || data.isSbp) && !_busy)
                       ? () => _onCheckout(data)
                       : null,
                   style: FilledButton.styleFrom(
@@ -421,7 +465,7 @@ class _BotInvoiceContentState extends State<BotInvoiceContent> {
                           ),
                         )
                       : Text(
-                          AppConfig.botInvoiceEnabled
+                          (AppConfig.botInvoiceEnabled || data.isSbp)
                               ? l10n.botInvoiceProceed
                               : l10n.botInvoiceComingSoon,
                           style: const TextStyle(

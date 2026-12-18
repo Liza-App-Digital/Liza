@@ -195,6 +195,10 @@ void main() {
     await tester.tap(find.byIcon(Icons.more_vert));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    // Меню группы сперва спрашивает состояние импорта истории (до 2 с).
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
   }
 
   Future<void> settle(WidgetTester tester) async {

@@ -39,6 +39,12 @@ from synapse.api.constants import (
 from synapse.events import EventBase
 from synapse.events.snapshot import EventContext
 from synapse.events.utils import clone_event, prune_event
+from synapse.handlers.liza_history_access import (
+    HISTORY_IMPORT_AUTHOR_FIELD,
+    get_history_import_event_access,
+    get_protected_history_rooms,
+)
+from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.logging.opentracing import trace
 from synapse.storage.controllers import StorageControllers
 from synapse.storage.databases.main import DataStore
@@ -150,6 +156,14 @@ async def filter_and_transform_events_for_client(
                 [event.event_id for event in events],
             )
 
+    denied_imports, joined_history_rooms, imported_authors = (
+        await get_history_import_event_access(
+            storage.main, user_id, events, include_authors=filter_send_to_client
+        )
+    )
+    if denied_imports:
+        events = [event for event in events if event.event_id not in denied_imports]
+
     types = [_HISTORY_VIS_KEY, (EventTypes.Member, user_id)]
     if found_call_invite:
         # We need to fetch the room's join rules state to determine
@@ -167,17 +181,25 @@ async def filter_and_transform_events_for_client(
 
     erased_senders = await storage.main.are_users_erased(e.sender for e in events)
 
+    retention_policies: dict[str, RetentionPolicy] = {}
     if filter_send_to_client:
-        room_ids = {e.room_id for e in events}
-        retention_policies: dict[str, RetentionPolicy] = {}
-
-        for room_id in room_ids:
+        for room_id in {e.room_id for e in events}:
             retention_policies[
                 room_id
             ] = await storage.main.get_retention_policy_for_room(room_id)
 
     def allowed(event: EventBase) -> EventBase | None:
         state_after_event = event_id_to_state.get(event.event_id)
+        if event.room_id in joined_history_rooms and not event.is_state():
+            membership_event = (state_after_event or {}).get(
+                (EventTypes.Member, user_id)
+            )
+            if (
+                membership_event is None
+                or membership_event.membership != Membership.JOIN
+            ):
+                return None
+
         filtered = _check_client_allowed_to_see_event(
             user_id=user_id,
             event=event,
@@ -185,7 +207,7 @@ async def filter_and_transform_events_for_client(
             filter_send_to_client=filter_send_to_client,
             sender_ignored=event.sender in ignore_list,
             always_include_ids=always_include_ids,
-            retention_policy=retention_policies[event.room_id],
+            retention_policy=retention_policies.get(event.room_id),
             state=state_after_event,
             is_peeking=is_peeking,
             sender_erased=erased_senders.get(event.sender, False),
@@ -237,6 +259,9 @@ async def filter_and_transform_events_for_client(
         # to the cache!
         cloned = clone_event(filtered)
         cloned.unsigned[EventUnsignedContentFields.MEMBERSHIP] = user_membership
+        imported_author = imported_authors.get(cloned.event_id)
+        if imported_author is not None and IMPORT_FIELD in cloned.content:
+            cloned.unsigned[HISTORY_IMPORT_AUTHOR_FIELD] = imported_author
         if storage.main.config.experimental.msc4354_enabled:
             sticky_duration = cloned.sticky_duration()
             if sticky_duration:
@@ -395,7 +420,7 @@ def _check_client_allowed_to_see_event(
     is_peeking: bool,
     always_include_ids: frozenset[str],
     sender_ignored: bool,
-    retention_policy: RetentionPolicy,
+    retention_policy: RetentionPolicy | None,
     state: StateMap[EventBase] | None,
     sender_erased: bool,
 ) -> EventBase | None:
@@ -428,6 +453,7 @@ def _check_client_allowed_to_see_event(
     # see events in the room at that point in the DAG, and that shouldn't be decided
     # on those checks.
     if filter_send_to_client:
+        assert retention_policy is not None
         if (
             _check_filter_send_to_client(event, clock, retention_policy, sender_ignored)
             == _CheckFilter.DENIED
@@ -713,6 +739,15 @@ async def filter_events_for_server(
     Returns
         The filtered events.
     """
+
+    if target_server_name != local_server_name:
+        protected_rooms = await get_protected_history_rooms(
+            storage.main, {event.room_id for event in events}
+        )
+        if protected_rooms:
+            events = [event for event in events if event.room_id not in protected_rooms]
+    if not events:
+        return []
 
     if filter_out_erased_senders:
         erased_senders = await storage.main.are_users_erased(e.sender for e in events)

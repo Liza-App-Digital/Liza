@@ -111,6 +111,17 @@ CERTIFICATE_EXPIRATION_GAUGE = Gauge(
 )
 
 
+def _without_badge(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Копия payload без aps.badge (LABA-3009). Числом на иконке владеет клиент:
+    серверный counts.unread считает скрытые комнаты, компании и каналы чужой роли
+    и в 2–6 раз больше видимого списка. aps у payload бывает тем же объектом,
+    что и default_payload pusher'а, — его не мутируем."""
+    aps = payload.get("aps")
+    if not isinstance(aps, dict) or "badge" not in aps:
+        return payload
+    return {**payload, "aps": {k: v for k, v in aps.items() if k != "badge"}}
+
+
 def _without_mutable_content(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Копия payload без aps.mutable-content. aps у payload бывает тем же
     объектом, что и default_payload pusher'а, — его не мутируем."""
@@ -316,6 +327,16 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
         self.collapse_by_event = self.get_config("collapse_by_event", bool, False)
         self.alert_clearing = self.get_config("alert_clearing", bool, False)
         self.sent_timestamp = self.get_config("sent_timestamp", bool, False)
+        # Дефолт False (LABA-3009): серверное число на иконке включается только
+        # явно. Раньше дефолт был True, и при переносе конфига без ключа сырое
+        # серверное число вернулось бы на иконки молча.
+        logger.info(
+            "APNs pushkin %s: send_badge_counts=%s alert_clearing=%s sent_timestamp=%s",
+            name,
+            self.get_config("send_badge_counts", bool, False),
+            self.alert_clearing,
+            self.sent_timestamp,
+        )
         self.sent_cache = SentCache(
             self.get_config("success_cache_ttl", int, SENT_CACHE_TTL_SECONDS),
             sygnal.reactor.seconds,
@@ -569,7 +590,7 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
                     )
                     return [device.pushkey]
 
-            send_badge_counts = self.get_config("send_badge_counts", bool, True)
+            send_badge_counts = self.get_config("send_badge_counts", bool, False)
 
             push_type: Optional[PushType] = None
             time_to_live: Optional[int] = None
@@ -597,6 +618,13 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
                 # Nothing to do
                 span_parent.log_kv({logs.EVENT: "apns_no_payload"})
                 return []
+
+            # Единая точка (LABA-3009): ни одна ветка выше не протащит серверное
+            # число на иконку, если флаг выключен. На macOS — никогда: там нет
+            # NSE, который бы его переписал, и Dock держал бы сырое число до
+            # запуска Лизы.
+            if not send_badge_counts or device_platform(device) == "macos":
+                payload = _without_badge(payload)
 
             # M6: момент отправки — до truncate, чтобы поле уложилось в 4 KiB.
             # Только пуш с событием: у снятия и счётчика подтверждений нет.
@@ -631,6 +659,11 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
             # показывает оригинал сразу. howItWoks/pushes/pushes.md §24.
             if shaved_payload and device_platform(device) == "macos":
                 shaved_payload = _without_mutable_content(shaved_payload)
+            # Фолбэк event_id-only выше собирает payload заново — снова снимаем.
+            if shaved_payload and (
+                not send_badge_counts or device_platform(device) == "macos"
+            ):
+                shaved_payload = _without_badge(shaved_payload)
 
             # Приоритет доставки APNs считаем по СОДЕРЖИМОМУ итогового payload,
             # а НЕ по n.prio. Synapse шлёт prio="low" для всех обычных (не-highlight,

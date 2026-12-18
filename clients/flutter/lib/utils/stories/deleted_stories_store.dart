@@ -1,4 +1,7 @@
+import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../chat_topology.dart';
 
 /// Локальный список сторис, которые автор удалил С ЭТОГО устройства (LABA-2618).
 ///
@@ -63,4 +66,19 @@ class DeletedStoriesStore {
       for (final e in entries.entries) '${e.key}|${e.value}',
     ]);
   }
+}
+
+/// Редакция в сторис-комнате → в список удалённых этого аккаунта: копия в
+/// локальной БД может «ожить» с полным content (повторная доставка без
+/// редакции), и тогда её отсекает только список.
+Future<void> rememberRedactedStory(
+  SharedPreferences prefs,
+  String? userId,
+  Event redaction,
+) async {
+  if (redaction.room.lizaChatType != 'stories') return;
+  final target =
+      redaction.redacts ?? redaction.content.tryGet<String>('redacts');
+  if (target == null) return;
+  await DeletedStoriesStore(prefs, scope: userId).add(target);
 }

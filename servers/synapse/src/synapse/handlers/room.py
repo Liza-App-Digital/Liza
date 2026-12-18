@@ -68,6 +68,7 @@ from synapse.event_auth import validate_event_for_room_version
 from synapse.events import EventBase
 from synapse.events.snapshot import UnpersistedEventContext
 from synapse.events.utils import copy_and_fixup_power_levels_contents
+from synapse.handlers.liza_history_access import is_protected_history_room
 from synapse.handlers.relations import BundledAggregations
 from synapse.rest.admin._base import assert_user_is_admin
 from synapse.streams import EventSource
@@ -2050,6 +2051,26 @@ class TimestampLookupHandler:
         local_event_id = await self.store.get_event_id_for_timestamp(
             room_id, timestamp, direction
         )
+        if await is_protected_history_room(self.store, room_id):
+            if local_event_id:
+                candidate = await self.store.get_event(local_event_id)
+                user_id = requester.user.to_string()
+                is_peeking = not await self.store.check_local_user_in_room(
+                    user_id, room_id
+                )
+                visible = await filter_and_transform_events_for_client(
+                    self._storage_controllers,
+                    user_id,
+                    [candidate],
+                    is_peeking=is_peeking,
+                )
+                if visible:
+                    return local_event_id, candidate.origin_server_ts
+
+            raise SynapseError(
+                404, "No visible event at this timestamp", Codes.NOT_FOUND
+            )
+
         logger.debug(
             "get_event_for_timestamp: locally, we found event_id=%s closest to timestamp=%s",
             local_event_id,

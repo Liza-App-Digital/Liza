@@ -64,6 +64,7 @@ from synapse.events.snapshot import (
 from synapse.events.utils import SerializeEventConfig, maybe_upsert_event_field
 from synapse.events.validator import EventValidator
 from synapse.handlers.directory import DirectoryHandler
+from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
 from synapse.logging import opentracing
 from synapse.logging.context import make_deferred_yieldable, run_in_background
@@ -586,6 +587,8 @@ class EventCreationHandler:
         for_batch: bool = False,
         current_state_group: int | None = None,
         delay_id: str | None = None,
+        *,
+        history_import: bool = False,
     ) -> tuple[EventBase, UnpersistedEventContextBase]:
         """
         Given a dict from a client, create a new event. If bool for_batch is true, will
@@ -641,6 +644,7 @@ class EventCreationHandler:
                 batch persisting
 
             delay_id: The delay ID of this event, if it was a delayed event.
+            history_import: Allow reserved metadata from the internal import handler.
 
         Raises:
             ResourceLimitError if server is blocked to some resource being
@@ -649,6 +653,10 @@ class EventCreationHandler:
         Returns:
             Tuple of created event, Context
         """
+        if IMPORT_FIELD in event_dict["content"] and (
+            not history_import or "state_key" in event_dict
+        ):
+            raise SynapseError(403, "Reserved import metadata", Codes.FORBIDDEN)
         await self.auth_blocking.check_auth_blocking(requester=requester)
 
         # The requester may be a regular user, but puppeted by the server.
@@ -973,6 +981,8 @@ class EventCreationHandler:
         outlier: bool = False,
         depth: int | None = None,
         delay_id: str | None = None,
+        *,
+        history_import: bool = False,
     ) -> tuple[EventBase, int]:
         """
         Creates an event, then sends it.
@@ -1002,6 +1012,7 @@ class EventCreationHandler:
                 Should normally be set to None, which will cause the depth to be calculated
                 based on the prev_events.
             delay_id: The delay ID of this event, if it was a delayed event.
+            history_import: Allow reserved metadata from the internal import handler.
 
         Returns:
             The event, and its stream ordering (if deduplication happened,
@@ -1099,6 +1110,7 @@ class EventCreationHandler:
                 outlier=outlier,
                 depth=depth,
                 delay_id=delay_id,
+                history_import=history_import,
             )
 
     async def _create_and_send_nonmember_event_locked(
@@ -1113,6 +1125,8 @@ class EventCreationHandler:
         outlier: bool = False,
         depth: int | None = None,
         delay_id: str | None = None,
+        *,
+        history_import: bool = False,
     ) -> tuple[EventBase, int]:
         room_id = event_dict["room_id"]
 
@@ -1137,6 +1151,7 @@ class EventCreationHandler:
                     requester,
                     event_dict,
                     txn_id=txn_id,
+                    history_import=history_import,
                     prev_event_ids=prev_event_ids,
                     state_event_ids=state_event_ids,
                     outlier=outlier,

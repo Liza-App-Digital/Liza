@@ -7,9 +7,13 @@ import 'package:liza/config/routes.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/composer_draft.dart';
+import 'package:liza/utils/journey_bot_wait.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/new_request_transition.dart';
 import 'package:liza/widgets/matrix.dart';
+
+/// Сколько ждём вступления Лизы в созданный чат запроса.
+const lizaJoinTimeout = Duration(seconds: 10);
 
 /// «Новый запрос»: открывает окно ввода запроса («Какую задачу решим?»), чат
 /// создаётся уже при отправке (`sendNewLizaRequest`). Заявка Надежды 02.11:
@@ -65,7 +69,12 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     } catch (e, s) {
       Logs().w('[LizaRequest] черновик вопроса в $roomId не сохранён', e, s);
     }
-  } else if (await waitForMemberJoin(client, roomId, MatrixState.lizaMxid)) {
+  } else if (await waitForMemberJoin(
+    client,
+    roomId,
+    MatrixState.lizaMxid,
+    timeout: lizaJoinTimeout,
+  )) {
     try {
       await room.sendTextEvent(text);
     } catch (e, s) {
@@ -75,6 +84,7 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     }
   } else {
     // Лиза не вступила за таймаут: не теряем вопрос, оставляем в поле ввода.
+    JourneyBotWait.requestNoJoin(lizaJoinTimeout);
     try {
       await writeComposerDraft(store, roomId, text);
     } catch (e, s) {

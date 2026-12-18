@@ -34,6 +34,7 @@ from synapse.api.constants import Direction, EventTypes, RelationTypes
 from synapse.api.errors import SynapseError
 from synapse.events import EventBase, relation_from_event
 from synapse.events.utils import SerializeEventConfig
+from synapse.handlers.liza_history_access import get_protected_history_rooms
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.logging.opentracing import trace
 from synapse.storage.databases.main.relations import ThreadsNextBatch, _RelatedEvent
@@ -308,6 +309,7 @@ class RelationsHandler:
         relations_by_id: dict[str, str],
         user_id: str,
         ignored_users: frozenset[str],
+        protected_rooms: set[str],
     ) -> dict[str, _ThreadAggregation]:
         """Get the bundled aggregations for threads for the requested events.
 
@@ -331,10 +333,26 @@ class RelationsHandler:
         # Fetch thread summaries.
         summaries = await self._main_store.get_thread_summaries(event_ids)
 
+        # Стандартные агрегаты считают ответы без учёта прав на импорт.
+        protected_thread_ids = [
+            event_id
+            for event_id, summary in summaries.items()
+            if summary and events_by_id[event_id].room_id in protected_rooms
+        ]
+        results = {}
+        for event_id in protected_thread_ids:
+            summary = await self._get_visible_thread_summary(
+                events_by_id[event_id], user_id
+            )
+            if summary:
+                results[event_id] = summary
+
         # Limit fetching whether the requester has participated in a thread to
         # events which are thread roots.
         thread_event_ids = [
-            event_id for event_id, summary in summaries.items() if summary
+            event_id
+            for event_id, summary in summaries.items()
+            if summary and events_by_id[event_id].room_id not in protected_rooms
         ]
 
         # Pre-seed thread participation with whether the requester sent the event.
@@ -360,14 +378,9 @@ class RelationsHandler:
             thread_event_ids, ignored_users
         )
 
-        # A map of event ID to the thread aggregation.
-        results = {}
-
-        for event_id, summary in summaries.items():
-            # If no thread, skip.
-            if not summary:
-                continue
-
+        for event_id in thread_event_ids:
+            summary = summaries[event_id]
+            assert summary is not None
             thread_count, latest_thread_event = summary
 
             # Subtract off the count of any ignored users.
@@ -430,6 +443,44 @@ class RelationsHandler:
 
         return results
 
+    async def _get_visible_thread_summary(
+        self, root_event: EventBase, user_id: str
+    ) -> _ThreadAggregation | None:
+        from_token = None
+        latest_event = None
+        count = 0
+        participated = root_event.sender == user_id
+        is_peeking = not await self._main_store.check_local_user_in_room(
+            user_id, root_event.room_id
+        )
+        while True:
+            replies, from_token = await self._main_store.get_relations_for_event(
+                root_event.room_id,
+                root_event.event_id,
+                root_event,
+                RelationTypes.THREAD,
+                limit=100,
+                from_token=from_token,
+            )
+            events = await self._main_store.get_events_as_list(
+                [reply.event_id for reply in replies]
+            )
+            visible = await filter_and_transform_events_for_client(
+                self._storage_controllers, user_id, events, is_peeking=is_peeking
+            )
+            if visible:
+                latest_event = latest_event or visible[0]
+                count += len(visible)
+                participated = participated or any(
+                    event.sender == user_id for event in visible
+                )
+            if from_token is None:
+                break
+
+        if latest_event is None:
+            return None
+        return _ThreadAggregation(latest_event, count, participated)
+
     @trace
     async def get_bundled_aggregations(
         self, events: Iterable[EventBase], user_id: str
@@ -477,6 +528,33 @@ class RelationsHandler:
         # event ID -> bundled aggregation in non-serialized form.
         results: dict[str, BundledAggregations] = {}
 
+        protected_rooms = await get_protected_history_rooms(
+            self._main_store, {event.room_id for event in events_by_id.values()}
+        )
+
+        async def filter_relations(
+            relations: Iterable[EventBase],
+        ) -> dict[str, EventBase]:
+            allowed = {}
+            protected_relations: dict[str, list[EventBase]] = {}
+            for relation in relations:
+                if relation.room_id in protected_rooms:
+                    protected_relations.setdefault(relation.room_id, []).append(
+                        relation
+                    )
+                else:
+                    allowed[relation.event_id] = relation
+
+            for room_id, events in protected_relations.items():
+                is_peeking = not await self._main_store.check_local_user_in_room(
+                    user_id, room_id
+                )
+                visible = await filter_and_transform_events_for_client(
+                    self._storage_controllers, user_id, events, is_peeking=is_peeking
+                )
+                allowed.update((event.event_id, event) for event in visible)
+            return allowed
+
         # Fetch any ignored users of the requesting user.
         ignored_users = await self._main_store.ignored_users(user_id)
 
@@ -489,6 +567,7 @@ class RelationsHandler:
             relations_by_id,
             user_id,
             ignored_users,
+            protected_rooms,
         )
         for event_id, thread in threads.items():
             results.setdefault(event_id, BundledAggregations()).thread = thread
@@ -510,7 +589,18 @@ class RelationsHandler:
             references_by_event_id = await self.get_references_for_events(
                 events_by_id.keys(), ignored_users=ignored_users
             )
+            protected_references = [
+                reference.event_id
+                for event_id, references in references_by_event_id.items()
+                if events_by_id[event_id].room_id in protected_rooms
+                for reference in references
+            ]
+            visible = await filter_relations(
+                await self._main_store.get_events_as_list(protected_references)
+            )
             for event_id, references in references_by_event_id.items():
+                if events_by_id[event_id].room_id in protected_rooms:
+                    references = [ref for ref in references if ref.event_id in visible]
                 if references:
                     results.setdefault(event_id, BundledAggregations()).references = {
                         "chunk": [{"event_id": ev.event_id} for ev in references]
@@ -530,8 +620,12 @@ class RelationsHandler:
                     if not event.internal_metadata.is_redacted()
                 ]
             )
+            visible = await filter_relations(edit for edit in edits.values() if edit)
             for event_id, edit in edits.items():
-                results.setdefault(event_id, BundledAggregations()).replace = edit
+                if edit and edit.event_id in visible:
+                    results.setdefault(
+                        event_id, BundledAggregations()
+                    ).replace = visible[edit.event_id]
 
         # Parallelize the calls for annotations, references, and edits since they
         # are unrelated.

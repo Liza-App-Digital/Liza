@@ -1418,6 +1418,31 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
     }
   }
 
+  Future<void> requestCapsuleUpload() async {
+    final controller = _controller;
+    if (controller == null ||
+        widget.appType != 'first_party' ||
+        widget.appId != capsulesMiniAppId ||
+        widget.appStartPath != capsuleUploadPath) {
+      return;
+    }
+    const event = 'liza:open-capsule-upload';
+    final origin = Uri.parse(widget.appUrl).origin;
+    try {
+      if (kIsWeb) {
+        postMiniAppFrameEvent(controller.getViewId().toString(), origin, event);
+      } else {
+        await controller.evaluateJavascript(
+          source:
+              'if (location.origin === ${jsonEncode(origin)}) '
+              'window.dispatchEvent(new Event("$event"));',
+        );
+      }
+    } catch (e) {
+      Logs().w('[MiniApp] Не удалось показать загрузку: ${e.runtimeType}');
+    }
+  }
+
   Future<void> _closeMiniApp() async {
     if (_needClosingConfirmation) {
       final l10n = L10n.of(context);

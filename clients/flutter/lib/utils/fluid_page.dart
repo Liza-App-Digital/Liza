@@ -4,14 +4,200 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/chat/tg_widget/tg_widget_trust.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 
-/// Ключ маркера «жидкой» страницы в содержимом события: `{title, sha256}`.
+/// Ключ маркера «жидкой» страницы в содержимом события: v1 `{title, sha256}`
+/// либо v2 (`OpenSpec liza-preview-pages`).
 const String kFluidPageKey = 'com.liza.page';
 
-/// Потолок размера страницы: разметка модели ≤150 КБ плюс до 4 встроенных
+/// Потолок размера v1-страницы: разметка модели ≤150 КБ плюс до 4 встроенных
 /// фото (data:-URI) — бот режет на 1,5 МБ, клиент не верит и проверяет сам.
 const int kFluidPageMaxBytes = 1500000;
+
+/// Потолок размера v2-страницы (`sendPage`): 5 MiB несжатого UTF-8 HTML.
+const int kFluidPageV2MaxBytes = 5 * 1024 * 1024;
+
+/// Политика исполнения полного HTML-документа страницы.
+enum FluidPagePolicy {
+  /// Статичная v1-страница: JS и сеть запрещены (`kFluidPageCsp`).
+  static,
+
+  /// Полная браузерная свобода в изолированном окне/iframe без моста Лизы.
+  browser,
+}
+
+/// Подписанный блок `com.liza.page` v2 (OpenSpec liza-preview-pages).
+class FluidPageV2Block {
+  final int v;
+  final String pageId;
+  final String botId;
+  final String sender;
+  final String roomId;
+  final String title;
+  final String? summary;
+  final bool protectContent;
+  final String fullSha256;
+  final int fullSize;
+  final String fullMimetype;
+  final FluidPagePolicy fullPolicy;
+  final String? previewHtml;
+  final int previewWidth;
+  final int previewHeight;
+  final String kid;
+  final String sig;
+
+  const FluidPageV2Block({
+    required this.v,
+    required this.pageId,
+    required this.botId,
+    required this.sender,
+    required this.roomId,
+    required this.title,
+    required this.summary,
+    required this.protectContent,
+    required this.fullSha256,
+    required this.fullSize,
+    required this.fullMimetype,
+    required this.fullPolicy,
+    required this.previewHtml,
+    required this.previewWidth,
+    required this.previewHeight,
+    required this.kid,
+    required this.sig,
+  });
+
+  bool get hasPreview => previewHtml != null && previewHtml!.isNotEmpty;
+
+  String get previewSha256 =>
+      hasPreview ? sha256.convert(utf8.encode(previewHtml!)).toString() : '';
+
+  /// Канонический JSON подписываемых полей (совпадает с `page_signed_bytes` в Bot API).
+  String signedPayload() => jsonEncode(<String, Object>{
+    'bot_id': botId,
+    'full_policy': fullPolicy.name,
+    'full_sha256': fullSha256,
+    'full_size': fullSize,
+    'page_id': pageId,
+    'preview_height': hasPreview ? previewHeight : 0,
+    'preview_sha256': previewSha256,
+    'preview_width': hasPreview ? previewWidth : 0,
+    'protect_content': protectContent,
+    'room_id': roomId,
+    'sender': sender,
+    'v': v,
+  });
+
+  static FluidPageV2Block? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    if (raw['v'] != 2) return null;
+    String? str(Map m, String k) {
+      final value = m[k];
+      return value is String ? value : null;
+    }
+
+    int? integer(Map m, String k) {
+      final value = m[k];
+      return value is int && value >= 0 ? value : null;
+    }
+
+    final pageId = str(raw, 'page_id');
+    final botId = str(raw, 'bot_id');
+    final sender = str(raw, 'sender');
+    final roomId = str(raw, 'room_id');
+    final title = str(raw, 'title')?.trim();
+    final summaryRaw = str(raw, 'summary')?.trim();
+    final protectContent = raw['protect_content'];
+    final kid = str(raw, 'kid');
+    final sig = str(raw, 'sig');
+    final full = raw['full'];
+    if (pageId == null ||
+        pageId.isEmpty ||
+        botId == null ||
+        sender == null ||
+        roomId == null ||
+        title == null ||
+        title.isEmpty ||
+        protectContent is! bool ||
+        kid == null ||
+        kid.isEmpty ||
+        sig == null ||
+        sig.isEmpty ||
+        full is! Map) {
+      return null;
+    }
+    final fullSha = str(full, 'sha256');
+    final fullSize = integer(full, 'size');
+    final fullMime = str(full, 'mimetype') ?? 'text/html';
+    final policyRaw = str(full, 'policy');
+    if (fullSha == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(fullSha) ||
+        fullSize == null ||
+        fullSize <= 0 ||
+        (policyRaw != 'browser' && policyRaw != 'static')) {
+      return null;
+    }
+    String? previewHtml;
+    var previewWidth = 0;
+    var previewHeight = 0;
+    final preview = raw['preview'];
+    if (preview != null) {
+      if (preview is! Map) return null;
+      final html = str(preview, 'html');
+      final w = integer(preview, 'width') ?? 0;
+      final h = integer(preview, 'height') ?? 0;
+      if (html != null && html.isNotEmpty) {
+        previewHtml = html;
+        previewWidth = w;
+        previewHeight = h;
+      }
+    }
+    return FluidPageV2Block(
+      v: 2,
+      pageId: pageId,
+      botId: botId,
+      sender: sender,
+      roomId: roomId,
+      title: title,
+      summary: summaryRaw != null && summaryRaw.isNotEmpty ? summaryRaw : null,
+      protectContent: protectContent,
+      fullSha256: fullSha,
+      fullSize: fullSize,
+      fullMimetype: fullMime,
+      fullPolicy: policyRaw == 'browser'
+          ? FluidPagePolicy.browser
+          : FluidPagePolicy.static,
+      previewHtml: previewHtml,
+      previewWidth: previewWidth,
+      previewHeight: previewHeight,
+      kid: kid,
+      sig: sig,
+    );
+  }
+
+  static FluidPageV2Block? fromEvent(Event event) {
+    if (event.type != EventTypes.Message || event.redacted) return null;
+    return tryParse(event.content[kFluidPageKey]);
+  }
+}
+
+/// Проверка Ed25519-подписи и привязки к отправителю и комнате для `com.liza.page` v2.
+bool verifyFluidPageV2Trust({
+  required FluidPageV2Block block,
+  required String eventSender,
+  required String eventRoomId,
+  required Map<String, String> keys,
+  required TgWidgetSignatureVerifier verifier,
+}) {
+  final key = keys[block.kid];
+  if (key == null) return false;
+  if (eventSender != block.sender || eventRoomId != block.roomId) return false;
+  return verifier.verify(
+    publicKey: key,
+    message: block.signedPayload(),
+    signature: block.sig,
+  );
+}
 
 /// Маркер хода сборки страницы в обещании бота:
 /// `{stage, started (ms), of (eventId обещания — в правках)}`.
@@ -106,11 +292,40 @@ String fluidPageTitle(Event event) {
 }
 
 String? fluidPageSha256(Event event) {
+  final v2 = FluidPageV2Block.fromEvent(event);
+  if (v2 != null) return v2.fullSha256;
   final sha = event.content
       .tryGetMap<String, Object?>(kFluidPageKey)
       ?.tryGet<String>('sha256');
   return sha != null && RegExp(r'^[0-9a-f]{64}$').hasMatch(sha) ? sha : null;
 }
+
+/// Политика исполнения полного HTML: v2 — из подписанного блока, v1 — static.
+FluidPagePolicy fluidPagePolicy(Event event) =>
+    FluidPageV2Block.fromEvent(event)?.fullPolicy ?? FluidPagePolicy.static;
+
+/// Запрещён ли экспорт и внешнее открытие страницы.
+bool fluidPageProtectContent(Event event) =>
+    FluidPageV2Block.fromEvent(event)?.protectContent ?? false;
+
+/// Краткое описание из `com.liza.page` v2 (для ленивой нативной карточки).
+String fluidPageSummary(Event event) =>
+    FluidPageV2Block.fromEvent(event)?.summary ?? '';
+
+/// Имя отправителя страницы из локального state комнаты (без сетевых запросов).
+String fluidPageAuthor(Event event) {
+  final member = event.room.getState(EventTypes.RoomMember, event.senderId);
+  final displayName = member?.content.tryGet<String>('displayname')?.trim();
+  if (displayName != null && displayName.isNotEmpty) return displayName;
+  return event.senderId.localpart ?? event.senderId;
+}
+
+/// Документ для WebView с учётом политики события: v1 получает строгий CSP,
+/// v2 (`browser`) отдаётся без урезания скриптов и форм.
+String fluidPageDocumentForEvent(Event event, String html) =>
+    fluidPagePolicy(event) == FluidPagePolicy.browser
+    ? html
+    : fluidPageDocument(html);
 
 /// Страницу строит бот чата: отправитель — бот/ИИ-аккаунт, не сам пользователь
 /// и не чужой участник группы.
@@ -151,14 +366,16 @@ class FluidPageException implements Exception {
   String toString() => 'FluidPageException($reason)';
 }
 
-/// Скачивает файл страницы (с расшифровкой в E2EE-комнате), сверяет sha256 с
-/// маркером и размер; отдаёт HTML. [download] подменяется в тестах.
-Future<String> loadFluidPageHtml(
+/// Скачивает и проверяет сырые байты HTML (расшифровка в E2EE, потолок размера
+/// и sha256). [download] подменяется в тестах.
+Future<Uint8List> loadFluidPageBytes(
   Event event, {
   Future<Uint8List> Function(Event event)? download,
 }) async {
   final expected = fluidPageSha256(event);
   if (expected == null) throw const FluidPageException('no-marker');
+  final isV2 = FluidPageV2Block.fromEvent(event) != null;
+  final maxBytes = isV2 ? kFluidPageV2MaxBytes : kFluidPageMaxBytes;
   final Uint8List bytes;
   try {
     bytes = download != null
@@ -167,14 +384,24 @@ Future<String> loadFluidPageHtml(
   } catch (e) {
     throw FluidPageException('download: ${e.runtimeType}');
   }
-  if (bytes.length > kFluidPageMaxBytes) {
+  if (bytes.length > maxBytes) {
     throw const FluidPageException('too-large');
   }
   if (sha256.convert(bytes).toString() != expected) {
     throw const FluidPageException('sha256-mismatch');
   }
-  return utf8.decode(bytes, allowMalformed: true);
+  return bytes;
 }
+
+/// Скачивает файл страницы (с расшифровкой в E2EE-комнате), сверяет sha256 с
+/// маркером и размер; отдаёт HTML. [download] подменяется в тестах.
+Future<String> loadFluidPageHtml(
+  Event event, {
+  Future<Uint8List> Function(Event event)? download,
+}) async => utf8.decode(
+  await loadFluidPageBytes(event, download: download),
+  allowMalformed: true,
+);
 
 /// Фото, вшитое в страницу (`<img src="data:…">`).
 class FluidPageImage {

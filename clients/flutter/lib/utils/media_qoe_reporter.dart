@@ -10,6 +10,7 @@ import 'package:matrix/matrix.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/app_exit/app_exit_tracker.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/media_qoe_outbox.dart';
 import 'package:liza/utils/media_qoe_session.dart';
@@ -107,7 +108,22 @@ class MediaQoeReporter {
       await outbox.load();
       _client = await _clientInfo();
     } catch (_) {}
+    if (identical(this, journey)) _reportAppExits();
     _schedule();
+  }
+
+  /// Итоги прошлых запусков (LABA-3005) ждали на диске, пока не было журнала.
+  void _reportAppExits() {
+    AppExitTracker.instance?.drain((exit) {
+      if (Journey.sink == null) return false;
+      Journey.record('app_exit', exit['outcome'] as String? ?? '', {
+        'exit_build': exit['exit_build'] as int? ?? 0,
+        'stage': exit['stage'] as String? ?? 'boot',
+        'module': exit['module'] as String? ?? 'none',
+        if (exit['boot_ms'] is int) 'boot_ms': exit['boot_ms'] as int,
+      });
+      return true;
+    });
   }
 
   Future<Map<String, Object>> _clientInfo() async {

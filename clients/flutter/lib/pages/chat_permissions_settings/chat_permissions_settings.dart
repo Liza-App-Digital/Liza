@@ -43,6 +43,7 @@ class ChatPermissionsSettingsController extends State<ChatPermissionsSettings> {
     );
     newLevel ??= await showPermissionChooser(
       context,
+      forMember: false,
       currentLevel: currentLevel,
       maxLevel: maxLevel,
       isChannel: room.isChannel,

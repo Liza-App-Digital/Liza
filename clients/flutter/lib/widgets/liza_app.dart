@@ -140,7 +140,9 @@ class LizaApp extends StatelessWidget {
               child: result,
             );
           }
-          return result;
+          // Общий предок `Material` для всего приложения: `InkWell` вне
+          // Scaffold (оверлеи, поповеры) без него бросает на наведении (#2006).
+          return Material(type: MaterialType.transparency, child: result);
         },
       ),
     );

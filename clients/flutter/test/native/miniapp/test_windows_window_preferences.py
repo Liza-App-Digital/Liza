@@ -58,7 +58,6 @@ using BOOL=int; using HDC=void*; using LPRECT=RECT*; using LPARAM=intptr_t;
 constexpr int TRUE=1, EDD_GET_DEVICE_INTERFACE_NAME=1;
 struct WINDOWPLACEMENT { UINT length; RECT rcNormalPosition; };
 constexpr int GWL_EXSTYLE=1, WS_EX_TOOLWINDOW=2;
-constexpr int SM_CXSIZEFRAME=1, SM_CXPADDEDBORDER=2;
 constexpr UINT MONITOR_DEFAULTTOPRIMARY=1, MONITOR_DEFAULTTONEAREST=2, SWP_NOZORDER=1, SWP_NOACTIVATE=2, SWP_NOSIZE=4;
 struct RegistryValue { DWORD type; std::vector<BYTE> bytes; };
 std::map<std::wstring,std::map<std::wstring,RegistryValue>> registry;
@@ -147,7 +146,6 @@ UINT GetDpiForWindow(HWND window) { return window==1 ? main_dpi : child_dpi; }
 int MulDiv(int value,UINT numerator,int denominator) {
   return static_cast<int>(std::lround(value*double(numerator)/denominator));
 }
-LONG GetSystemMetricsForDpi(int metric,UINT dpi) { return MulDiv(metric==1 ? 8 : 4,dpi,96); }
 bool SetWindowPos(HWND,std::nullptr_t,LONG x,LONG y,LONG w,LONG h,UINT flags) {
   placements.push_back(flags);
   if (flags & SWP_NOSIZE) { w=child_frame.right-child_frame.left; h=child_frame.bottom-child_frame.top; }
@@ -164,7 +162,9 @@ bool SetWindowPos(HWND,std::nullptr_t,LONG x,LONG y,LONG w,LONG h,UINT flags) {
 '''
 
 SUFFIX = r'''
-GeometryBinding Account(const std::string& name) { return {name,true,1}; }
+GeometryBinding Account(const std::string& name,const std::string& kind="miniApp") {
+  return {name,kind,1};
+}
 void SizeIs(const std::optional<PreferredSize>& size,double w,double h) {
   assert(size && size->width==w && size->height==h);
 }
@@ -184,6 +184,8 @@ void PositionCases() {
   monitor_mode=true; child_area=external_area; child_dpi=144; main_dpi=96;
   main_area={0,0,1920,1040}; main_frame={100,100,580,620};
   const auto a=Account("@monitor:test"), b=Account("@other-monitor:test");
+  const auto a_widget=Account("@monitor:test","widget"), a_html=Account("@monitor:test","html");
+  const auto a_unknown=Account("@monitor:test","unknown"), a_empty_kind=Account("@monitor:test","");
   GeometryState state; BindGeometry(state,a); state.presented=true;
   child_frame={-2000,-100,-800,800}; // 800x600dp before first move
   BeginManualResize(state,child_frame,true,144);
@@ -193,12 +195,24 @@ void PositionCases() {
   auto placement=ReadMonitorPlacement(a);
   assert(placement && std::wstring(placement->monitor)==L"path:stable-external");
   assert(placement->size.width==800 && placement->size.height==600);
-  assert(!ReadMonitorPlacement(b));
+  assert(!ReadMonitorPlacement(b) && !ReadMonitorPlacement(a_unknown) && !ReadMonitorPlacement(a_empty_kind));
   auto restored=MiniAppDefaultFrame(2,a);
   assert(SameFrame(restored,child_frame));
+  // Общий слот: widget и html восстанавливают тот же монитор, размер и позицию.
+  for (const auto& shared : {a_widget, a_html}) {
+    auto shared_placement=ReadMonitorPlacement(shared);
+    assert(shared_placement && std::wstring(shared_placement->monitor)==L"path:stable-external");
+    assert(shared_placement->size.width==800 && shared_placement->size.height==600);
+    assert(SameFrame(MiniAppDefaultFrame(2,shared),child_frame));
+    g_visibility[2].geometry.binding=shared;
+    auto shared_min=MinimumWindowSize(2);
+    assert(shared_min.cx==590 && shared_min.cy==780);
+  }
   // Moving/resizing Liza does not influence the saved geometry.
   main_frame={800,600,1000,800};
   assert(SameFrame(MiniAppDefaultFrame(2,a),restored));
+  assert(SameFrame(MiniAppDefaultFrame(2,a_widget),restored));
+  assert(SameFrame(MiniAppDefaultFrame(2,a_html),restored));
   g_visibility[2].geometry.binding=a;
   auto minimum=MinimumWindowSize(2); assert(minimum.cx==590 && minimum.cy==780);
   // AC:RL-miniapp-detached-window/65 — missing monitor fallback never rewrites tuple.
@@ -302,10 +316,12 @@ void MessageDpiCases() {
 }
 int main() {
   const auto a=Account("@a:one"), b=Account("@b:one");
-  auto html=a; html.mini_app=false;
-  auto unknown=a; unknown.account="";
-  // AC:RL-miniapp-detached-window/56 — distinct account keys and escaped separators.
+  const auto a_widget=Account("@a:one","widget"), a_html=Account("@a:one","html");
+  const auto bad_kind=Account("@a:one","unknown"), empty_kind=Account("@a:one","");
+  const auto unknown=Account("","miniApp"), spaces=Account("   \t","widget");
+  // AC:RL-miniapp-detached-window/56 — distinct account keys, shared across miniApp/widget/html.
   assert(PreferenceKey(a)!=PreferenceKey(b));
+  assert(PreferenceKey(a)==PreferenceKey(a_widget) && PreferenceKey(a)==PreferenceKey(a_html));
   assert(PreferenceKey(Account("a\\b"))!=PreferenceKey(Account("ab")));
   const auto long_account=Account(std::string(255,'x'));
   const auto long_key=PreferenceKey(long_account);
@@ -320,12 +336,16 @@ int main() {
   // without process-local preference cache (actual Windows restart is manual).
   WritePreferredSize(a,{850.5,620.25});
   SizeIs(ReadPreferredSize(a),850.5,620.25);
+  SizeIs(ReadPreferredSize(a_widget),850.5,620.25);
+  SizeIs(ReadPreferredSize(a_html),850.5,620.25);
   // AC:RL-miniapp-detached-window/56 — account B cannot read A preference.
   assert(!ReadPreferredSize(b));
   int old_reads=reads, old_writes=writes;
-  // AC:RL-miniapp-detached-window/56 — HTML/unknown perform no registry I/O.
-  WritePreferredSize(html,{900,600}); WritePreferredSize(unknown,{900,600});
-  assert(!ReadPreferredSize(html) && !ReadPreferredSize(unknown));
+  // AC:RL-miniapp-detached-window/56 — пустой/пробельный account и неизвестный kind не трогают registry.
+  for (const auto& rejected : {bad_kind, empty_kind, unknown, spaces}) {
+    WritePreferredSize(rejected,{900,600});
+    assert(!ReadPreferredSize(rejected));
+  }
   assert(reads==old_reads && writes==old_writes);
   // AC:RL-miniapp-detached-window/54 — fresh window context reloads persisted dimensions.
   GeometryState fresh; BindGeometry(fresh,a);
@@ -366,9 +386,14 @@ int main() {
   child_area=main_area; minimum=MinimumWindowSize(2);
   assert(minimum.cx==300 && minimum.cy==200);
   main_area={0,0,1920,1040}; child_area=main_area; main_frame={100,120,1100,820};
-  g_visibility[2].geometry.binding=html;
-  FrameIs(PresentationFrame(2),1728,936);
-  minimum=MinimumWindowSize(2); assert(minimum.cx==824 && minimum.cy==612);
+  // Единая геометрия: widget и html читают сохранённый размер (включая узкий) и держат 393×520.
+  WritePreferredSize(a,{420,580});
+  for (const auto& shared : {a_widget, a_html}) {
+    g_visibility[2].geometry.binding=shared;
+    FrameIs(PresentationFrame(2),420,580);
+    minimum=MinimumWindowSize(2); assert(minimum.cx==393 && minimum.cy==520);
+  }
+  WritePreferredSize(a,{900,650});
   g_visibility[2].geometry.binding=a;
   // Two-step placement must apply target DPI before second preference fit.
   child_dpi=192; main_dpi=144; placements.clear(); PlaceDefault(2);
@@ -404,7 +429,7 @@ int main() {
   CompleteManualResize(first,child_frame,true); SizeIs(ReadPreferredSize(a),850,630);
   // AC:RL-miniapp-detached-window/56 — account/generation rebind cancels pending ownership.
   // AC:RL-miniapp-detached-window/57 — canceled/hidden/abnormal completion never writes.
-  for(int event=0;event<6;++event) {
+  for(int event=0;event<7;++event) {
     child_frame={0,0,850,630};
     const int writes_before_rejected=writes;
     BeginManualResize(first,child_frame,true); CaptureManualResize(first,{100,120,1090,810},96,true);
@@ -415,13 +440,20 @@ int main() {
     if(event==3) first.presented=false;
     if(event==4) CompleteManualResize(first,child_frame,false); // minimized/hidden
     if(event==5) CaptureManualResize(first,{0,0,1,1},96,false);
+    if(event==6) BindGeometry(first,a_widget); // смена kind отменяет незавершённый жест
     CompleteManualResize(first,child_frame,true);
     assert(writes==writes_before_rejected); assert(!ReadPreferredPosition(b));
     SizeIs(ReadPreferredSize(a),850,630); assert(!ReadPreferredSize(b));
     BindGeometry(first,a); first.presented=true;
   }
-  BindGeometry(first,html); Drag(first,1000,800);
-  BindGeometry(first,unknown); Drag(first,1000,800);
+  // Кросс-видовой ручной ресайз: widget -> miniApp/html и html -> miniApp/widget.
+  BindGeometry(first,a_widget); first.presented=true; Drag(first,420,610);
+  SizeIs(ReadPreferredSize(a),420,610); SizeIs(ReadPreferredSize(a_html),420,610);
+  BindGeometry(first,a_html); first.presented=true; Drag(first,850,630);
+  SizeIs(ReadPreferredSize(a),850,630); SizeIs(ReadPreferredSize(a_widget),850,630);
+  for (const auto& rejected : {bad_kind, empty_kind, unknown, spaces}) {
+    BindGeometry(first,rejected); first.presented=true; Drag(first,1000,800);
+  }
   SizeIs(ReadPreferredSize(a),850,630);
   // AC:RL-miniapp-detached-window/57 — cancel/Escape returns actual frame to
   // begin frame, with or without final WM_SIZING(initial): never save either.
@@ -539,7 +571,8 @@ class WindowsPreferencesTest(unittest.TestCase):
         structs = '\n'.join(extract(source, f'struct {name} {{') for name in [
             'GeometryBinding', 'PreferredSize', 'PreferredPosition', 'MonitorPlacement', 'MonitorSearch', 'GeometryState'])
         preference_functions = '\n'.join(extract(source, signature) for signature in [
-            'bool ValidPreferredSize(', 'std::wstring PreferenceKey(',
+            'bool ValidPreferredSize(', 'bool SupportsSharedGeometry(', 'bool HasValidAccount(',
+            'std::wstring PreferenceKey(',
             'std::optional<PreferredSize> ReadPreferredSize(', 'void WritePreferredSize(',
             'bool ValidPreferredPosition(', 'std::optional<PreferredPosition> ReadPreferredPosition(',
             'void WritePreferredPosition(', 'double NormalizedPosition(',
@@ -552,9 +585,9 @@ class WindowsPreferencesTest(unittest.TestCase):
         observer = '\nstruct Observer { GeometryState geometry; bool in_size_move=false; }; std::map<HWND,Observer> g_visibility;\n'
         constants = '\n'.join(re.findall(r'constexpr int k\w+ = \d+;', source))
         geometry_functions = '\n'.join(extract(source, signature) for signature in [
-            'LONG FrameInset(', 'RECT WorkArea(', 'SIZE FitWindowSize(',
+            'RECT WorkArea(',
             'std::optional<RECT> MainWindowFrame(', 'RECT MiniAppVisibleArea(', 'SIZE MiniAppAvailableSize(',
-            'SIZE MinimumWindowSize(', 'void GrowToMinimum(', 'RECT DefaultFrame(',
+            'SIZE MinimumWindowSize(', 'void GrowToMinimum(',
             'RECT MiniAppDefaultFrame(', 'RECT PresentationFrame(', 'bool HasMonitorPlacement(', 'void PlaceDefault('])
         proc = extract(source, 'LRESULT CALLBACK MiniAppVisibilityProc(')
         gate_start = proc.index('  auto& geometry = found->second.geometry;')

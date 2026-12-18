@@ -100,21 +100,51 @@ const Set<String> botFatherLocalparts = {'bot_father', 'botfather'};
 /// визуал forward-пути закреплён golden `deleted_bot_avatar` + тестами `deleted_bot_dm`.
 const String botsHomeserver = 'bots.liza.ru';
 
+bool _hasOtherActiveRoomParticipant(
+  Room room, {
+  required String? myId,
+  required String peerId,
+  required int maxSummaryCount,
+}) {
+  final summaryCount =
+      (room.summary.mJoinedMemberCount ?? 0) +
+      (room.summary.mInvitedMemberCount ?? 0);
+  if (summaryCount > maxSummaryCount) return true;
+  if (room
+      .getParticipants(const [Membership.join, Membership.invite])
+      .any((member) => member.id != myId && member.id != peerId)) {
+    return true;
+  }
+  return room.summary.mHeroes?.any(
+        (hero) => hero.isNotEmpty && hero != myId && hero != peerId,
+      ) ??
+      false;
+}
+
 /// DM с УДАЛЁННЫМ ботом (LABA-2242): при удалении бота через BotFather его
 /// Matrix-аккаунт деактивируется на сервере → бот выходит из комнаты
-/// (`membership == leave`). По этому сигналу клиент рисует «Удалённый аккаунт» +
-/// серый аватар-призрак + блок ввода (паритет с Liza «Deleted Account»).
+/// (`membership == leave`, `senderId == peer`). По этому сигналу клиент рисует
+/// «Удалённый аккаунт» + серый аватар-призрак + блок ввода (паритет с Liza
+/// «Deleted Account»).
 ///
 /// Сужено доменом ботов намеренно: обычный человек, вышедший из личного чата,
 /// должен остаться штатным «Пустой чат (был …)» (SDK `isAbandonedDMRoom`), а не
-/// «Удалённым аккаунтом». Зеркалит SDK-условие leave-собеседника в DM.
+/// «Удалённым аккаунтом». Кик бота другим пользователем (`senderId != peer`) и
+/// комнаты, где остались другие живые участники, сюда не попадают.
 bool isDeletedBotDm(Room room) {
   final peer = room.directChatMatrixID;
   if (peer == null) return false;
   final domain = peer.contains(':') ? peer.split(':').last : '';
   if (domain != botsHomeserver) return false;
-  return room.unsafeGetUserFromMemoryOrFallback(peer).membership ==
-      Membership.leave;
+  final peerUser = room.unsafeGetUserFromMemoryOrFallback(peer);
+  if (peerUser.membership != Membership.leave) return false;
+  if (peerUser.senderId != peer) return false;
+  return !_hasOtherActiveRoomParticipant(
+    room,
+    myId: room.client.userID,
+    peerId: peer,
+    maxSummaryCount: 1,
+  );
 }
 
 /// Диалог с BotFather. Пункт «Создать mini App» в «+»-меню показываем только
@@ -186,8 +216,21 @@ bool isSupportBotDm(Room room) {
 /// (название приложения). Ассистент — единственный @liza-DM БЕЗ `m.room.name`,
 /// иначе свежесозданный mini App-чат отодвигал бы ассистента вниз. Запрос к
 /// Лизе («Новый запрос») исключаем по маркеру — его имя человек может стереть.
-bool isLizaAssistantRoom(Room room, String lizaMxid) =>
-    room.directChatMatrixID == lizaMxid &&
-    !isLizaRequestRoom(room) &&
-    (room.getState(EventTypes.RoomName)?.content.tryGet<String>('name') ?? '')
-        .isEmpty;
+bool isLizaAssistantRoom(Room room, String lizaMxid) {
+  if (room.directChatMatrixID != lizaMxid ||
+      isLizaRequestRoom(room) ||
+      (room.getState(EventTypes.RoomName)?.content.tryGet<String>('name') ?? '')
+          .isNotEmpty) {
+    return false;
+  }
+  final mappedToOther = room.client.directChats.entries.any(
+    (entry) => entry.key != lizaMxid && entry.value.contains(room.id),
+  );
+  if (mappedToOther) return false;
+  return !_hasOtherActiveRoomParticipant(
+    room,
+    myId: room.client.userID,
+    peerId: lizaMxid,
+    maxSummaryCount: 2,
+  );
+}

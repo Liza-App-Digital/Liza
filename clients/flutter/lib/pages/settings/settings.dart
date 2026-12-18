@@ -121,7 +121,10 @@ class SettingsController extends State<Settings> {
     matrix.markExplicitLogout();
     await showFutureLoadingDialog(
       context: context,
-      future: () => matrix.client.logout(),
+      future: () async {
+        await matrix.backgroundPush?.removeOwnPusher(matrix.client);
+        await matrix.client.logout();
+      },
     );
   }
 

@@ -20,6 +20,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:liza/utils/idle_timeout_stream.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 
 final _url = Uri.parse(
@@ -135,6 +136,22 @@ final _mmrPanicJson = Uint8List.fromList(
       .codeUnits,
 );
 
+class _SilentClient extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      Completer<http.StreamedResponse>().future;
+}
+
+/// Отдаёт не меньше [limit] байт и замолкает, не закрываясь.
+Stream<List<int>> _stallAfter(Stream<List<int>> source, int limit) async* {
+  var seen = 0;
+  await for (final chunk in source) {
+    yield chunk;
+    seen += chunk.length;
+    if (seen >= limit) await Completer<void>().future;
+  }
+}
+
 Future<Uint8List> _download(
   _FakeMmr client, {
   List<int>? progress,
@@ -152,6 +169,28 @@ Future<Uint8List> _download(
 
 void main() {
   group('downloadWithRangeResume (ledger:RL-attachment-download-range-resume)', () {
+    test(
+      'тишина посреди тела под watchBody → докачка, итог байт-в-байт',
+      () async {
+        final data = _payload(1000);
+        var requests = 0;
+        final result = await downloadWithRangeResume(
+          client: _FakeMmr(data, []),
+          url: _url,
+          resumeRewindBytes: 16,
+          backoff: (_) => Duration.zero,
+          watchBody: (body) => ++requests == 1
+              ? watchIdle(
+                  _stallAfter(body, 300),
+                  idleTimeout: const Duration(milliseconds: 100),
+                )
+              : body,
+        );
+        expect(result, data);
+        expect(requests, 2);
+      },
+    );
+
     // AC:RL-attachment-download-range-resume/1
     test(
       'AC-1: обрыв посреди / ×3 подряд / на 0 байт → итог байт-в-байт',
@@ -337,6 +376,18 @@ void main() {
         expect(client.ranges.length, lessThanOrEqualTo(6));
       },
     );
+
+    // AC:RL-media-download-sensor/7
+    test('сервер молчит до заголовков → ошибка за конечное время', () async {
+      await expectLater(
+        downloadWithRangeResume(
+          client: _SilentClient(),
+          url: _url,
+          headerTimeout: const Duration(milliseconds: 50),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+    });
 
     test('parseContentRange', () {
       expect(parseContentRange('bytes 200000000-210485759/255106903'), (

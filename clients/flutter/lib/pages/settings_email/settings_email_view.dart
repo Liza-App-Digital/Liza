@@ -13,10 +13,10 @@ import 'package:liza/widgets/matrix.dart';
 /// Коды общие с флоу входа (их отдаёт тот же auth-proxy), поэтому список
 /// один: свои остаются только два, специфичных для этого экрана.
 String _messageFor(String code, L10n l10n) => switch (code) {
-      'email_taken' => l10n.settingsEmailTaken,
-      'unauthorized' => l10n.settingsEmailUnauthorized,
-      _ => demoAuthErrorMessage(code, l10n),
-    };
+  'email_taken' => l10n.settingsEmailTaken,
+  'unauthorized' => l10n.settingsEmailUnauthorized,
+  _ => demoAuthErrorMessage(code, l10n),
+};
 
 class SettingsEmailView extends StatelessWidget {
   const SettingsEmailView(this.controller, {super.key});
@@ -38,10 +38,10 @@ class SettingsEmailView extends StatelessWidget {
             if (controller.isLoading) const LinearProgressIndicator(),
             switch (controller.step) {
               SettingsEmailStep.overview => _Overview(controller: controller),
-              SettingsEmailStep.enterEmail =>
-                _EnterEmail(controller: controller),
-              SettingsEmailStep.enterCode =>
-                _EnterCode(controller: controller),
+              SettingsEmailStep.enterEmail => _EnterEmail(
+                controller: controller,
+              ),
+              SettingsEmailStep.enterCode => _EnterCode(controller: controller),
             },
             if (controller.error != null) ...[
               const SizedBox(height: 16),
@@ -88,10 +88,11 @@ class _Overview extends StatelessWidget {
         // Счета СБП живут здесь же: «Ваш ID» — про идентичность, а привязка
         // счёта и есть разрешение платить по этому аккаунту в ботах.
         SbpMethodsSection(
-          baseUrl: AppConfig.authProxyBaseUrl,
+          baseUrl: AppConfig.authProxyHostForHomeserver(
+            Matrix.of(context).client.homeserver?.host,
+          ),
           token: Matrix.of(context).client.accessToken ?? '',
-          serverName:
-              Matrix.of(context).client.userID?.split(':').last ?? '',
+          serverName: Matrix.of(context).client.userID?.split(':').last ?? '',
         ),
       ],
     );
@@ -146,8 +147,9 @@ class _EnterEmailState extends State<_EnterEmail> {
         ElevatedButton(
           onPressed: widget.controller.isLoading || !_isValid
               ? null
-              : () => widget.controller
-                  .sendCode(_field.text.trim().toLowerCase()),
+              : () => widget.controller.sendCode(
+                  _field.text.trim().toLowerCase(),
+                ),
           child: Text(l10n.settingsEmailChange),
         ),
       ],

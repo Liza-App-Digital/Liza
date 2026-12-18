@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+PRIVATE_MEDIA_CACHE_CONTROL = b"private, no-store"
+
 # list all text content types that will have the charset default to UTF-8 when
 # none is given
 TEXT_CONTENT_TYPES = [
@@ -237,6 +239,11 @@ def add_file_headers(
 
 def _add_cache_headers(request: Request) -> None:
     """Adds the appropriate cache headers to the response"""
+
+    if request.responseHeaders.getRawHeaders(b"Cache-Control") == [
+        PRIVATE_MEDIA_CACHE_CONTROL
+    ]:
+        return
 
     # Cache on the client for at least a day.
     #
@@ -542,7 +549,7 @@ async def respond_with_responder(
             # обязан учитывать Range при сопоставлении ключа (RFC 9111 §4.1),
             # а некорректные кеши на незнакомый Vary-токен лочат запись как
             # no-cache, что нам не нужно для будущей оптимизации полных 200.
-            request.setHeader(b"Cache-Control", b"private, no-store")
+            request.setHeader(b"Cache-Control", PRIVATE_MEDIA_CACHE_CONTROL)
 
             # Оптимизация: для локальных файлов (FileResponder) делаем seek
             # вместо чтения с начала и отбрасывания байтов. Без этого seek к
@@ -601,6 +608,11 @@ def check_for_cached_entry_and_respond(request: SynapseRequest) -> bool:
     authorised to request the media.
 
     Returns True if we have responded."""
+
+    if request.responseHeaders.getRawHeaders(b"Cache-Control") == [
+        PRIVATE_MEDIA_CACHE_CONTROL
+    ]:
+        return False
 
     # We've checked the user has access to the media, so we now check if it
     # is a "conditional request" and we can just return a `304 Not Modified`

@@ -405,6 +405,7 @@ void main() {
 
       await tester.runAsync(() => state.startRecording(room));
       await tester.pump();
+      state.duration = const Duration(seconds: 3);
 
       String? sentPath;
       await tester.runAsync(() async {

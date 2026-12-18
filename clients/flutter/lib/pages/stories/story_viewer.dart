@@ -13,6 +13,7 @@ import '../../config/app_config.dart';
 import '../../utils/adaptive_bottom_sheet.dart';
 import '../../utils/emoji_history_store.dart';
 import '../../utils/show_scaffold_dialog.dart';
+import '../../utils/journey_stories.dart';
 import '../../utils/stories/active_stories_provider.dart';
 import '../../utils/stories/deleted_stories_store.dart';
 import '../../utils/stories/stories_extension.dart';
@@ -281,6 +282,7 @@ class StoryViewerController extends State<StoryViewer>
             .timeout(const Duration(seconds: 15))
             .catchError((Object e, StackTrace s) {
               Logs().w('Story reactions fetch failed', e, s);
+              JourneyStories.roomFail('reactions', room.id, e);
               return const <String, StoryReaction>{};
             }),
     ]);
@@ -462,11 +464,7 @@ class StoryViewerController extends State<StoryViewer>
     if (r == null || isOwnStory) return;
     final client = Matrix.of(context).client;
     if (index <= client.myReceiptIndexIn(r, segments)) return; // не откатываем
-    r
-        .setReadMarker(event.eventId, mRead: event.eventId, public: true)
-        .catchError((Object e, StackTrace s) {
-          Logs().w('Story receipt failed', e, s);
-        });
+    unawaited(client.sendStoryReceipt(r, event.eventId));
   }
 
   void pause() {

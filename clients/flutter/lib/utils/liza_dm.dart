@@ -14,6 +14,30 @@ import 'package:liza/widgets/future_loading_dialog.dart';
 
 export 'package:liza/utils/liza_request_room.dart';
 
+bool _hasOtherActiveMemberOrHero(Room room, String? myId, String partnerId) {
+  final summaryCount =
+      (room.summary.mJoinedMemberCount ?? 0) +
+      (room.summary.mInvitedMemberCount ?? 0);
+  if (summaryCount > 2) return true;
+  if (room
+      .getParticipants(const [Membership.join, Membership.invite])
+      .any((member) => member.id != myId && member.id != partnerId)) {
+    return true;
+  }
+  return room.summary.mHeroes?.any(
+        (hero) => hero.isNotEmpty && hero != myId && hero != partnerId,
+      ) ??
+      false;
+}
+
+bool _isMappedToOtherDirectPartner(
+  Map<String, List<String>> directChats,
+  String roomId,
+  String partnerId,
+) => directChats.entries.any(
+  (entry) => entry.key != partnerId && entry.value.contains(roomId),
+);
+
 /// Живая 1:1-комната с ассистентом Лизой.
 ///
 /// Ищем по MEMBER-стейту, а НЕ по `directChatMatrixID`: последний выводится из
@@ -21,21 +45,102 @@ export 'package:liza/utils/liza_request_room.dart';
 /// `startDirectChat` / стухший кеш) — тогда поиск промахнулся бы и появился второй
 /// DM. Мёртвый `@liza:synapse...` DM (партнёр leave) под условие не подходит.
 /// mini App-чат исключаем по непустому имени, запрос — по маркеру (его имя
-/// человек может стереть): ассистент — @liza-DM без m.room.name и без маркера.
-Room? findLizaAssistantDm(Client client, String lizaMxid) =>
-    client.rooms.firstWhereOrNull(
-      (r) =>
-          !r.isSpace &&
-          !isLizaRequestRoom(r) &&
-          (r.getState(EventTypes.RoomName)?.content.tryGet<String>('name') ??
-                  '')
-              .isEmpty &&
-          r
-                  .getState(EventTypes.RoomMember, lizaMxid)
-                  ?.content
-                  .tryGet<String>('membership') ==
-              'join',
-    );
+/// человек может стереть), чужие DM и группы с Лизой — по лишним участникам,
+/// героям и привязке в m.direct к другому собеседнику.
+Room? findLizaAssistantDm(Client client, String lizaMxid) {
+  final myId = client.userID;
+  final directChats = client.directChats;
+  final lizaDirectIds = directChats[lizaMxid]?.toSet() ?? const <String>{};
+
+  bool isCandidate(Room r) =>
+      !r.isSpace &&
+      r.membership == Membership.join &&
+      !isLizaRequestRoom(r) &&
+      (r.getState(EventTypes.RoomName)?.content.tryGet<String>('name') ?? '')
+          .isEmpty &&
+      r
+              .getState(EventTypes.RoomMember, lizaMxid)
+              ?.content
+              .tryGet<String>('membership') ==
+          'join' &&
+      !_hasOtherActiveMemberOrHero(r, myId, lizaMxid) &&
+      !_isMappedToOtherDirectPartner(directChats, r.id, lizaMxid);
+
+  Room? fallback;
+  for (final room in client.rooms) {
+    if (!isCandidate(room)) continue;
+    // Предпочитаем комнату, уже привязанную к Лизе в m.direct, чтобы более
+    // свежая безымянная 2-участная комната не перехватила основной DM.
+    if (lizaDirectIds.contains(room.id)) return room;
+    fallback ??= room;
+  }
+  return fallback;
+}
+
+/// Комнаты в `m.direct[lizaMxid]`, попавшие туда ошибочно (чужой DM или группа
+/// с Лизой). Настоящие 1:1-чаты с Лизой (основной, запросы, mini App) сюда не
+/// попадают: они не числятся за другим собеседником и не имеют лишних участников.
+Set<String> poisonedLizaDirectRoomIds(Client client, String lizaMxid) {
+  final directChats = client.directChats;
+  final lizaRooms = directChats[lizaMxid];
+  if (lizaRooms == null || lizaRooms.isEmpty) return const <String>{};
+
+  final myId = client.userID;
+  final poisoned = <String>{};
+  for (final roomId in lizaRooms) {
+    if (_isMappedToOtherDirectPartner(directChats, roomId, lizaMxid)) {
+      poisoned.add(roomId);
+      continue;
+    }
+    final room = client.getRoomById(roomId);
+    if (room == null) continue;
+    if (room.isSpace || _hasOtherActiveMemberOrHero(room, myId, lizaMxid)) {
+      poisoned.add(roomId);
+    }
+  }
+  return poisoned;
+}
+
+/// Убирает ошибочные записи из `m.direct[lizaMxid]`, не затрагивая ключи других
+/// собеседников. Сразу обновляет локальный кэш и БД, чтобы последующий
+/// `addToDirectChat` до прихода `/sync`-эха не перезаписал `m.direct` старыми
+/// данными.
+Future<Set<String>> healPoisonedLizaDirectChats(
+  Client client,
+  String lizaMxid,
+) async {
+  final userId = client.userID;
+  if (userId == null) return const <String>{};
+  final poisoned = poisonedLizaDirectRoomIds(client, lizaMxid);
+  if (poisoned.isEmpty) return const <String>{};
+
+  final cleaned = <String, Object?>{};
+  for (final entry in client.directChats.entries) {
+    if (entry.key == lizaMxid) {
+      final remaining = entry.value
+          .where((id) => !poisoned.contains(id))
+          .toList();
+      if (remaining.isNotEmpty) {
+        cleaned[entry.key] = remaining;
+      }
+    } else {
+      cleaned[entry.key] = List<String>.from(entry.value);
+    }
+  }
+
+  Logs().i(
+    '[Liza] Self-heal m.direct: remove poisoned ${poisoned.join(', ')} from $lizaMxid',
+  );
+  await client.setAccountData(userId, 'm.direct', cleaned);
+  // setAccountData — голый PUT: без синхронного обновления кэша следующий
+  // addToDirectChat в том же запуске до эха /sync слил бы отравленный список.
+  await client.database.storeAccountData('m.direct', cleaned);
+  client.accountData['m.direct'] = BasicEvent(
+    type: 'm.direct',
+    content: cleaned,
+  );
+  return poisoned;
+}
 
 /// Живой личный чат с ботом [botMxid] (BotFather): я и бот в комнате, кроме
 /// нас никого. По member-стейту, а не `getDirectChatFromUserId`: тот вернёт и

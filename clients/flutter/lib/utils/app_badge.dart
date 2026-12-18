@@ -170,18 +170,176 @@ abstract final class AppBadge {
     await trySetPrimary(count, owner: client, primary: primary);
   }
 
-  /// Персистит клиентское число в App Group (iOS/macOS) — там его читает NSE
-  /// при закрытом приложении. Пишем ТОЛЬКО целое число (атомарно), без набора
-  /// roomId: инкремент/набор в NSE давал бы cross-process гонки и двойной счёт.
+  /// Вступленные комнаты со счётчиком сервера > 0, которые иконка законно не
+  /// считает, — по причине: компания, канал чужой роли, скрытая (Stories,
+  /// обсуждение), прочитанная квитанцией. Для датчика Эталона `unread_badge`:
+  /// объясняет разницу с сырым серверным числом без идентификаторов комнат.
+  static Map<String, int> excludedBreakdown(Client client) {
+    var space = 0, role = 0, hidden = 0, read = 0;
+    final developer = ownIsDeveloper(client);
+    for (final room in client.rooms) {
+      if (room.membership != Membership.join) continue;
+      if (room.notificationCount <= 0) continue;
+      if (room.isHiddenChat) {
+        hidden++;
+      } else if (room.isSpace) {
+        space++;
+      } else if (!roomVisibleForRole(room, isDeveloper: developer)) {
+        role++;
+      } else if (!room.countsTowardAppBadge) {
+        read++;
+      }
+    }
+    return {
+      'x_space': space,
+      'x_role': role,
+      'x_hidden': hidden,
+      'x_read': read,
+    };
+  }
+
+  /// Комнаты, вошедшие в число бейджа (тот же предикат, что у
+  /// [visibleUnreadCount]). Уезжают в App Group вместе с числом: NSE прибавляет
+  /// единицу только за комнату вне этого множества (LABA-3009).
+  static List<String> badgeRoomIds(Client client) => [
+    for (final room in client.rooms)
+      if (room.countsTowardAppBadge) room.id,
+  ];
+
+  static const _seenPerRoom = 4;
+  static const _seenRoomsMax = 300;
+  static const _seenMax = 1200;
+  static const _excludedMax = 500;
+  static final _recent = Expando<Map<String, List<String>>>();
+
+  /// Последние события, которые клиент уже получил из /sync, по комнатам.
+  /// Позднее пришедший пуш по такому событию в прочитанной комнате — не новое
+  /// непрочитанное: NSE не прибавляет за него единицу (LABA-3009, снимок v2).
+  /// Ограничено [_seenPerRoom] событиями и [_seenRoomsMax] комнатами (свежие
+  /// вытесняют старые), чтобы снимок в App Group держался в десятках КБ.
+  static void noteSync(Client client, SyncUpdate update) {
+    final join = update.rooms?.join;
+    if (join == null) return;
+    final recent = _recent[client] ??= <String, List<String>>{};
+    for (final entry in join.entries) {
+      final events = entry.value.timeline?.events;
+      if (events == null || events.isEmpty) continue;
+      final ids = [
+        ...?recent.remove(entry.key),
+        for (final event in events) event.eventId,
+      ];
+      recent[entry.key] = ids.length > _seenPerRoom
+          ? ids.sublist(ids.length - _seenPerRoom)
+          : ids;
+      if (recent.length > _seenRoomsMax) recent.remove(recent.keys.first);
+    }
+  }
+
+  /// Снимок для NSE (v2): кроме числа и его комнат — комнаты, которые иконка
+  /// законно не считает (скрытые, компании, каналы чужой роли: пуш по ним
+  /// число не меняет), уже полученные события остальных комнат и число ручных
+  /// пометок «непрочитано» (сервер о них не знает — нужно для потолка
+  /// `counts.unread`). Порядок решений NSE — `PrimaryBadgeSnapshot.decide`.
+  static Map<String, Object> badgeSnapshot(Client client) {
+    final recent = _recent[client];
+    return snapshotFrom(
+      client.rooms.map((room) {
+        final counted = room.countsTowardAppBadge;
+        final visible = counted || room.visibleInChatList;
+        final last = room.lastEvent?.eventId;
+        return BadgeRoomFacts(
+          id: room.id,
+          counted: counted,
+          visible: visible,
+          markedOnly: room.markedUnread && room.notificationCount == 0,
+          seen: counted || !visible ? const [] : [...?recent?[room.id], ?last],
+        );
+      }),
+    );
+  }
+
+  /// Чистое ядро [badgeSnapshot]: факты о комнатах → словарь для App Group.
+  /// Общая таблица кейсов `tests/fixtures/badge_nse_cases.json` гоняет это
+  /// ядро здесь и решение NSE в Swift на одних и тех же данных.
+  static Map<String, Object> snapshotFrom(Iterable<BadgeRoomFacts> facts) {
+    final rooms = <String>[], excluded = <String>[], seen = <String>{};
+    var marked = 0;
+    for (final room in facts) {
+      if (room.counted) {
+        rooms.add(room.id);
+        if (room.markedOnly) marked++;
+      } else if (!room.visible) {
+        if (excluded.length < _excludedMax) excluded.add(room.id);
+      } else {
+        for (final id in room.seen) {
+          if (seen.length >= _seenMax) break;
+          seen.add(id);
+        }
+      }
+    }
+    return {
+      'rooms': rooms,
+      'excluded': excluded,
+      'seen': seen.toList(),
+      'marked': marked,
+    };
+  }
+
+  /// Иконка без аккаунтов: вышел последний — число и снимок снимаются, иначе
+  /// «1» последнего чата висит на иконке до переустановки. Снимок и журнал
+  /// NSE натив стирает сам в `setClients([])`.
+  static Future<void> clearWithoutAccounts() async {
+    if (kIsWeb) return;
+    try {
+      await FlutterNewBadger.removeBadge().timeout(nativeDeadline);
+      _lastJournaledCount = 0;
+    } on TimeoutException {
+      // best-effort
+    } on PlatformException {
+      // бейдж запрещён — снимать нечего
+    } on MissingPluginException {
+      // фоновый изолят
+    }
+  }
+
+  /// Что знают нативные писатели иконки (снято ДО первой записи Dart после
+  /// возврата): число на иконке в момент активации, последнее решение NSE.
+  /// Для датчика `unread_badge`; `null` вне iOS/macOS или без плагина.
+  static Future<Map<String, Object?>?> nativeDiagnostics() async {
+    if (kIsWeb || !(Platform.isIOS || Platform.isMacOS)) return null;
+    try {
+      final raw = await _apnsChannel
+          .invokeMapMethod<String, Object?>('badgeDiagnostics')
+          .timeout(nativeDeadline);
+      return raw;
+    } on TimeoutException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Персистит клиентское число и множество его комнат в App Group (iOS/macOS)
+  /// — там их читает NSE при закрытом приложении. Пишет снимок ТОЛЬКО Dart,
+  /// одним атомарным словарём; NSE снимок лишь читает (комната в множестве →
+  /// число как есть, иначе +1), поэтому межпроцессной гонки нет.
   /// Best-effort: провал канала не критичен (в фон-изоляте плагин может быть
   /// не зарегистрирован). Пишется при КАЖДОМ trySet, поэтому в App Group всегда
   /// последнее клиентское число, а не серверное.
-  static Future<void> _persistCount(int count, String? ownerName) async {
+  static Future<void> _persistCount(
+    int count,
+    String? ownerName, [
+    Map<String, Object>? snapshot,
+  ]) async {
     if (kIsWeb || !(Platform.isIOS || Platform.isMacOS)) return;
+    final rooms = snapshot?['rooms'];
     try {
       await _apnsChannel.invokeMethod('saveBadgeCount', {
         'count': count,
         if (ownerName != null) 'clientName': ownerName,
+        if (rooms is List && rooms.length == count) ...snapshot!,
       });
     } on PlatformException {
       // best-effort
@@ -328,6 +486,7 @@ abstract final class AppBadge {
         count,
         current,
         owner.clientName,
+        snapshot: badgeSnapshot(owner),
         lateResult: reconcileLateWriter,
       );
       if (snapshot != null &&
@@ -352,6 +511,7 @@ abstract final class AppBadge {
     int count,
     bool Function() current,
     String? ownerName, {
+    Map<String, Object>? snapshot,
     void Function()? lateResult,
   }) async {
     // В браузере нет нативного badge/App Group. Не обращаемся к dart:io и
@@ -377,7 +537,7 @@ abstract final class AppBadge {
     // него): запись числа в разделяемый контейнер не требует badge-permission,
     // а NSE обязан видеть свежее клиентское число, даже если сам бейдж на
     // иконке пользователь запретил.
-    await bounded(_persistCount(count, ownerName));
+    await bounded(_persistCount(count, ownerName, snapshot));
     if (!current()) return;
     // Снятие бейджа (count == 0) пробуем ВСЕГДА, даже под _denied-латчем:
     // иначе один PERMISSION_DENIED от setBadge навсегда заклинивал бы залипшую
@@ -418,4 +578,29 @@ abstract final class AppBadge {
       if (current()) _denied = true;
     }
   }
+}
+
+/// Что снимку v2 нужно знать о комнате (см. [AppBadge.snapshotFrom]).
+class BadgeRoomFacts {
+  const BadgeRoomFacts({
+    required this.id,
+    required this.counted,
+    required this.visible,
+    this.markedOnly = false,
+    this.seen = const [],
+  });
+
+  final String id;
+
+  /// Комната в числе на иконке (яркая строка).
+  final bool counted;
+
+  /// Строка есть во «Все» (иначе — скрытая, компания, канал чужой роли).
+  final bool visible;
+
+  /// «Отметить непрочитанным» без уведомлений: сервер её не считает.
+  final bool markedOnly;
+
+  /// Уже полученные клиентом события (только для видимых несчитанных комнат).
+  final List<String> seen;
 }

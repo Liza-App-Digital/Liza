@@ -24,6 +24,22 @@ enum PushAckOutcome {
   expired,
   error,
   failed,
+
+  /// macOS: система показала APNs-баннер поверх уже показанного локального.
+  doubleBanner,
+
+  /// macOS: локальный баннер уступил, системный найден в Центре уведомлений.
+  systemShown,
+
+  /// macOS: уступили по факту APNs-callback, но в Центре уведомлений баннера
+  /// нет (смахнут, выключен показ в Центре — или не нарисован).
+  yieldedUnconfirmed,
+
+  /// macOS: системный баннер не дождались, локальный опоздал на всё окно.
+  waitTimeout,
+
+  /// macOS: коллизия есть, но снять системный оригинал не нашли.
+  retractMissed,
 }
 
 /// Нативная стадия → исход. Неизвестные стадии (token, sweep, loss) — не
@@ -47,22 +63,39 @@ PushAckOutcome? localAckOutcome(PushReason reason) => switch (reason) {
   _ => null,
 };
 
+/// Допустимые причины пропуска ожидания системного баннера; те же значения
+/// принимает сервер Эталона (`push_ack.skip`), другие он отвергает.
+const waitSkipReasons = {'encrypted', 'miss_limit', 'no_pusher', 'active'};
+
 /// Локальные исходы главного изолята (баннер из sync), персистентное кольцо.
 class PushAckLog {
   PushAckLog._();
   static final PushAckLog instance = PushAckLog._();
 
-  static const maxEntries = 200;
+  // На macOS исход пишется на каждое сообщение: 200 не хватало бы на сутки.
+  static const maxEntries = 500;
   static const _key = 'push.acks_v1';
   final List<Map<String, Object>> _pending = [];
   Future<void> _tail = Future.value();
 
-  void record(String eventId, PushAckOutcome outcome, {DateTime? now}) {
+  /// [waitedMs] — сколько локальный путь ждал системный баннер;
+  /// [encrypted] — комната E2EE; [skip] — почему не ждали системный баннер.
+  void record(
+    String eventId,
+    PushAckOutcome outcome, {
+    DateTime? now,
+    int? waitedMs,
+    bool? encrypted,
+    String? skip,
+  }) {
     if (eventId.isEmpty) return;
     _pending.add({
       'e': pushAckHash(eventId),
       'o': outcome.name,
       't': (now ?? DateTime.now()).millisecondsSinceEpoch,
+      if (waitedMs != null) 'w': waitedMs,
+      if (encrypted != null) 'x': encrypted,
+      if (skip != null && waitSkipReasons.contains(skip)) 'k': skip,
     });
     _tail = _tail.then((_) => _persist()).catchError((Object _) {});
   }
@@ -101,6 +134,10 @@ class PushAckLog {
               'e': item['e'] as String,
               'o': item['o'] as String,
               't': item['t'] as int,
+              if (item['w'] is int) 'w': item['w'] as int,
+              if (item['x'] is bool) 'x': item['x'] as bool,
+              if (item['k'] is String && waitSkipReasons.contains(item['k']))
+                'k': item['k'] as String,
             },
       ];
     } catch (_) {

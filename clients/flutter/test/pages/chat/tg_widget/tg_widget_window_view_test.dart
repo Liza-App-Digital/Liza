@@ -144,7 +144,8 @@ void main() {
     final host = _FakeHost(fail: true);
     final controller = TgWidgetWindowController();
     await pumpView(tester, host, controller);
-    await tester.pump();
+    // Отказ виден только после серии ретраев старта канала.
+    await tester.pump(const Duration(seconds: 3));
 
     expect(find.byKey(const ValueKey('tg-widget-window-note')), findsOneWidget);
     expect(FakeEngines.created, isEmpty);

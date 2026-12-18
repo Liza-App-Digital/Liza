@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from synapse.api.constants import AccountDataTypes, ReceiptTypes
 from synapse.api.errors import AuthError, Codes, NotFoundError, SynapseError
+from synapse.api.liza_roles import USER_ROLE_ACCOUNT_DATA, has_developer_role
 from synapse.http.server import HttpServer
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
 from synapse.http.site import SynapseRequest
@@ -84,6 +85,10 @@ class AccountDataServlet(RestServlet):
         _check_can_set_account_data_type(account_data_type)
 
         body = parse_json_object_from_request(request)
+        if account_data_type == USER_ROLE_ACCOUNT_DATA and has_developer_role(body):
+            raise AuthError(
+                403, "The developer role must be assigned by an administrator"
+            )
 
         # If experimental support for MSC3391 is enabled, then providing an empty dict
         # as the value for an account data type should be functionally equivalent to

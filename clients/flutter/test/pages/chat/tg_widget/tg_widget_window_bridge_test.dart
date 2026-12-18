@@ -1,9 +1,12 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/chat/tg_widget/tg_widget_engine.dart';
+import 'package:liza/pages/chat/tg_widget/tg_widget_session.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_window_bridge.dart';
 
 import '../../../utils/test_client.dart';
@@ -187,4 +190,94 @@ void main() {
     expect(tgWidgetPointerFrom({'kind': 'hover', 'pointer': 7}), isNull);
     expect(tgWidgetPointerFrom({'kind': 'down', 'x': 1, 'y': 1}), isNull);
   });
+
+  test('копирование из окна кладёт текст в буфер обмена', () async {
+    // AC:RL-widget-expanded-window/12
+    final calls = <MethodCall>[];
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance
+        .defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final bridge = bridgeFor(widgetEvent());
+    addTearDown(bridge.dispose);
+    bridge.copyText('скопировано из виджета');
+    await pumpEventQueue();
+
+    final clip = calls.where((c) => c.method == 'Clipboard.setData').single;
+    expect((clip.arguments as Map)['text'], 'скопировано из виджета');
+  });
+
+  test('размер и якорь виджета в окне игнорируются без падения', () {
+    final bridge = bridgeFor(widgetEvent());
+    addTearDown(bridge.dispose);
+    bridge.onWidgetSize(1234.5);
+    bridge.onResizeAnchor('top');
+    bridge.onWidgetReady();
+    bridge.onWidgetStopped(TgWidgetStopReason.watchdog);
+    expect(bridge.debugHasSyncSubscription, isFalse);
+  });
+
+  test('mxc из окна: недоступное медиа — null, без исключения', () async {
+    final bridge = bridgeFor(widgetEvent());
+    addTearDown(bridge.dispose);
+    final media = await bridge
+        .resolveMxc(Uri.parse('mxc://example.invalid/not-there'))
+        .timeout(const Duration(seconds: 20));
+    expect(media, isNull);
+  });
+
+  test('перечитать состояние без таймлайна — документ тот же, отправок нет',
+      () async {
+    // AC:RL-widget-expanded-window/13
+    final bridge = bridgeFor(widgetEvent());
+    addTearDown(bridge.dispose);
+    final document = (await bridge.document())!;
+    final handle = _RecordingHandle();
+    bridge.attachEngine(handle);
+    bridge.debugRefresh();
+    await pumpEventQueue();
+
+    expect(handle.sent, isEmpty, reason: 'chat_data не менялся — шуметь нечем');
+    expect((await bridge.document())!, same(document));
+    expect(bridge.debugHasSyncSubscription, isTrue);
+  });
+
+  test('dispose снимает подписку на sync и глушит сессию', () async {
+    // AC:RL-widget-expanded-window/14
+    final bridge = bridgeFor(widgetEvent());
+    final document = (await bridge.document())!;
+    expect(bridge.debugHasSyncSubscription, isTrue);
+    final handle = _RecordingHandle();
+    bridge.attachEngine(handle);
+    final secret = secretOf(document);
+
+    bridge.dispose();
+
+    expect(bridge.debugHasSyncSubscription, isFalse);
+    bridge.handleRaw(
+      jsonEncode({'t': 'haptic', 'kind': 'impact', 's': secret}),
+    );
+    bridge.debugRefresh();
+    await pumpEventQueue();
+    expect(handle.sent, isEmpty);
+  });
+}
+
+/// Движок окна в тесте: запоминает всё, что сессия в него прислала.
+class _RecordingHandle implements TgWidgetEngineHandle {
+  final List<Map<String, Object?>> sent = [];
+
+  @override
+  Future<void> send(String json) async =>
+      sent.add(jsonDecode(json) as Map<String, Object?>);
+
+  @override
+  Future<Uint8List?> snapshot() async => null;
 }

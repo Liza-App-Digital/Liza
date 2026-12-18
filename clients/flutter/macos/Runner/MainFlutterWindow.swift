@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import Sentry
 import desktop_multi_window
 import flutter_inappwebview_macos
 import url_launcher_macos
@@ -20,6 +21,15 @@ class MainFlutterWindow: NSWindow {
     }
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+
+    // Падал ли прошлый запуск (LABA-3005) — знает только нативный Sentry.
+    FlutterMethodChannel(
+      name: "liza/native_crash",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    ).setMethodCallHandler { call, result in
+      result(call.method == "crashedLastRun"
+        ? SentrySDK.crashedLastRun : FlutterMethodNotImplemented)
+    }
 
     // Движок окна mini App (desktop_multi_window) получает ТОЛЬКО то, что
     // нужно WebView: RegisterGeneratedPlugins там перехватил бы делегат
@@ -50,12 +60,19 @@ class MainFlutterWindow: NSWindow {
 
 // BEGIN MINIAPP WINDOW PREFERENCES — без вызовов UI, исполняется host-стражем.
 struct MiniAppGeometryContext: Equatable {
+  /// Виды отдельных окон, разделяющие сохранённую геометрию аккаунта.
+  static let sharedGeometryKinds: Set<String> = ["miniApp", "widget", "html"]
+
   let accountUserId: String
   let kind: String
   let generation: Int
 
+  var supportsSharedGeometry: Bool {
+    Self.sharedGeometryKinds.contains(kind)
+  }
+
   var preferenceAccount: String? {
-    kind == "miniApp" && !accountUserId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    supportsSharedGeometry && !accountUserId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       ? accountUserId : nil
   }
 }
@@ -259,9 +276,6 @@ final class MiniAppManualResize {
 /// (канал `liza/miniapp_window`, см. mini_app_window.dart). Свой канал, а не
 /// window_manager: тот ставит себя делегатом окна и умеет terminate.
 class MiniAppWindowPlugin: NSObject, FlutterPlugin {
-  /// Legacy HTML: 90% монитора и прежний минимум; prefs mini App не участвуют.
-  private static let minimumSize = NSSize(width: 800, height: 600)
-
   private weak var registrar: FlutterPluginRegistrar?
   private var channel: FlutterMethodChannel?
   private var observers: [NSObjectProtocol] = []
@@ -309,10 +323,9 @@ class MiniAppWindowPlugin: NSObject, FlutterPlugin {
     defer { applyingGeometry = wasApplying }
     let main = NSApp.windows.first { $0 is MainFlutterWindow }
     let area = area ?? window.screen?.visibleFrame ?? MiniAppWindowPlugin.screenArea()
-    window.minSize = geometryContext.kind == "miniApp"
-      ? MiniAppWindowGeometry.minimum(
-          main: preferences.readPlacement(geometryContext) == nil ? main?.frame : nil, area: area)
-      : MiniAppWindowPlugin.fit(MiniAppWindowPlugin.minimumSize, area: area)
+    window.minSize = MiniAppWindowGeometry.minimum(
+      main: preferences.readPlacement(geometryContext) == nil ? main?.frame : nil,
+      area: area)
   }
 
   /// Уведомления добавлены отдельно: существующие visibility/focus epochs не меняем.
@@ -483,28 +496,19 @@ class MiniAppWindowPlugin: NSObject, FlutterPlugin {
           window.standardWindowButton(button)?.isHidden = true
         }
       }
-      var miniAppFrame: NSRect?
-      if geometryContext.kind == "miniApp" {
-        let main = NSApp.windows.first { $0 is MainFlutterWindow }
-        let placement = preferences.readPlacement(geometryContext)
-        let screen = placement.flatMap { MiniAppMonitorIdentity.screen($0.monitor) }
-        let area = screen?.visibleFrame ?? MiniAppWindowPlugin.screenArea()
-        applyMinimum(window, area: area)
-        let frame = placement?.frame(area: area, matched: screen != nil) ?? MiniAppWindowGeometry.frame(
-          preferred: preferences.read(geometryContext), position: preferences.readPosition(geometryContext),
-          main: main?.frame, area: area)
-        miniAppFrame = frame
-        window.setFrame(frame, display: false)
-      } else {
-        applyMinimum(window, area: MiniAppWindowPlugin.screenArea())
-        window.setFrame(MiniAppWindowPlugin.defaultFrame(), display: false)
-      }
+      let main = NSApp.windows.first { $0 is MainFlutterWindow }
+      let placement = preferences.readPlacement(geometryContext)
+      let screen = placement.flatMap { MiniAppMonitorIdentity.screen($0.monitor) }
+      let area = screen?.visibleFrame ?? MiniAppWindowPlugin.screenArea()
+      applyMinimum(window, area: area)
+      let frame = placement?.frame(area: area, matched: screen != nil) ?? MiniAppWindowGeometry.frame(
+        preferred: preferences.read(geometryContext), position: preferences.readPosition(geometryContext),
+        main: main?.frame, area: area)
+      window.setFrame(frame, display: false)
       MiniAppWindowPlugin.focus(window)
-      if let frame = miniAppFrame {
-        // AppKit может сдвинуть впервые показываемое окно на другой монитор.
-        // После показа возвращаем рассчитанное положение на выбранном мониторе.
-        window.setFrameOrigin(frame.origin)
-      }
+      // AppKit может сдвинуть впервые показываемое окно на другой монитор.
+      // После показа возвращаем рассчитанное положение на выбранном мониторе.
+      window.setFrameOrigin(frame.origin)
       result(nil)
     case "setTitle":
       if updateGeometryContext(args) { applyMinimum(window) }
@@ -600,21 +604,5 @@ class MiniAppWindowPlugin: NSObject, FlutterPlugin {
     let main = NSApp.windows.first { $0 is MainFlutterWindow }
     let screen = main?.screen ?? NSScreen.main ?? NSScreen.screens.first
     return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-  }
-
-  /// Не больше 90% экрана: на маленьком экране минимум иначе не влезает.
-  private static func fit(_ size: NSSize, area: NSRect? = nil) -> NSSize {
-    let area = area ?? screenArea()
-    return NSSize(width: min(size.width, area.width * 0.9),
-                  height: min(size.height, area.height * 0.9))
-  }
-
-  /// Большое окно по центру экрана, на котором стоит Лиза.
-  private static func defaultFrame() -> NSRect {
-    let area = screenArea()
-    let size = NSSize(width: area.width * 0.9, height: area.height * 0.9)
-    return NSRect(
-      x: area.midX - size.width / 2, y: area.midY - size.height / 2,
-      width: size.width, height: size.height)
   }
 }

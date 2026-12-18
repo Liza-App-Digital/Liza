@@ -7,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 // разработчика»: каждый файл lib/** с developer-гейтом обязан ставить
 // DeveloperMark, иначе новый скрытый пункт тихо появится без метки.
 
-final _gate = RegExp(r'IfDeveloper\(|isCurrentUserDeveloper');
+// ownIsDeveloper — роль из account_data (LABA-3009): ею же список и иконка
+// приложения решают, виден ли канал.
+final _gate = RegExp(r'IfDeveloper\(|isCurrentUserDeveloper|ownIsDeveloper\(');
 
 // Гейты, за которыми нет пункта интерфейса (редирект, проверка, сам сервис).
 const _notUi = {
@@ -16,6 +18,10 @@ const _notUi = {
   // Роль фильтрует список чатов (чип «Каналы», скрытые комнаты); метку рисует
   // сам чип в chat_list_filter_row.dart.
   'lib/pages/chat_list/chat_list.dart',
+  // Предикат видимости строки списка и числа на иконке — не пункт интерфейса.
+  'lib/utils/chat_topology.dart',
+  // Разбивка исключённых из иконки комнат для датчика Эталона — не интерфейс.
+  'lib/utils/app_badge.dart',
   'lib/utils/user_role_service.dart',
   'lib/widgets/matrix.dart',
   'lib/widgets/if_developer.dart',

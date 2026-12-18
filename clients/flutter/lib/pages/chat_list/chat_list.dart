@@ -40,6 +40,10 @@ import '../../widgets/matrix.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/channel_handle.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/unread_dot.dart';
+import 'package:liza/utils/confirmed_read_state.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
+export 'package:liza/utils/chat_topology.dart' show roomVisibleForRole;
 import 'package:liza/utils/phone_number.dart';
 import 'package:liza/utils/company_deletion.dart';
 import 'package:liza/utils/company_membership.dart';
@@ -116,15 +120,23 @@ List<String> encodeFilterOrder(List<ActiveFilter> order) => [
 /// «Агенты» и «Люди» делят DM по собеседнику через [isBotOrAi] — тот же
 /// классификатор, что разбивает поиск и исключает ботов из сторис
 /// (`MatrixState.isBotOrAiUser`). Роли он читает из кэша, сети не трогает.
+///
+/// Компания (пространство, в котором пользователь состоит) — не чат: её место
+/// на левой панели и во вкладке «Компании», поэтому «Все» и «Непрочитанные»
+/// её не показывают. Иначе любое `m.space.child` (кто-то добавил чат в
+/// компанию) поднимало строку «Prodamus · 8 чатов» в ленту чатов (03.12).
+/// Приглашение в компанию остаётся видно — принять его больше негде.
 /// ledger:RL-chat-list-agents-people-tabs
+/// ledger:RL-chat-list-no-joined-spaces
 bool roomMatchesFilter(
   Room room,
   ActiveFilter filter, {
   required bool Function(String userId) isBotOrAi,
 }) {
+  final isJoinedSpace = room.isSpace && room.membership == Membership.join;
   switch (filter) {
     case ActiveFilter.allChats:
-      return true;
+      return !isJoinedSpace;
     case ActiveFilter.agents:
     case ActiveFilter.people:
       if (room.isSpace || !room.isDirectChat) return false;
@@ -134,19 +146,15 @@ bool roomMatchesFilter(
     case ActiveFilter.groups:
       return !room.isSpace && !room.isDirectChat && !room.isChannel;
     case ActiveFilter.unread:
-      return room.isUnreadOrInvited;
+      // Ровно те строки, что рисуют индикатор (яркий — в числе на иконке,
+      // бледный — новое без уведомления), тем же предикатом, что пилюля.
+      return !isJoinedSpace && UnreadDotState.of(room).shown;
     case ActiveFilter.spaces:
       return room.isSpace;
     case ActiveFilter.channels:
       return room.isChannel;
   }
 }
-
-/// Каналы и чаты-обсуждения в разработке — видит только роль developer
-/// (RL-channels-developer-only). Скрытие клиентское: подписка и членство на
-/// сервере не меняются.
-bool roomVisibleForRole(Room room, {required bool isDeveloper}) =>
-    isDeveloper || !(room.isChannel || room.isChannelDiscussion);
 
 /// Глобальный поиск (публичные чаты/каналы, компании, каталог людей) идёт
 /// только по непустому запросу: пустая лупа показывает свои чаты, как в
@@ -268,17 +276,20 @@ class ChatListController extends State<ChatList>
     final filter =
         isSearchMode ||
             (activeFilter == ActiveFilter.channels &&
-                !matrix.isCurrentUserDeveloper)
+                !ownIsDeveloper(matrix.client))
         ? ActiveFilter.allChats
         : activeFilter;
     final rooms = matrix.client.rooms
         .where((r) => !r.isHiddenChat)
         .where(
           (r) =>
-              roomVisibleForRole(r, isDeveloper: matrix.isCurrentUserDeveloper),
+              roomVisibleForRole(r, isDeveloper: ownIsDeveloper(matrix.client)),
         )
+        // В поиске своя компания находится по имени, как и раньше.
         .where(
-          (r) => roomMatchesFilter(r, filter, isBotOrAi: matrix.isBotOrAiUser),
+          (r) =>
+              (isSearchMode && r.isSpace) ||
+              roomMatchesFilter(r, filter, isBotOrAi: matrix.isBotOrAiUser),
         )
         .toList();
     // Pin @liza assistant chat to top without disturbing SDK sort order.
@@ -896,6 +907,7 @@ class ChatListController extends State<ChatList>
     Room room,
     BuildContext posContext, [
     Room? space,
+    VoidCallback? manageInSpace,
   ]) async {
     final overlay =
         Overlay.of(posContext).context.findRenderObject() as RenderBox;
@@ -929,6 +941,8 @@ class ChatListController extends State<ChatList>
 
     final leaveKind = leaveActionKindFor(context, room);
 
+    // Снимок на момент открытия: не помечаем прочитанным то, что пришло позже.
+    final readAction = ChatReadAction(room);
     final action = await showMenu<ChatContextAction>(
       context: posContext,
       position: position,
@@ -987,33 +1001,31 @@ class ChatListController extends State<ChatList>
                       : Icons.notifications_off,
                 ),
                 const SizedBox(width: 12),
-                Text(
-                  room.pushRuleState == PushRuleState.notify
-                      ? L10n.of(context).muteChat
-                      : L10n.of(context).unmuteChat,
+                Flexible(
+                  child: Text(
+                    room.pushRuleState == PushRuleState.notify
+                        ? L10n.of(context).muteChat
+                        : L10n.of(context).unmuteChat,
+                  ),
                 ),
               ],
             ),
           ),
           PopupMenuItem(
             value: ChatContextAction.markUnread,
-            child: Row(
-              mainAxisSize: .min,
-              children: [
-                Icon(
-                  room.markedUnread
-                      ? Icons.mark_as_unread
-                      : Icons.mark_as_unread_outlined,
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  room.markedUnread
-                      ? L10n.of(context).markAsRead
-                      : L10n.of(context).markAsUnread,
-                ),
-              ],
-            ),
+            child: readAction.label(L10n.of(context)),
           ),
+          if (manageInSpace != null)
+            PopupMenuItem(
+              value: ChatContextAction.manageInSpace,
+              child: Row(
+                children: [
+                  const Icon(Icons.edit_outlined),
+                  const SizedBox(width: 12),
+                  Flexible(child: Text(L10n.of(context).manageSpaceChild)),
+                ],
+              ),
+            ),
           if (room.directChatMatrixID?.localpart != 'liza')
             PopupMenuItem(
               value: ChatContextAction.favorite,
@@ -1024,10 +1036,12 @@ class ChatListController extends State<ChatList>
                     room.isFavourite ? Icons.push_pin : Icons.push_pin_outlined,
                   ),
                   const SizedBox(width: 12),
-                  Text(
-                    room.isFavourite
-                        ? L10n.of(context).unpin
-                        : L10n.of(context).pin,
+                  Flexible(
+                    child: Text(
+                      room.isFavourite
+                          ? L10n.of(context).unpin
+                          : L10n.of(context).pin,
+                    ),
                   ),
                 ],
               ),
@@ -1040,7 +1054,7 @@ class ChatListController extends State<ChatList>
                 children: [
                   const Icon(Icons.group_work_outlined),
                   const SizedBox(width: 12),
-                  Text(L10n.of(context).addToSpace),
+                  Flexible(child: Text(L10n.of(context).addToSpace)),
                 ],
               ),
             ),
@@ -1056,10 +1070,12 @@ class ChatListController extends State<ChatList>
                   color: Theme.of(context).colorScheme.onErrorContainer,
                 ),
                 const SizedBox(width: 12),
-                Text(
-                  L10n.of(context).block,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onErrorContainer,
+                Flexible(
+                  child: Text(
+                    L10n.of(context).block,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onErrorContainer,
+                    ),
                   ),
                 ),
               ],
@@ -1077,7 +1093,9 @@ class ChatListController extends State<ChatList>
               children: [
                 const Icon(Icons.support_agent_outlined),
                 const SizedBox(width: 12),
-                Text(leaveActionLabel(L10n.of(context), leaveKind)),
+                Flexible(
+                  child: Text(leaveActionLabel(L10n.of(context), leaveKind)),
+                ),
               ],
             ),
           )
@@ -1094,10 +1112,12 @@ class ChatListController extends State<ChatList>
                   color: Theme.of(context).colorScheme.onErrorContainer,
                 ),
                 const SizedBox(width: 12),
-                Text(
-                  leaveActionLabel(L10n.of(context), leaveKind),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onErrorContainer,
+                Flexible(
+                  child: Text(
+                    leaveActionLabel(L10n.of(context), leaveKind),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onErrorContainer,
+                    ),
                   ),
                 ),
               ],
@@ -1116,6 +1136,9 @@ class ChatListController extends State<ChatList>
       case ChatContextAction.goToSpace:
         setActiveSpace(space!.id);
         return;
+      case ChatContextAction.manageInSpace:
+        manageInSpace?.call();
+        return;
       case ChatContextAction.favorite:
         await showFutureLoadingDialog(
           context: context,
@@ -1125,7 +1148,7 @@ class ChatListController extends State<ChatList>
       case ChatContextAction.markUnread:
         await showFutureLoadingDialog(
           context: context,
-          future: () => room.markUnread(!room.markedUnread),
+          future: readAction.apply,
         );
         return;
       case ChatContextAction.mute:
@@ -1311,10 +1334,75 @@ class ChatListController extends State<ChatList>
   Future<void> dehydrate() => Matrix.of(context).dehydrateAction(context);
 }
 
+class ChatReadAction {
+  final Room room;
+  final UnreadDotState _indicator;
+  final String? _lastId;
+  final ReadCoverageSnapshot? _snapshot;
+
+  ChatReadAction(this.room)
+    : _indicator = UnreadDotState.of(room),
+      _lastId = room.lastEvent?.eventId,
+      _snapshot = ConfirmedReadState.forClient(
+        room.client,
+      ).capturePreview(room);
+
+  Widget label(L10n l10n) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(
+        _indicator.shown
+            ? Icons.mark_email_read_outlined
+            : Icons.mark_as_unread_outlined,
+      ),
+      const SizedBox(width: 12),
+      Flexible(
+        child: Text(_indicator.shown ? l10n.markAsRead : l10n.markAsUnread),
+      ),
+    ],
+  );
+
+  Future<void> apply() async {
+    var confirmed = false;
+    try {
+      confirmed = await _apply();
+    } finally {
+      // Обе уже открытые строки должны перечитать и ручную отметку,
+      // и квитанцию, даже если больше нет событий синхронизации.
+      if (!confirmed) {
+        ConfirmedReadState.forClient(room.client).invalidateProjection();
+      }
+    }
+  }
+
+  Future<bool> _apply() async {
+    if (!_indicator.shown) {
+      await room.markUnread(true);
+      return false;
+    }
+    if (room.markedUnread) await room.markUnread(false);
+    // Ручная пометка прочитанного чата не требует повторной квитанции.
+    final id = _lastId;
+    if (id != null &&
+        id.startsWith(r'$') &&
+        (_indicator.hasNewMessages || _indicator.hasNotifications)) {
+      await sendReadMarkerViaOutbox(room, id, writer: ReadReceiptWriter.chat);
+      final snapshot = _snapshot;
+      if (snapshot != null) {
+        return ConfirmedReadState.forClient(
+          room.client,
+        ).confirm(room, snapshot);
+      }
+    }
+    return false;
+  }
+}
+
 enum InviteActions { accept, decline, block }
 
 enum ChatContextAction {
   open,
+  manageInSpace,
   goToSpace,
   favorite,
   markUnread,

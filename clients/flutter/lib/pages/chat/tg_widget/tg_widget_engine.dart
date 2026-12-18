@@ -53,11 +53,23 @@ class TgWidgetEngineConfig {
   /// Развёрнутый вид: документ скроллится. В пузыре профиль 1 без прокрутки.
   final bool scrollable;
 
+  /// Должен ли сам документ принимать клики. Для превью `com.liza.page` v2 = false:
+  /// на Web выставляет `pointer-events: none` у `<iframe>`, чтобы клики и скролл
+  /// не перехватывались DOM-слоем и доходили до нативного `InkWell` Flutter.
+  final bool interactive;
+
   /// Web: пользователь активировал iframe (хостовый сигнал, не из моста).
   final VoidCallback onActivation;
 
   /// Документ сменился после первой загрузки (навигация в обход шима).
   final VoidCallback onUnexpectedNavigation;
+
+  /// Web: нужно ли положить DOM-кнопку разворота поверх `<iframe>` в правом
+  /// верхнем углу (иначе `HtmlElementView` перехватывает клики по уголку).
+  final bool showWebExpandOverlay;
+
+  /// Колбэк клика по DOM-кнопке разворота (Web).
+  final VoidCallback? onExpandRequested;
 
   const TgWidgetEngineConfig({
     required this.document,
@@ -68,6 +80,9 @@ class TgWidgetEngineConfig {
     required this.onActivation,
     required this.onUnexpectedNavigation,
     this.scrollable = false,
+    this.interactive = true,
+    this.showWebExpandOverlay = false,
+    this.onExpandRequested,
   });
 }
 

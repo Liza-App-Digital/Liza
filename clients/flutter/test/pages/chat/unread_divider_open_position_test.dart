@@ -1,8 +1,11 @@
 // ledger:RL-read-receipt-viewport-based
+// ledger:RL-unread-divider-hidden-marker
 // ignore_for_file: depend_on_referenced_packages
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:liza/config/setting_keys.dart';
 import 'package:matrix/matrix.dart';
 import 'package:provider/provider.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
@@ -13,6 +16,7 @@ import 'package:liza/pages/chat/chat_event_list.dart';
 import 'package:liza/utils/channel_peek.dart';
 import 'package:liza/utils/chat_scroll_geometry.dart';
 import 'package:liza/utils/formatting_text_controller.dart';
+import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 import 'package:liza/widgets/read_version_witness.dart';
@@ -115,9 +119,42 @@ class _FakeChatController extends Fake implements ChatController {
 const _viewport = Size(400, 800);
 final _long = List.filled(60, 'длинная строка ответа Лизы,').join(' ');
 
-/// 40 сообщений, E0 — старейшее. [longIds] — длиннее экрана.
-List<MatrixEvent> _raw(Set<String> longIds) => [
-  for (var i = 39; i >= 0; i--)
+/// Скрытые в ленте события, на которых бывает `m.fully_read` (прод 07.12:
+/// правка ×41, реакция ×33). Встают сразу после E20. Удаление SDK применяет
+/// и в ленте не держит — такой маркер идёт веткой «нет в ленте» (missing).
+final _hiddenAfterE20 = <String, MatrixEvent>{
+  'правка': MatrixEvent(
+    type: EventTypes.Message,
+    eventId: 'H',
+    senderId: '@author:example.invalid',
+    originServerTs: DateTime.fromMillisecondsSinceEpoch(1000 + 20 * 60000 + 1),
+    content: {
+      'msgtype': 'm.text',
+      'body': '* правка',
+      'm.new_content': {'msgtype': 'm.text', 'body': 'правка'},
+      'm.relates_to': {'rel_type': RelationshipTypes.edit, 'event_id': 'E5'},
+    },
+  ),
+  'реакция': MatrixEvent(
+    type: EventTypes.Reaction,
+    eventId: 'H',
+    senderId: '@author:example.invalid',
+    originServerTs: DateTime.fromMillisecondsSinceEpoch(1000 + 20 * 60000 + 1),
+    content: {
+      'm.relates_to': {
+        'rel_type': RelationshipTypes.reaction,
+        'event_id': 'E5',
+        'key': '👍',
+      },
+    },
+  ),
+};
+
+/// 40 сообщений, E0 — старейшее. [longIds] — длиннее экрана. [hidden] —
+/// скрытое событие между E20 и E21.
+List<MatrixEvent> _raw(Set<String> longIds, {MatrixEvent? hidden}) => [
+  for (var i = 39; i >= 0; i--) ...[
+    if (i == 20 && hidden != null) hidden,
     MatrixEvent(
       type: EventTypes.Message,
       eventId: 'E$i',
@@ -128,6 +165,7 @@ List<MatrixEvent> _raw(Set<String> longIds) => [
         'body': longIds.contains('E$i') ? '$_long E$i' : 'сообщение E$i',
       },
     ),
+  ],
 ];
 
 Future<T> _drive<T>(WidgetTester tester, Future<T> future) async {
@@ -148,6 +186,7 @@ Future<_FakeChatController> _mount(
   WidgetTester tester, {
   required Set<String> longIds,
   required String readMarker,
+  MatrixEvent? hidden,
 }) async {
   tester.view.physicalSize = _viewport;
   tester.view.devicePixelRatio = 1;
@@ -160,7 +199,7 @@ Future<_FakeChatController> _mount(
   final room = buildPeekRoom(client, '!room:example.invalid');
   final timeline = buildPeekTimeline(
     room,
-    peekEventsToTimeline(_raw(longIds), room),
+    peekEventsToTimeline(_raw(longIds, hidden: hidden), room),
   );
   addTearDown(timeline.cancelSubscriptions);
   final controller = _FakeChatController(room, timeline, readMarker);
@@ -207,6 +246,11 @@ Future<void> _openAtDivider(
 }
 
 void main() {
+  setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
+    await AppSettings.init(loadWebConfigFile: false);
+  });
+
   for (final c in [
     (name: 'короткие', longIds: <String>{}),
     (name: 'прочитанное длиннее экрана', longIds: {'E20'}),
@@ -253,6 +297,69 @@ void main() {
         if (c.longIds.contains('E21')) {
           expect(seen, 'E20', reason: 'видна лишь верхушка E21');
         }
+      },
+    );
+  }
+
+  for (final entry in _hiddenAfterE20.entries) {
+    testWidgets(
+      'AC:RL-unread-divider-hidden-marker/1 AC:RL-unread-divider-hidden-marker/5 '
+      'm.fully_read на скрытом (${entry.key}): отсечка видна под E20 и '
+      'стоит на 22 % от верха',
+      (tester) async {
+        final controller = await _mount(
+          tester,
+          longIds: const {},
+          readMarker: 'H',
+          hidden: entry.value,
+        );
+        final events = controller.timeline!.events;
+        expect(
+          events.filterByVisibleInGui().map((e) => e.eventId),
+          isNot(contains('H')),
+        );
+        // Старый путь: прокрутка к скрытому маркеру проходит, но строки под
+        // него нет — отсечка не рисуется, доводка не находит строку (так было
+        // у людей 27.11–07.12: off_screen без offset_px).
+        await _openAtDivider(tester, controller);
+        expect(find.text('Непрочитанное'), findsNothing);
+        expect(
+          await _drive(
+            tester,
+            alignRowBottomToDivider(
+              controller.scrollController,
+              'H',
+              isAlive: () => true,
+            ),
+          ),
+          isNull,
+        );
+
+        // Путь контроллера: _advanceReadMarkerPastMine → dividerRowId.
+        controller.readMarkerEventId = dividerRowId(
+          events,
+          events.filterByVisibleInGui(),
+          'H',
+        )!;
+        expect(controller.readMarkerEventId, 'E20');
+        tester.element(find.byType(ChatEventList)).markNeedsBuild();
+        await tester.pump();
+        await _openAtDivider(tester, controller);
+
+        final divider = find.text('Непрочитанное');
+        expect(divider, findsOneWidget);
+        final geometry = collectTagGeometry(controller.scrollController)!;
+        final row = geometry.tags.firstWhere((t) => t.eventId == 'E20');
+        expect(
+          (row.rect.bottom - _viewport.height * unreadDividerViewportFraction)
+              .abs(),
+          lessThan(2),
+        );
+        expect(
+          tester.getTopLeft(divider).dy,
+          greaterThan(row.rect.top),
+          reason: 'отсечка под прочитанным E20, над первым новым E21',
+        );
       },
     );
   }

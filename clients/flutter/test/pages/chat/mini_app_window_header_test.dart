@@ -281,4 +281,33 @@ void main() {
       findsNothing,
     );
   });
+
+  // Единый минимум 393 dp: шапка HTML-страницы с длинными заголовком и автором
+  // помещается без переполнения и по-прежнему без кнопки «Прикрепить».
+  testWidgets('шапка HTML-страницы помещается на минимуме 393 dp', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(393, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MiniAppWindowHeader(
+            title: 'Очень длинное название сгенерированного лендинга ' * 3,
+            subtitle: 'Лиза · ru.prodamus.site-builder',
+            attachTooltip: 'Прикрепить к Лизе',
+            closeTooltip: 'Закрыть',
+            onClose: () {},
+            onDragStart: () {},
+            onToggleMaximize: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('fluid-page-author')), findsOneWidget);
+    expect(find.byKey(const ValueKey('miniapp-window-close')), findsOneWidget);
+    expect(find.byKey(const ValueKey('miniapp-window-attach')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }

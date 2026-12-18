@@ -13,15 +13,15 @@ import 'package:liza/utils/account_config.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/gallery_read_receipts.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/room_status_extension.dart';
 import 'package:liza/widgets/matrix.dart';
 
 /// На desktop/web оборачивает сообщение в [SelectionArea] (выделение текста
 /// мышью), но с пустым `contextMenuBuilder` — нативное меню выделения не
-/// показываем, правый клик уходит в наш Liza-поповер. На mobile выделение в
-/// пузыре не нужно (копирование — через поповер), поэтому возвращаем сообщение
-/// как есть, без [SelectionArea] (иначе long-press вызывал бы лупу/ОС-меню).
+/// показываем, правый клик уходит в наш Liza-поповер. На телефонах область
+/// выделения ограничена телом текста в MessageContent.
 Widget _selectableMessage({required bool selectable, required Widget child}) {
   if (!selectable) return child;
   return SelectionArea(
@@ -117,6 +117,11 @@ class ChatEventList extends StatelessWidget {
           // Footer to display typing indicator and read receipts:
           if (i == 0) {
             if (timeline.canRequestFuture) {
+              if (controller.autoLoadsFuture) {
+                WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => controller.requestFuture(),
+                );
+              }
               return Center(
                 child: TextButton.icon(
                   onPressed: timeline.isRequestingFuture
@@ -169,7 +174,6 @@ class ChatEventList extends StatelessWidget {
 
           // The message at this index:
           final event = events[i];
-
           // Не-anchor событие альбома — строка скрыта, сетку рисует
           // anchor (media-v-format.md §8.5).
           if (gallerySkipToAnchor.containsKey(event.eventId)) {
@@ -222,7 +226,7 @@ class ChatEventList extends StatelessWidget {
                 onSwipe: () => controller.replyAction(replyTo: event),
                 onInfoTab: controller.showEventInfo,
                 onMention: () => controller.sendController.text +=
-                    '${event.senderFromMemoryOrFallback.mention} ',
+                    '${event.displayAuthorFromMemory.mention} ',
                 highlightMarker:
                     controller.scrollToEventIdMarker == event.eventId,
                 onSelect: controller.onSelectMessage,
@@ -274,7 +278,7 @@ class ChatEventList extends StatelessWidget {
         // selectables падает «RenderBox was not laid out: RenderParagraph»,
         // оставляя делегат в рваном состоянии → следом RangeError в
         // remove/getSelectionGeometry (GlitchTip #2067/#2101/#2068/#2009).
-        // На mobile SelectionArea нет — там keep-alive не трогаем.
+        // На телефонах область выделения живёт внутри отдельного текста.
         addAutomaticKeepAlives: PlatformInfos.isMobile,
       ),
     );

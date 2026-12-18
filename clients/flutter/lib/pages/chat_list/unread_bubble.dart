@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
+import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/unread_dot.dart';
 
 class UnreadBubble extends StatelessWidget {
@@ -24,58 +25,66 @@ class UnreadBubble extends StatelessWidget {
 
   Widget _build(BuildContext context) {
     final theme = Theme.of(context);
-    // Единый предикат с датчиком `unread_dot` Эталона (utils/unread_dot.dart):
-    // порядковый hasUnseenMessages, а не SDK-hasNewMessages, и скрытый хвост
-    // Liza News (см. hasNewsAudienceHiddenTail).
+    // Единый предикат с иконкой приложения и датчиком `unread_dot` Эталона
+    // (utils/unread_dot.dart): яркое — ровно то, что в числе на иконке.
     final dot = UnreadDotState.of(room);
-    final unread = dot.unread;
-    final hasNotifications = dot.hasNotifications;
-    final hasNewMessages = dot.hasNewMessages;
-    final displayCount = hasNotifications ? room.notificationCount : null;
-    final unreadBubbleSize = unread || hasNewMessages
-        ? room.notificationCount > 0
-              ? 20.0
-              : 14.0
+    final bright = dot.unread;
+    final label = dot.displayLabel;
+    final unreadBubbleSize = label != null
+        ? 20.0
+        : dot.shown
+        ? 14.0
         : 0.0;
+    final mention = bright && room.highlightCount > 0;
+    final l10n = dot.shown && !dot.hasNotifications
+        ? Localizations.of<L10n>(context, L10n)
+        : null;
     return PushContractFrame.row(
       room,
       surface,
-      displayCount ?? 0,
+      dot.count ?? 0,
       unreadBubbleSize > 0,
-      AnimatedContainer(
-        duration: LizaThemes.animationDuration,
-        curve: LizaThemes.animationCurve,
-        alignment: Alignment.center,
-        padding: const EdgeInsets.symmetric(horizontal: 7),
-        height: unreadBubbleSize,
-        width: !hasNotifications && !unread && !hasNewMessages
-            ? 0
-            : (unreadBubbleSize - 9) *
-                      room.notificationCount.toString().length +
-                  9,
-        decoration: BoxDecoration(
-          color: room.highlightCount > 0
-              ? theme.colorScheme.error
-              : hasNotifications || room.markedUnread
-              ? theme.colorScheme.primary
-              : theme.colorScheme.primaryContainer,
-          borderRadius: BorderRadius.circular(7),
+      Semantics(
+        label: dot.hasNewMessages
+            ? l10n?.roomUnreadAtLeastOne
+            : l10n?.roomManualUnread,
+        excludeSemantics: l10n != null,
+        child: AnimatedContainer(
+          duration: LizaThemes.animationDuration,
+          curve: LizaThemes.animationCurve,
+          padding: EdgeInsets.symmetric(horizontal: label == null ? 0 : 5),
+          constraints: BoxConstraints(
+            minWidth: unreadBubbleSize,
+            minHeight: unreadBubbleSize,
+          ),
+          decoration: BoxDecoration(
+            color: mention
+                ? theme.colorScheme.error
+                : bright
+                ? theme.colorScheme.primary
+                : theme.colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: label != null
+              ? Center(
+                  widthFactor: 1,
+                  heightFactor: 1,
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      color: mention
+                          ? theme.colorScheme.onError
+                          : bright
+                          ? theme.colorScheme.onPrimary
+                          : theme.colorScheme.onPrimaryContainer,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                )
+              : const SizedBox.shrink(),
         ),
-        child: displayCount != null
-            ? Text(
-                displayCount.toString(),
-                style: TextStyle(
-                  color: room.highlightCount > 0
-                      ? theme.colorScheme.onError
-                      : hasNotifications
-                      ? theme.colorScheme.onPrimary
-                      : theme.colorScheme.onPrimaryContainer,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
-                textAlign: TextAlign.center,
-              )
-            : const SizedBox.shrink(),
       ),
     );
   }

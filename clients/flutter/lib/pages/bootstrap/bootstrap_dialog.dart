@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/bootstrap/await_first_sync.dart';
 import 'package:liza/utils/error_reporter.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
@@ -114,6 +115,10 @@ class BootstrapDialogState extends State<BootstrapDialog> {
     await client.roomsLoading;
     await client.accountDataLoading;
     await client.userDeviceKeysLoading;
+    await awaitFirstSync(
+      prevBatch: client.prevBatch,
+      onSync: client.onSync.stream,
+    );
     await client.updateUserDeviceKeys();
     _wipe = wipe;
     titleText = null;

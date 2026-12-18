@@ -62,7 +62,9 @@ int scrollTargetIndex(List<Event> events, String eventId, {String? threadId}) {
       .indexOf(target);
 }
 
-const int _dividerAlignAttempts = 3;
+// Ленивая раскладка длинной ленты может занять больше 3 кадров; при найденной
+// строке цикл выходит сразу, лишние попытки ничего не стоят.
+const int _dividerAlignAttempts = 6;
 
 /// Доводит прокрутку так, чтобы низ строки [rowId] (там рисуется отсечка
 /// «Непрочитанное») встал на [unreadDividerViewportFraction] высоты экрана от
@@ -106,8 +108,64 @@ Future<DividerAlignment?> alignRowBottomToDivider(
   if (!found) {
     Logs().w(
       'alignRowBottomToDivider: строки $rowId нет на экране за '
-      '$_dividerAlignAttempts кадра — отсечка там, где оставил scrollToIndex',
+      '$_dividerAlignAttempts кадров — отсечка там, где оставил scrollToIndex',
     );
   }
   return result;
+}
+
+/// Строка, за которую держим ленту, пока снизу вставляются новые: новейшая на
+/// экране и её нижний край.
+typedef RowAnchor = ({String rowId, double bottom});
+
+RowAnchor? newestRowAnchor(AutoScrollController controller) {
+  if (!controller.hasClients) return null;
+  final geometry = collectTagGeometry(controller);
+  final row = geometry?.tags
+      .where(
+        (t) =>
+            t.rect.height > 0 &&
+            t.rect.bottom > 0 &&
+            t.rect.top < geometry.viewport.height,
+      )
+      .sorted((a, b) => a.index.compareTo(b.index))
+      .firstOrNull;
+  return row == null ? null : (rowId: row.eventId, bottom: row.rect.bottom);
+}
+
+/// Возвращает строку [anchor] на прежнее место после вставки снизу: в
+/// reverse-ленте отступ считается от низа, и вставка увозит экран к концу.
+/// [indexOf] — индекс строки в ленте или -1.
+Future<void> restoreRowAnchor(
+  AutoScrollController controller,
+  RowAnchor anchor, {
+  required int Function() indexOf,
+  required bool Function() isAlive,
+}) async {
+  for (var attempt = 0; attempt < _dividerAlignAttempts; attempt++) {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!isAlive() || !controller.hasClients) return;
+    final row = collectTagGeometry(
+      controller,
+    )?.tags.firstWhereOrNull((t) => t.eventId == anchor.rowId);
+    if (row == null) {
+      final index = indexOf();
+      if (index == -1) return;
+      await controller.scrollToIndex(
+        index,
+        duration: const Duration(milliseconds: 1),
+        preferPosition: AutoScrollPosition.begin,
+      );
+      continue;
+    }
+    final shift = row.rect.bottom - anchor.bottom;
+    if (shift.abs() < 1) return;
+    final position = controller.position;
+    controller.jumpTo(
+      (position.pixels - shift).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      ),
+    );
+  }
 }

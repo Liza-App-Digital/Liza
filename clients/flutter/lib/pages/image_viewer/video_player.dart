@@ -13,6 +13,7 @@ import 'package:universal_html/html.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:sentry_flutter/sentry_flutter.dart';
 
+import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/bandwidth_estimator.dart';
 import 'package:liza/utils/e2ee_media_proxy.dart';
@@ -1540,21 +1541,39 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         return event.downloadAndDecryptAttachmentHealed(
           downloadCallback: (url) async {
             if (!_current(a)) throw StateError('Video attempt retired');
-            final request = http.Request('GET', url);
-            if (token != null) {
-              request.headers['authorization'] = 'Bearer $token';
-            }
-            final response = await client
-                .send(request)
-                .timeout(_downloadIdleTimeout);
-            if (!_current(a)) throw StateError('Video attempt retired');
-            return readBytesWithIdleTimeout(
-              response.stream,
-              idleTimeout: _downloadIdleTimeout,
-              witness: witness,
-              onChunk: (received) =>
-                  _maybeUpdateDownloadProgress(a, received, fileSize),
+            // Тот же путь, что у файлов: докачка после обрыва и отказ сервера
+            // не выдаётся за видео (LABA-3011).
+            int? status;
+            String? contentType;
+            final bytes = await downloadWithRangeResume(
+              client: client,
+              url: url,
+              // Человек смотрит на индикатор: терминал за минуты, не за семь.
+              maxRetriesWithoutProgress: 2,
+              accessToken: token,
+              headerTimeout: _downloadIdleTimeout,
+              watchBody: (body) => watchIdle(
+                body,
+                idleTimeout: _downloadIdleTimeout,
+                witness: witness,
+              ),
+              onFirstResponse: (response) {
+                status = response.statusCode;
+                contentType = response.headers['content-type'];
+              },
+              onProgress: (received) {
+                // Закрытый просмотрщик прерывает докачку, а не крутит повторы.
+                if (!_current(a)) throw StateError('Video attempt retired');
+                _maybeUpdateDownloadProgress(a, received, fileSize);
+              },
             );
+            final gate = mediaDownloadGate(
+              msgtype: event.content.tryGet<String>('msgtype'),
+              statusCode: status,
+              contentType: contentType,
+            );
+            if (gate != null) throw gate;
+            return bytes;
           },
         );
       }
@@ -1593,10 +1612,13 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
             ? '${segment}_fs$extension'
             : '$segment$extension';
         final file = File('${directory.path}/$name');
-        final exists = await file.exists();
+        // Размер, а не факт наличия: обрубок прежней записи иначе жил бы,
+        // пока ОС не очистит временный каталог.
+        final ready =
+            await file.exists() && await file.length() == bytes.length;
         if (!_current(a)) return;
-        if (!exists) {
-          await file.writeAsBytes(bytes);
+        if (!ready) {
+          await writeFileAtomically(file, bytes);
           if (!_current(a)) return;
         }
         await _openWatchingFirstFrame(a, Media(file.path), seekTo: seekTo);

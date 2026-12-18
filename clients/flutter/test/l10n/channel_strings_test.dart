@@ -399,20 +399,19 @@ tooltip: room.isChannel
             'tooltip кнопки правки должен быть ровно '
             'room.isChannel ? setChannelDescription : setChatDescription',
       );
+      expect(view, contains('room.topic.trim().isNotEmpty'));
+      expect(view, contains(_normalize('if (hasTopic)')));
       expect(
-        view.contains(
-          _normalize('''
-text: room.topic.isEmpty
-    ? room.isChannel
-          ? L10n.of(context).noChannelDescriptionYet
-          : L10n.of(context).noChatDescriptionYet
-    : room.topic'''),
+        view,
+        contains(
+          _normalize(
+            'onEditDescription: canEditTopic ? controller.setTopicAction : null',
+          ),
         ),
-        isTrue,
-        reason:
-            'плейсхолдер пустого описания должен быть ровно '
-            'room.isChannel ? noChannelDescriptionYet : noChatDescriptionYet',
       );
+      expect(view, contains(_normalize('text: room.topic')));
+      expect(view, isNot(contains('noChannelDescriptionYet')));
+      expect(view, isNot(contains('noChatDescriptionYet')));
     });
 
     test('права — «Права в канале» только в канале', () {

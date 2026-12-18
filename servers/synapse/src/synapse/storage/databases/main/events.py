@@ -23,6 +23,7 @@ import collections
 import itertools
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -54,6 +55,7 @@ from synapse.events import (
 )
 from synapse.events.snapshot import EventPersistencePair
 from synapse.events.utils import parse_stripped_state_event
+from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.logging.opentracing import trace
 from synapse.metrics import SERVER_NAME_LABEL
 from synapse.storage._base import db_to_json, make_in_list_sql_clause
@@ -1696,7 +1698,34 @@ class PersistEventsStore:
         for event, _ in events_and_contexts:
             txn_id = getattr(event.internal_metadata, "txn_id", None)
             device_id = getattr(event.internal_metadata, "device_id", None)
+            if txn_id and txn_id.startswith("liza_scheduled:") and device_id is None:
+                from synapse.storage.databases.main.liza_scheduled_messages import (
+                    TXN_PREFIX,
+                    persist_scheduled_event_txn,
+                )
 
+                persist_scheduled_event_txn(
+                    txn,
+                    txn_id[len(TXN_PREFIX) :],
+                    event.sender,
+                    event.room_id,
+                    event.event_id,
+                )
+            imported = event.content.get(IMPORT_FIELD)
+            if isinstance(imported, Mapping) and txn_id == (
+                f"liza_history_import:{imported.get('operation_id')}:{imported.get('ordinal')}"
+            ):
+                self.db_pool.simple_insert_txn(
+                    txn,
+                    table="liza_history_import_events",
+                    values={
+                        "operation_id": imported["operation_id"],
+                        "ordinal": imported["ordinal"],
+                        "event_id": event.event_id,
+                        "target_room_id": event.room_id,
+                        "source_event_id": imported.get("source_event_id"),
+                    },
+                )
             if txn_id is not None:
                 if device_id is not None:
                     to_insert_device_id.append(

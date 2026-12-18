@@ -131,7 +131,7 @@ void main() {
       expect(
         compact
             .substring(gateIndex, gateIndex + 200)
-            .contains('MessageReactions(event, timeline)'),
+            .contains('MessageReactions(event, timeline'),
         isTrue,
         reason: 'под гейтом должен быть именно блок реакций',
       );
@@ -141,7 +141,7 @@ void main() {
       // готовый Wrap (иначе полоса схлопывается в столбик).
       expect(
         RegExp(
-          r'MessageReactions(\(event, timeline\)|\.chipsFor\(context, event, timeline\))',
+          r'MessageReactions(\(event, timeline(, interactive: !readOnly)?\)|\.chipsFor\(context, event, timeline\))',
         ).allMatches(compact).length,
         2,
         reason:

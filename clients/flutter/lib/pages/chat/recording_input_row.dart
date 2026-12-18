@@ -7,9 +7,11 @@ import 'package:liza/pages/chat/recording_view_model.dart';
 class RecordingInputRow extends StatelessWidget {
   final RecordingViewModelState state;
   final Future<void> Function(String, int, List<int>, String?) onSend;
+  final Future<void> Function(RecordingViewModelState)? onSchedule;
   const RecordingInputRow({
     required this.state,
     required this.onSend,
+    this.onSchedule,
     super.key,
   });
 
@@ -31,7 +33,7 @@ class RecordingInputRow extends StatelessWidget {
           IconButton(
             tooltip: L10n.of(context).resume,
             icon: const Icon(Icons.play_circle_outline_outlined),
-            onPressed: state.resume,
+            onPressed: state.hasPendingSend ? null : state.resume,
           )
         else
           IconButton(
@@ -68,20 +70,33 @@ class RecordingInputRow extends StatelessWidget {
             },
           ),
         ),
-        IconButton(
-          style: IconButton.styleFrom(
-            disabledBackgroundColor: theme.bubbleColor.withAlpha(128),
-            backgroundColor: theme.bubbleColor,
-            foregroundColor: theme.onBubbleColor,
+        Tooltip(
+          triggerMode: TooltipTriggerMode.manual,
+          message: L10n.of(context).sendAudio,
+          child: GestureDetector(
+            onLongPress: state.isSending || onSchedule == null
+                ? null
+                : () => onSchedule!(state),
+            onSecondaryTap: state.isSending || onSchedule == null
+                ? null
+                : () => onSchedule!(state),
+            child: IconButton(
+              style: IconButton.styleFrom(
+                disabledBackgroundColor: theme.bubbleColor.withAlpha(128),
+                backgroundColor: theme.bubbleColor,
+                foregroundColor: theme.onBubbleColor,
+              ),
+              icon: state.isSending
+                  ? const SizedBox.square(
+                      dimension: 24,
+                      child: CircularProgressIndicator.adaptive(),
+                    )
+                  : const Icon(Icons.send_outlined),
+              onPressed: state.isSending
+                  ? null
+                  : () => state.stopAndSend(onSend),
+            ),
           ),
-          tooltip: L10n.of(context).sendAudio,
-          icon: state.isSending
-              ? const SizedBox.square(
-                  dimension: 24,
-                  child: CircularProgressIndicator.adaptive(),
-                )
-              : const Icon(Icons.send_outlined),
-          onPressed: state.isSending ? null : () => state.stopAndSend(onSend),
         ),
       ],
     );

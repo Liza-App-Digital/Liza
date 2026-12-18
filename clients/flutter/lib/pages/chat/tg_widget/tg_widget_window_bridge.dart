@@ -125,6 +125,16 @@ class WidgetWindowBridge implements TgWidgetSessionDelegate {
 
   void handleRaw(String raw) => _session?.handleRaw(raw);
 
+  /// Шов для стражей: подписка на `onSync` живёт ровно до [dispose].
+  @visibleForTesting
+  bool get debugHasSyncSubscription => _sync != null;
+
+  /// Шов для стражей: перечитать состояние из таймлайна (обычно это делает
+  /// `onSync`), не дожидаясь настоящего sync-цикла.
+  @visibleForTesting
+  void debugRefresh() => _refresh();
+
+
   void pointer(PointerEvent event) => _session?.onPointer(event);
 
   void stage(String stage) => _session?.onEngineStage(stage);

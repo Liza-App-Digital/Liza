@@ -47,6 +47,28 @@ abstract final class MediaQoe {
     return v != null && _mime.hasMatch(v) ? v : null;
   }
 
+  /// Для отправки меряем и документы. Значение — из закрытого набора (его же
+  /// принимает сервер): сырой тип файла на сервер не уходит.
+  static String? sendMime(String? value) {
+    final media = safeMime(value);
+    if (media != null) return media;
+    final v = value?.toLowerCase().split(';').first.trim();
+    if (v == null || !v.contains('/')) return null;
+    return switch (v) {
+      'application/pdf' || 'application/zip' => v,
+      'application/msword' ||
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document' =>
+        'application/msword',
+      'application/vnd.ms-excel' ||
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' =>
+        'application/vnd.ms-excel',
+      'application/vnd.ms-powerpoint' ||
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation' =>
+        'application/vnd.ms-powerpoint',
+      _ => 'application/octet-stream',
+    };
+  }
+
   static String? safeHost(String? value) {
     final v = value?.toLowerCase();
     return v != null && _host.hasMatch(v) ? v : null;
@@ -327,7 +349,7 @@ class MediaQoeSendTracker {
     bool? album,
   }) {
     if (_open.containsKey(txid)) return;
-    final safeMime = MediaQoe.safeMime(mime);
+    final safeMime = MediaQoe.sendMime(mime);
     if (safeMime == null || safeMime.startsWith('audio/')) return;
     final attempt = _SendAttempt({
       'attempt_id': MediaQoe.newAttemptId(),

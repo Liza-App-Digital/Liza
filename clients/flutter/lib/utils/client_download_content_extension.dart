@@ -4,6 +4,9 @@ import 'dart:ui';
 
 import 'package:matrix/matrix.dart';
 
+import 'matrix_sdk_extensions/event_extension.dart'
+    show MediaDownloadException;
+
 /// Похоже ли тело ответа на настоящую картинку (по magic-байтам).
 ///
 /// Зачем: `downloadMxcCached` может получить `200 OK`, но с телом, которое НЕ
@@ -116,7 +119,9 @@ extension ClientDownloadContentExtension on Client {
       response = await httpClient.get(requestUri, headers: headers);
     }
     if (response.statusCode != 200) {
-      throw Exception('Failed to download $requestUri: ${response.statusCode}');
+      // Типизированная ошибка: по статусу виджет отличает «файла нет» от
+      // обрыва, а датчики медиа видят причину.
+      throw MediaDownloadException(statusCode: response.statusCode);
     }
     final imageData = response.bodyBytes;
 

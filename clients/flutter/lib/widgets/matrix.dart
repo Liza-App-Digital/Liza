@@ -20,9 +20,11 @@ import 'package:universal_html/html.dart' as html;
 import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:liza/utils/emoji_history_store.dart';
+import 'package:liza/utils/journey_bot_wait.dart';
 import 'package:liza/utils/journey_census.dart';
 import 'package:liza/utils/journey_login.dart';
 import 'package:liza/utils/journey_points.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/unread_dot.dart';
 import 'package:liza/utils/log_pull.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
@@ -74,6 +76,7 @@ import '../pages/key_verification/key_verification_dialog.dart';
 import '../utils/account_bundles.dart';
 import '../utils/dm_hero_hydrator.dart';
 import '../utils/stream_extension.dart';
+import '../utils/stories/deleted_stories_store.dart';
 import '../utils/stories/frequent_contacts.dart';
 import '../utils/stories/stories_extension.dart';
 import '../utils/background_push.dart';
@@ -189,8 +192,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   static const _forceUpdatePolicy = bool.fromEnvironment('LIZA_UPDATE_POLICY');
 
   static bool get updatePolicyEnabled =>
-      !kIsWeb &&
-      (_forceUpdatePolicy || (!kDebugMode && !AppConfig.isLocal));
+      !kIsWeb && (_forceUpdatePolicy || (!kDebugMode && !AppConfig.isLocal));
 
   UpdatePolicyController? _updatePolicyController;
 
@@ -230,7 +232,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     if (_activeClient >= 0 && _activeClient < widget.clients.length) {
       return widget.clients[_activeClient];
     }
-    final first = currentBundle.firstWhere((c) => c != null, orElse: () => null);
+    final first = currentBundle.firstWhere(
+      (c) => c != null,
+      orElse: () => null,
+    );
     if (first != null) return first;
     return widget.clients.first;
   }
@@ -554,6 +559,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   final onRoleToDeviceSub = <String, StreamSubscription>{};
   final onRolesRefreshSub = <String, StreamSubscription>{};
   final onStoryAutoJoinSub = <String, StreamSubscription>{};
+  final onStoryRedactionSub = <String, StreamSubscription>{};
+  final onTaskAutoJoinSub = <String, StreamSubscription>{};
   final onDmHydrateSub = <String, StreamSubscription>{};
   final _dmHeroHydrators = <String, DmHeroHydrator>{};
   NetworkRecoveryTrigger? _networkRecoveryTrigger;
@@ -679,9 +686,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
           );
         });
     SessionHealthMetrics.attach(c);
+    JourneyBotWait.lizaMxid = () => lizaMxid;
     JourneyClientPoints.attach(c);
-    JourneyUnreadDot.activeRoomId = () => activeRoomId;
     JourneyUnreadDot.attach(c);
+    // Намерения прочитать, не дошедшие до сервера до прошлой смерти процесса.
+    unawaited(ReadReceiptOutbox.instance.restore(c));
     Future<void> handleLoginStateChange(LoginState state) async {
       SessionHealthMetrics.noteLoginState(
         c,
@@ -689,7 +698,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         explicit: _isExplicitLogout,
       );
       final loggedInWithMultipleClients = widget.clients.length > 1;
-      if (state == LoginState.softLoggedOut) _pushContract?.detach(c, logout: true);
+      if (state == LoginState.softLoggedOut) {
+        _pushContract?.detach(c, logout: true);
+      }
       if (state == LoginState.loggedIn && c.userID != null) {
         LoginAttempt.succeeded();
         _syncMonitoringIdentity();
@@ -740,7 +751,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         var newClientIsDeveloper = false;
         if (state == LoginState.loggedIn && c.userID != null) {
           try {
-            await userRoleService.fetchRoles([c.userID!], client: c, retries: 0);
+            await userRoleService.fetchRoles(
+              [c.userID!],
+              client: c,
+              retries: 0,
+            );
             newClientIsDeveloper = userRoleService.isDeveloper(c.userID!);
           } catch (_) {
             // Falling back to default "user" role hides developer-only UI
@@ -841,9 +856,54 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         .where((s) => s.rooms != null) // только incremental, не initial
         .rateLimit(const Duration(seconds: 10))
         .listen((_) {
-          c.autoJoinStoryInvites().catchError((Object e, StackTrace s) {
-            Logs().w('[Matrix] auto-join сторис-инвайтов не удался: $e', e, s);
-          });
+          unawaited(
+            c.autoJoinStoryInvites().then(
+              (_) {},
+              onError: (Object e, StackTrace s) {
+                Logs().w('[Matrix] auto-join сторис-инвайтов не удался', e, s);
+              },
+            ),
+          );
+        });
+
+    // Удалённая сторис не должна вернуться из локальной копии ни у автора, ни у
+    // зрителя (LABA-3003): запоминаем редакцию независимо от того, открыта лента
+    // или нет.
+    onStoryRedactionSub[name] ??= c.onTimelineEvent.stream
+        .where((e) => e.type == EventTypes.Redaction)
+        .listen(
+          (e) => unawaited(
+            rememberRedactedStory(store, c.userID, e).catchError((
+              Object err,
+              StackTrace s,
+            ) {
+              Logs().w('[Matrix] удаление сторис не запомнено', err, s);
+            }),
+          ),
+        );
+
+    // Задачи от Лизы: сервер создаёт комнату и приглашает человека. Вступаем
+    // сами только в комнаты с маркером com.liza.skill.task — обычные инвайты
+    // остаются ручными, как раньше.
+    onTaskAutoJoinSub[name] ??= c.onSync.stream
+        .where((s) => s.rooms != null)
+        .rateLimit(const Duration(seconds: 5))
+        .listen((_) async {
+          for (final room in c.rooms) {
+            if (room.membership != Membership.invite) continue;
+            final marker = room.getState('com.liza.skill.task')?.content;
+            final topic = room.getState('m.room.topic')?.content['topic'];
+            if (marker?.tryGet<String>('task_id') == null &&
+                topic != 'Отдельный чат задачи') {
+              continue;
+            }
+            try {
+              // Без выхода из приглашения на временном сбое сервера.
+              await room.join(leaveIfNotFound: false);
+            } catch (e, st) {
+              Logs().w('[Matrix] auto-join задачи ${room.id} не удался', e, st);
+            }
+          }
         });
 
     // macOS здесь наравне с прочими десктопами (2026-09-16): пока приложение
@@ -926,6 +986,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
           .map((update) {
             if (PlatformInfos.isIOS || PlatformInfos.isMacOS) {
               backgroundPush?.rememberAppleReadReceipts(c, update);
+              AppBadge.noteSync(c, update);
             }
             return update;
           })
@@ -986,6 +1047,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     onRolesRefreshSub.remove(name);
     onStoryAutoJoinSub[name]?.cancel();
     onStoryAutoJoinSub.remove(name);
+    onStoryRedactionSub.remove(name)?.cancel();
+    onTaskAutoJoinSub[name]?.cancel();
+    onTaskAutoJoinSub.remove(name);
     onDmHydrateSub[name]?.cancel();
     onDmHydrateSub.remove(name);
     _dmHeroHydrators.remove(name)?.dispose();
@@ -1000,9 +1064,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     ClientManager.initializationErrorStack = null;
 
     final newClients = await ClientManager.getClients(
-        store: store,
-        observePushContractStartup: true,
-      );
+      store: store,
+      observePushContractStartup: true,
+    );
 
     if (ClientManager.initializationError != null) {
       return false;
@@ -1027,12 +1091,16 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   PushContractScheduler? _pushContract;
 
   void initMatrix() {
-    AppBadge.bindPrimary(this, () => mounted ? widget.clients.firstOrNull : null);
+    AppBadge.bindPrimary(
+      this,
+      () => mounted ? widget.clients.firstOrNull : null,
+    );
     _pushContract?.dispose();
     _pushContract = PushContractScheduler(
       clients: () => widget.clients,
       active: () => widget.clients.isEmpty ? null : client,
-      lifecycle: () => WidgetsBinding.instance.lifecycleState?.name ?? 'detached',
+      lifecycle: () =>
+          WidgetsBinding.instance.lifecycleState?.name ?? 'detached',
     );
     MediaQoeReporter.instance.start(clients: () => widget.clients);
     MediaQoeReporter.journey
@@ -1270,6 +1338,15 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         // процесс при смене notification-тоггла не перезапускается.
         AppBadge.resetDenied();
         backgroundPush?.updateBadgeCount();
+        // Повторная сверка через 2 с (LABA-3009, GlitchTip #1907): пуши,
+        // доставленные пока приложение спало, ОС применяет к значку уже ПОСЛЕ
+        // нашей записи на resume — 63 из 85 расхождений на iOS ловились в
+        // первые 5 с. Таймер перезапускается на каждый resume (дебаунс).
+        _badgeHealTimer?.cancel();
+        _badgeHealTimer = Timer(
+          const Duration(seconds: 2),
+          () => backgroundPush?.updateBadgeCount(measure: true),
+        );
         // Диагностика бейджа: спрашиваем ОС о фактических настройках. Без этой
         // строки лог пользователя не отвечает на вопрос «система подавила
         // рендер или мы не записали» — read-back бейджа на macOS тавтологичен
@@ -1339,7 +1416,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   Future<void> _reportPushConfig() async {
     final authorization = await AppBadge.logNotificationSettings();
     if (authorization == AppBadge.authorizationDenied) {
-      PushJournal.instance.record(PushStage.config, reason: PushReason.osDenied);
+      PushJournal.instance.record(
+        PushStage.config,
+        reason: PushReason.osDenied,
+      );
       await Monitoring.reportPushConfig('os_denied');
     }
     // Все аккаунты вышли (в т.ч. сервер отозвал токен) — `client` на пустом
@@ -1364,6 +1444,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   ]);
 
   Timer? _pushReportTimer;
+  Timer? _badgeHealTimer;
   PushIncidentExporter? _pushIncidentExporter;
   bool _pushReportInFlight = false;
 
@@ -1512,6 +1593,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _unseenProjections.clear();
     DmEncryption.decider = null;
     _pushContract?.dispose();
+    _badgeHealTimer?.cancel();
     AppBadge.unbindPrimary(this);
     WidgetsBinding.instance.removeObserver(this);
     LizaApp.router.routeInformationProvider.removeListener(
@@ -1544,7 +1626,13 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     for (final s in onRolesRefreshSub.values) {
       s.cancel();
     }
+    for (final s in onStoryRedactionSub.values) {
+      s.cancel();
+    }
     for (final s in onStoryAutoJoinSub.values) {
+      s.cancel();
+    }
+    for (final s in onTaskAutoJoinSub.values) {
       s.cancel();
     }
     for (final s in onDmHydrateSub.values) {
@@ -1592,6 +1680,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
   Future<void> _ensureLizaDm(Client c) async {
     try {
+      // Сначала вычищаем возможные дубли чужих DM/групп из m.direct[lizaMxid],
+      // иначе кэш и последующий addToDirectChat унаследуют отравленный список.
+      await healPoisonedLizaDirectChats(c, lizaMxid);
+
       // Поиск по MEMBER-стейту, а не по m.direct — см. [findLizaAssistantDm].
       final lizaRoom = findLizaAssistantDm(c, lizaMxid);
 
@@ -1599,9 +1691,12 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         // Комната есть. Если её нет в m.direct — самолечим ЗАПИСЬ источника,
         // иначе directChatMatrixID вернёт null и закрепление наверху не сработает
         // при корректном серверном m.direct. addToDirectChat идемпотентен.
-        final inMDirect = c.directChats[lizaMxid]?.contains(lizaRoom.id) ?? false;
+        final inMDirect =
+            c.directChats[lizaMxid]?.contains(lizaRoom.id) ?? false;
         if (!inMDirect) {
-          Logs().i('[Liza] Self-heal m.direct: add ${lizaRoom.id} for $lizaMxid');
+          Logs().i(
+            '[Liza] Self-heal m.direct: add ${lizaRoom.id} for $lizaMxid',
+          );
           await lizaRoom.addToDirectChat(lizaMxid);
         }
         return;

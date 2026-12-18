@@ -44,6 +44,9 @@ from synapse.api.ratelimiting import Ratelimiter
 from synapse.event_auth import get_named_level, get_power_level_event
 from synapse.events import EventBase, is_creator
 from synapse.events.snapshot import EventContext
+from synapse.handlers.liza_history_access import (
+    assert_federation_allowed_for_history_room,
+)
 from synapse.handlers.pagination import PURGE_ROOM_ACTION_NAME
 from synapse.handlers.profile import MAX_AVATAR_URL_LEN, MAX_DISPLAYNAME_LEN
 from synapse.handlers.state_deltas import MatchChange, StateDeltasHandler
@@ -745,6 +748,11 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         Returns:
             A tuple of the new event ID and stream ID.
         """
+
+        if action in (Membership.JOIN, Membership.INVITE) and not self.hs.is_mine(
+            target
+        ):
+            await assert_federation_allowed_for_history_room(self.store, room_id)
 
         content_specified = bool(content)
         if content is None:

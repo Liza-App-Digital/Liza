@@ -44,11 +44,13 @@ from synapse.api.errors import (
 )
 from synapse.api.ratelimiting import Ratelimiter
 from synapse.config.repository import ThumbnailRequirement
+from synapse.handlers.liza_history_access import get_history_import_media_access
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import defer_to_thread
 from synapse.logging.opentracing import trace
 from synapse.media._base import (
+    PRIVATE_MEDIA_CACHE_CONTROL,
     FileInfo,
     Responder,
     ThumbnailInfo,
@@ -238,18 +240,21 @@ class MediaRepository:
             self.recently_accessed_locals.add(media_id)
 
     @trace
-    async def create_media_id(self, auth_user: UserID) -> tuple[str, int]:
+    async def create_media_id(
+        self, auth_user: UserID, *, media_id_suffix: str = ""
+    ) -> tuple[str, int]:
         """Create and store a media ID for a local user and return the MXC URI and its
         expiration.
 
         Args:
             auth_user: The user_id of the uploader
+            media_id_suffix: Optional suffix reserved for a specific kind of upload.
 
         Returns:
             A tuple containing the MXC URI of the stored content and the timestamp at
             which the MXC URI expires.
         """
-        media_id = random_string(24)
+        media_id = random_string(24) + media_id_suffix
         now = self.clock.time_msec()
         await self.store.store_local_media_id(
             media_id=media_id,
@@ -460,6 +465,9 @@ class MediaRepository:
         media_id: str,
         max_timeout_ms: int,
         bypass_quarantine: bool = False,
+        *,
+        requester_user_id: str | None = None,
+        federation_origin: str | None = None,
     ) -> LocalMedia | None:
         """Gets the info dictionary for given local media ID. If the media has
         not been uploaded yet, this function will wait up to ``max_timeout_ms``
@@ -472,6 +480,8 @@ class MediaRepository:
             max_timeout_ms: the maximum number of milliseconds to wait for the
                 media to be uploaded.
             bypass_quarantine: whether to bypass quarantine checks
+            requester_user_id: Пользователь авторизованного клиентского запроса.
+            federation_origin: Сервер, подписавший федеративный запрос на скачивание.
 
         Returns:
             Either the info dictionary for the given local media ID or
@@ -491,6 +501,16 @@ class MediaRepository:
                 logger.info("Media %s is quarantined", media_id)
                 respond_404(request)
                 return None
+
+            import_access = await get_history_import_media_access(
+                self.store, media_id, requester_user_id,
+                federation_origin=federation_origin,
+            )
+            if import_access is False:
+                respond_404(request)
+                return None
+            if import_access is True:
+                request.setHeader(b"Cache-Control", PRIVATE_MEDIA_CACHE_CONTROL)
 
             # The file has been uploaded, so stop looping
             if media_info.media_length is not None:
@@ -531,6 +551,9 @@ class MediaRepository:
         allow_authenticated: bool = True,
         federation: bool = False,
         bypass_quarantine: bool = False,
+        *,
+        requester_user_id: str | None = None,
+        federation_origin: str | None = None,
     ) -> None:
         """Responds to requests for local media, if exists, or returns 404.
 
@@ -545,12 +568,21 @@ class MediaRepository:
             allow_authenticated: whether media marked as authenticated may be served to this request
             federation: whether the local media being fetched is for a federation request
             bypass_quarantine: whether to bypass quarantine checks
+            requester_user_id: Пользователь авторизованного клиентского запроса.
+            federation_origin: Сервер, подписавший федеративный запрос на скачивание.
 
         Returns:
             Resolves once a response has successfully been written to request
         """
         media_info = await self.get_local_media_info(
-            request, media_id, max_timeout_ms, bypass_quarantine=bypass_quarantine
+            request,
+            media_id,
+            max_timeout_ms,
+            bypass_quarantine=bypass_quarantine,
+            requester_user_id=(
+                requester_user_id if allow_authenticated and not federation else None
+            ),
+            federation_origin=federation_origin if federation else None,
         )
         if not media_info:
             return

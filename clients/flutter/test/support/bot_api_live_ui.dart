@@ -456,55 +456,23 @@ void main() {
           await tester.runAsync(() async {
             registered = (await api.resolve(mxid: bot, force: true))!;
           });
-          for (final level in [0, 50, 99, -1]) {
-            final room = owner.getRoomById(
-              (config['rooms'] as Map)['invite_$level'] as String,
-            )!;
-            await tester.pumpWidget(shell(const SizedBox()));
-            final choice = chooseBotInvitePermissions(
-              context: context,
-              room: room,
-              botMxid: bot,
-              bot: registered,
-              isCurrent: () => true,
+          final inviteRoom = owner.getRoomById(
+            (config['rooms'] as Map)['invite_0'] as String,
+          )!;
+          await tester.runAsync(() => inviteBotAsUser(inviteRoom, bot));
+          await tester.runAsync(() async {
+            final power = await owner.getRoomStateWithKey(
+              inviteRoom.id,
+              EventTypes.RoomPowerLevels,
+              '',
             );
-            await tester.pump(const Duration(milliseconds: 400));
-            if (level < 0) {
-              Navigator.of(context, rootNavigator: true).pop();
-            } else {
-              final strings = L10n.of(context);
-              await tester.tap(
-                find.text(
-                  level == 0
-                      ? strings.normalUser
-                      : level == 50
-                      ? strings.moderator
-                      : strings.admin,
-                ),
-              );
-            }
-            await tester.pump(const Duration(milliseconds: 400));
-            final selected = await choice;
-            expect(selected, level < 0 ? isNull : level);
-            if (selected != null) {
-              await tester.runAsync(() async {
-                await inviteBotWithPermissions(room, bot, selected);
-              });
-            }
-            await tester.runAsync(() async {
-              final power = await owner.getRoomStateWithKey(
-                room.id,
-                EventTypes.RoomPowerLevels,
-                '',
-              );
-              expect(
-                (power['users'] as Map)[bot] ?? power['users_default'] ?? 0,
-                level < 0 ? 0 : level,
-              );
-            });
-          }
+            expect(
+              (power['users'] as Map)[bot] ?? power['users_default'] ?? 0,
+              0,
+            );
+          });
           debugPrint('LIVE_UI permission checks complete');
-          checks.add('explicit_invite_levels_0_50_99_cancel_real_power_state');
+          checks.add('bot_invite_as_user_real_power_state');
 
           final (inlineRoom, _) = await mountComposer(
             owner,

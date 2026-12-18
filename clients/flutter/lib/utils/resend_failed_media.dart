@@ -67,6 +67,11 @@ class FailedMediaResender {
     if (UploadProgressTracker.instance.isOwnedBySeries(id)) {
       return ResendOutcome.ownedBySeries;
     }
+    // Отправка этого txid ещё жива (первая попытка, error — ложный от SDK):
+    // параллельный повтор оставил бы зомби-пузырь с «!».
+    if (event.room.isSendingTxidHeld(event.transactionId ?? id)) {
+      return ResendOutcome.alreadyInFlight;
+    }
     if (!_inFlight.add(id)) return ResendOutcome.alreadyInFlight;
     UploadProgressTracker.instance.clearErrorKind(id);
     return ResendOutcome.started;

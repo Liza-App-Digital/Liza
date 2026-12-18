@@ -139,6 +139,14 @@ class ContentRepositoryConfig(Config):
     section = "media"
 
     def read_config(self, config: JsonDict, **kwargs: Any) -> None:
+        # Лимит загрузки читаем ДО раннего выхода по media repo: он нужен и
+        # процессам без медиахранилища. Так, main Synapse в проде живёт с
+        # enable_media_repo=false (медиа на воркерах), но именно он отдаёт API
+        # импорта истории, а `handlers/liza_history_import.py` берёт
+        # `hs.config.media.max_upload_size` — без этой строки процесс падал в
+        # AttributeError при включении app_service импорта (инцидент 03.12.2026).
+        self.max_upload_size = self.parse_size(config.get("max_upload_size", "50M"))
+
         # Only enable the media repo if either the media repo is enabled or the
         # current worker app is the media repo.
         if (
@@ -156,7 +164,6 @@ class ContentRepositoryConfig(Config):
             "media_instance_running_background_jobs",
         )
 
-        self.max_upload_size = self.parse_size(config.get("max_upload_size", "50M"))
         self.max_image_pixels = self.parse_size(config.get("max_image_pixels", "32M"))
         self.max_spider_size = self.parse_size(config.get("max_spider_size", "10M"))
 

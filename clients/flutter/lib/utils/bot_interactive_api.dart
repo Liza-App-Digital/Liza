@@ -122,6 +122,15 @@ class BotInteractiveApi {
     return bot;
   }
 
+  /// Чужие личные боты: их не показываем в «Пригласить контакт». Старый шлюз
+  /// и любой сбой — пусто (лучше показать лишнего, чем потерять свой бот).
+  Future<Set<String>> foreignPrivateBots() async {
+    final data = await request('GET', '/liza/bots/foreign-private');
+    final hidden = data['hidden'];
+    if (hidden is! List) return const {};
+    return {for (final id in hidden) if (id is String) id};
+  }
+
   void dispose() {
     _disposed = true;
     transport.close();
@@ -142,14 +151,6 @@ class RegisteredBot {
   /// `null` — шлюз поля не отдал (старая версия): решать по `/liza/bots/menu`.
   bool? get hasMenu =>
       data['has_menu'] is bool ? data['has_menu'] as bool : null;
-
-  /// Только подсказка при приглашении: ни один флаг не назначает Matrix PL.
-  bool requestsAdministratorRights({required bool isChannel}) {
-    final defaults = data['default_administrator_rights'];
-    if (defaults is! Map) return false;
-    final rights = defaults[isChannel ? 'channel' : 'group'];
-    return rights is Map && rights.values.any((value) => value == true);
-  }
 
   static RegisteredBot? parse(Map<String, dynamic> data) {
     final mxid = data['mxid'];

@@ -242,6 +242,14 @@ Future<void> _writeWithRetry(String value) async {
   }
 }
 
+/// Засчитывается не больше одного «запуска с null» за процесс: экран повтора
+/// (LABA-3005) перезапускает старт внутри процесса, и без этого за полчаса
+/// повторов пароль базы был бы пересоздан, а E2EE-ключи потеряны.
+bool _lockedBootCounted = false;
+
+@visibleForTesting
+void resetLockedBootCountedForTest() => _lockedBootCounted = false;
+
 /// Persist and return the consecutive count of launches where the Keychain
 /// returned null while a DB existed. Stored in SharedPreferences (a plist,
 /// not the Keychain) so it stays readable even when the Keychain does not.
@@ -249,6 +257,8 @@ Future<int> _incrementKeychainLockedBootCount() async {
   try {
     final prefs = await SharedPreferences.getInstance();
     final current = prefs.getInt(_keychainLockedBootCountKey) ?? 0;
+    if (_lockedBootCounted) return current < 1 ? 1 : current;
+    _lockedBootCounted = true;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final next = nextLaunchCount(
       current: current,

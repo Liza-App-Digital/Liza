@@ -40,6 +40,8 @@ from synapse.rest.client import (
     initial_sync,
     keys,
     knock,
+    liza_history_import,
+    liza_scheduled_messages,
     login,
     login_token_request,
     logout,
@@ -112,6 +114,8 @@ CLIENT_SERVLET_FUNCTIONS: tuple[RegisterServletsFunc, ...] = (
     notifications.register_servlets,
     devices.register_servlets,
     chat_topology.register_servlets,
+    liza_history_import.register_servlets,
+    liza_scheduled_messages.register_servlets,
     thirdparty.register_servlets,
     sendtodevice.register_servlets,
     user_directory.register_servlets,
@@ -151,7 +155,10 @@ class ClientRestResource(JsonResource):
             # This import is here to prevent a circular import failure
             from synapse.rest.client import media
 
-            SERVLET_GROUPS["media"] = (media.register_servlets,)
+            SERVLET_GROUPS["media"] = (
+                media.register_servlets,
+                liza_history_import.register_media_servlets,
+            )
         self.register_servlets(self, hs, servlet_groups)
 
     @staticmethod

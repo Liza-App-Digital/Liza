@@ -14,6 +14,7 @@
 //      [SelectionArea] (выделяем) и несёт настоящий текст события (AC-1/AC-2).
 //   Живое перетаскивание ручек + буфер обмена — ручной девайс-чек (AC-6).
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
@@ -240,5 +241,72 @@ void main() {
       expect(find.byType(MessageContent), findsOneWidget);
       expect(find.textContaining('скопируй эти слова'), findsOneWidget);
     });
+  });
+
+  // ledger:RL-message-popover-material — LABA-3005 (#2006, 88 событий): слой
+  // выделения живёт в PageRouteBuilder на корневом навигаторе, где нет Material.
+  // InkWell ссылки падал при наведении мыши (в release — «Null check», в debug —
+  // «No Material widget found»).
+  testWidgets('ссылка в слое выделения не требует внешнего Material',
+      (tester) async {
+    late final Client c;
+    await tester.runAsync(() async {
+      c = await prepareTestClient(loggedIn: true);
+    });
+    addTearDown(c.dispose);
+
+    final room = buildPeekRoom(c, '!channel:example.invalid');
+    final events = peekEventsToTimeline([
+      MatrixEvent(
+        type: EventTypes.Message,
+        eventId: '\$link',
+        senderId: '@author:example.invalid',
+        originServerTs: DateTime.fromMillisecondsSinceEpoch(1000),
+        content: {
+          'msgtype': 'm.text',
+          'body': 'ссылка',
+          'format': 'org.matrix.custom.html',
+          'formatted_body': '<a href="https://example.invalid">ссылка</a>',
+        },
+      ),
+    ], room);
+    final timeline = buildPeekTimeline(room, events);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('ru'),
+        localizationsDelegates: L10n.localizationsDelegates,
+        supportedLocales: L10n.supportedLocales,
+        // Намеренно БЕЗ Scaffold/Material — как в прод-маршруте поповера.
+        home: Provider<liza_matrix.MatrixState>.value(
+          value: _TestMatrixState(c),
+          child: Center(
+            child: SizedBox(
+              width: 300,
+              child: SelectableTextOverlay(
+                event: timeline.events.first,
+                timeline: timeline,
+                ownMessage: false,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull);
+
+    final ink = find.descendant(
+      of: find.byType(SelectableTextOverlay),
+      matching: find.byType(InkWell),
+    );
+    expect(ink, findsWidgets);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(ink.first));
+    await tester.pump(const Duration(milliseconds: 300));
+    // AC:RL-message-popover-material/1
+    expect(tester.takeException(), isNull);
   });
 }

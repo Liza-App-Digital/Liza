@@ -57,6 +57,19 @@ void main() {
     });
   });
 
+  test('#2358: отказ по заведомо крошечной записи — не сбой, в мониторинг не '
+      'идёт; прочие отказы идут — AC:RL-voice-empty-recording-guard/14', () {
+    bool report(TranscriptionErrorKind kind, int? ms) =>
+        AudioPlayerWidget.reportTranscriptionFailure(kind.name, ms);
+    expect(report(TranscriptionErrorKind.emptyAudio, 100), isFalse);
+    expect(report(TranscriptionErrorKind.emptyAudio, 999), isFalse);
+    // Длинная по таймеру, но пустая на деле — брак рекордера или декодера.
+    expect(report(TranscriptionErrorKind.emptyAudio, 48900), isTrue);
+    expect(report(TranscriptionErrorKind.emptyAudio, 1000), isTrue);
+    expect(report(TranscriptionErrorKind.emptyAudio, null), isTrue);
+    expect(report(TranscriptionErrorKind.server, 100), isTrue);
+  });
+
   testWidgets('тап «Тт» по пустому голосовому → текст «нет звука», а не '
       '«ошибка сервера» — AC:RL-voice-empty-recording-guard/10', (
     tester,

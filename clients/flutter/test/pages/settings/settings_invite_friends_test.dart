@@ -2,10 +2,6 @@
 // AC:RL-settings-invite-friends-action/1 AC:RL-settings-invite-friends-action/2
 // AC:RL-settings-invite-friends-action/4
 //
-// Страж пунктов настроек «Пригласить людей» и «Ваш ID»: l10n-ключи (AC-1, AC-4)
-// и вызов shareInvitePeople а не share(mxid) (AC-2 — source-ассерт).
-// guard.render: source/l10n ассерт (SettingsView требует SettingsController +
-// Matrix + GoRouter; полный рендер — device residual, см. RL).
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -17,16 +13,9 @@ void main() {
     src = File('lib/pages/settings/settings_view.dart').readAsStringSync();
   });
 
-  // AC-1 (переписан 2026-10-19, Надежда В5 18.10: «не пригласить друзей,
-  // заменить на пригласить людей»): пункт использует invitePeople — тот же
-  // ключ, что вкладка «Люди»; старого inviteFriends нет ни в lib/, ни в arb.
-  // AC:RL-settings-invite-friends-action/1
-  test('AC-1: пункт приглашения — invitePeople, inviteFriends удалён', () {
-    expect(
-      src.contains('L10n.of(context).invitePeople'),
-      isTrue,
-      reason: 'пункт должен называться «Пригласить людей» (invitePeople)',
-    );
+  test('AC-1: приглашение доступно из меню, в настройках его нет', () {
+    expect(src, isNot(contains('.invitePeople')));
+    expect(src, isNot(contains('shareInvitePeople')));
     final leftovers = <String>[
       for (final f in Directory('lib').listSync(recursive: true))
         if (f is File &&
@@ -38,31 +27,20 @@ void main() {
     expect(leftovers, isEmpty, reason: 'inviteFriends остался: $leftovers');
   });
 
-  // AC-2: действие — shareInvitePeople, не LizaShare.share(mxid, copyOnly).
-  // Ловит регресс возврата к QR/копирование mxid вместо нативного шеринга.
-  // AC:RL-settings-invite-friends-action/2
-  test(
-    'AC-2: onTap пункта приглашения вызывает shareInvitePeople, '
-    'не share(mxid,…) / LizaShare.share',
-    () {
-      final inviteIdx = src.indexOf('.invitePeople');
-      final shareInviteIdx = src.indexOf('LizaShare.shareInvitePeople');
-      expect(inviteIdx, isNot(-1), reason: 'invitePeople должен быть');
+  test('AC-2: оба меню используют штатное приглашение', () {
+    for (final file in ['chat_list_header', 'client_chooser_button']) {
+      final code = File('lib/pages/chat_list/$file.dart').readAsStringSync();
+      expect(code, contains('.inviteContact'));
       expect(
-        shareInviteIdx,
-        isNot(-1),
-        reason: 'shareInvitePeople должен быть в исходнике',
+        code,
+        contains(
+          file == 'chat_list_header'
+              ? 'LizaShare.shareInvitePeople(context)'
+              : 'LizaShare.shareInviteLink(context)',
+        ),
       );
-      // Оба находятся в одном ListTile-блоке (расстояние < 200 символов).
-      final distance = (shareInviteIdx - inviteIdx).abs();
-      expect(
-        distance,
-        lessThan(200),
-        reason: 'shareInvitePeople должен быть рядом с invitePeople '
-            '(один ListTile), дистанция: $distance',
-      );
-    },
-  );
+    }
+  });
 
   // AC-4 (Надежда, В5 18.10): «не почта, а ваш ID … здесь не собачку, а может
   // быть какой-то человечка». Подпись — settingsYourId, иконка — человечек;

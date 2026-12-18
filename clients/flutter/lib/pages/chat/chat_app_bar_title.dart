@@ -9,6 +9,7 @@ import 'package:liza/pages/chat/chat.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/miniapp_room.dart';
+import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/sync_status_localization.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -36,6 +37,7 @@ class ChatAppBarTitle extends StatelessWidget {
     final displayname = isDeletedBot
         ? L10n.of(context).deletedAccount
         : room.getLocalizedDisplayname(MatrixLocals(L10n.of(context)));
+    final partnerId = room.directChatMatrixID;
     return InkWell(
       hoverColor: Colors.transparent,
       splashColor: Colors.transparent,
@@ -56,11 +58,11 @@ class ChatAppBarTitle extends StatelessWidget {
               isDeleted: isDeletedBot,
               isHexagonal:
                   !isDeletedBot &&
-                  room.directChatMatrixID != null &&
-                  Matrix.of(context).isAiUser(room.directChatMatrixID!),
+                  partnerId != null &&
+                  Matrix.of(context).isAiUser(partnerId),
             ),
           ),
-          const SizedBox(width: 12),
+          SizedBox(width: partnerId == null ? 12 : 6),
           Expanded(
             child: Column(
               crossAxisAlignment: .start,
@@ -77,27 +79,19 @@ class ChatAppBarTitle extends StatelessWidget {
                     final status =
                         room.client.onSyncStatus.value ??
                         const SyncStatusUpdate(SyncStatus.waitingForResponse);
+                    final connecting =
+                        status.status == SyncStatus.error &&
+                        isSyncNetworkError(status);
                     final hide =
                         LizaThemes.isColumnMode(context) ||
                         (room.client.onSync.value != null &&
                             status.status != SyncStatus.error &&
                             room.client.prevBatch != null);
-                    final badge =
-                        room.directChatMatrixID == null || isDeletedBot
-                        ? null
-                        : UserRoleBadge(
-                            userId: room.directChatMatrixID!,
-                            fontSize: 9,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
-                          );
                     return AnimatedSize(
                       duration: LizaThemes.animationDuration,
                       child: hide
                           ? PresenceBuilder(
-                              userId: room.directChatMatrixID,
+                              userId: partnerId,
                               builder: (context, presence) {
                                 final lastActiveTimestamp =
                                     presence?.lastActiveTimestamp;
@@ -120,16 +114,27 @@ class ChatAppBarTitle extends StatelessWidget {
                                         style: style,
                                       )
                                     : null;
-                                if (badge == null && presenceWidget == null) {
+                                final showBadge =
+                                    partnerId != null && !isDeletedBot;
+                                if (!showBadge && presenceWidget == null) {
                                   return const SizedBox.shrink();
                                 }
                                 return Row(
                                   children: [
-                                    if (badge != null) badge,
-                                    if (badge != null && presenceWidget != null)
-                                      const SizedBox(width: 6),
                                     if (presenceWidget != null)
                                       Flexible(child: presenceWidget),
+                                    if (showBadge)
+                                      UserRoleBadge(
+                                        userId: partnerId,
+                                        fontSize: 9,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        margin: EdgeInsetsDirectional.only(
+                                          start: presenceWidget == null ? 0 : 6,
+                                        ),
+                                      ),
                                   ],
                                 );
                               },
@@ -151,10 +156,14 @@ class ChatAppBarTitle extends StatelessWidget {
                                 const SizedBox(width: 4),
                                 Expanded(
                                   child: Text(
-                                    status.calcLocalizedString(context),
+                                    connecting
+                                        ? L10n.of(context).chatListConnecting
+                                        : status.calcLocalizedString(context),
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: status.error != null
+                                      color: connecting
+                                          ? Colors.orange
+                                          : status.error != null
                                           ? Theme.of(context).colorScheme.error
                                           : null,
                                     ),

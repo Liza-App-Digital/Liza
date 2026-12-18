@@ -109,22 +109,43 @@ int? unreadJumpOffsetPx(DividerAlignment? alignment) {
   return offset.isFinite ? offset.round() : null;
 }
 
+/// Почему отсечки нет на экране: строка не нашлась среди смонтированных
+/// (`row_absent` — 07.12 так выглядели ВСЕ промахи: маркер на скрытом
+/// событии) или нашлась, но доводка оставила её за краем.
+String? unreadJumpReason(String outcome, DividerAlignment? alignment) {
+  if (outcome != 'off_screen') return null;
+  return alignment == null ? 'row_absent' : 'out_of_viewport';
+}
+
+/// Чем нашли место чтения: в загруженной ленте, по границе импорта, куском
+/// ленты вокруг места чтения; `fallback` — кусок не загрузился, чат снизу.
+enum UnreadJumpMode { window, import, fragment, fallback }
+
+/// [unread] — видимые чужие сообщения новее отсечки, посчитанные по ленте:
+/// серверный счётчик ([unreadNc], справочно) в заглушённых чатах и чатах
+/// «только упоминания» равен 0 при видимой отсечке и прятал промахи в
+/// `no_unread`. Маркер не нашёлся — локально считать не по чему, берём счётчик.
 void recordUnreadJump({
   required bool markerFound,
   required DividerAlignment? alignment,
   required int unread,
+  int? unreadNc,
+  UnreadJumpMode? mode,
 }) {
   try {
     final offset = markerFound ? unreadJumpOffsetPx(alignment) : null;
-    Journey.record(
-      'unread_jump',
-      unreadJumpOutcome(
-        markerFound: markerFound,
-        alignment: alignment,
-        unread: unread,
-      ),
-      {'unread': unread < 0 ? 0 : unread, 'offset_px': ?offset},
+    final outcome = unreadJumpOutcome(
+      markerFound: markerFound,
+      alignment: alignment,
+      unread: unread,
     );
+    Journey.record('unread_jump', outcome, {
+      'unread': unread < 0 ? 0 : unread,
+      'unread_nc': ?unreadNc,
+      'offset_px': ?offset,
+      'reason': ?unreadJumpReason(outcome, alignment),
+      'mode': ?mode?.name,
+    });
   } catch (_) {}
 }
 

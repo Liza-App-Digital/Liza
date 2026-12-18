@@ -1,9 +1,11 @@
 // ledger:RL-read-marker-ack-consistency
 // ledger:RL-edited-message-read-cursor
+// ledger:RL-read-receipt-unreached-marker
 // ignore_for_file: depend_on_referenced_packages
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +17,7 @@ import 'package:matrix/src/models/timeline_chunk.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/app_badge.dart';
 import 'package:liza/utils/push_contract_session.dart';
 import 'package:liza/config/setting_keys.dart';
@@ -104,9 +107,18 @@ class _ReceiptApi extends FakeMatrixApi {
 class _MatrixState extends liza_matrix.MatrixState {
   _MatrixState(this.testClient);
   Client testClient;
+  late SharedPreferences testStore;
   @override
   Client get client => testClient;
+  @override
+  SharedPreferences get store => testStore;
 }
+
+/// Полоса «Перейти», которую открытие ставит при ненайденном месте чтения.
+({bool fromLink})? openBanner;
+
+/// Открыть чат настоящим `_tryLoadTimeline`, а не готовой лентой.
+bool realOpen = false;
 
 /// Подменены только тяжёлый запуск и экран. setReadMarker и dispose — реальные.
 class _Controller extends ChatController {
@@ -120,11 +132,23 @@ class _Controller extends ChatController {
     timeline = initialTimeline;
     readMarkerEventId = r'$before';
     initializeReadMarkerTracking();
+    if (realOpen) {
+      timeline = null;
+      readMarkerEventId = '';
+      openTimelineForTest();
+      return;
+    }
+    final banner = openBanner;
+    if (banner != null) {
+      showScrollUpBanner(r'$far-away', fromLink: banner.fromLink);
+    }
   }
 
   @override
-  Widget build(BuildContext context) =>
-      SizedBox(height: 300, child: ChatEventList(controller: this));
+  Widget build(BuildContext context) => SizedBox(
+    height: 300,
+    child: timeline == null ? null : ChatEventList(controller: this),
+  );
 
   // История не относится к read-marker контракту; все события fixture уже тут.
   @override
@@ -174,6 +198,43 @@ Event _edit(
   },
 );
 
+Event _reaction(
+  Event target, {
+  required String id,
+  required int ts,
+  String? sender,
+}) => Event(
+  eventId: id,
+  senderId: sender ?? '@carol:example.invalid',
+  originServerTs: DateTime.fromMillisecondsSinceEpoch(ts),
+  type: EventTypes.Reaction,
+  room: target.room,
+  content: {
+    'm.relates_to': {
+      'rel_type': RelationshipTypes.reaction,
+      'event_id': target.eventId,
+      'key': '👍',
+    },
+  },
+);
+
+Event _imported(Room room, String id, int ts) => Event(
+  eventId: id,
+  senderId: '@liza_history_import:example.invalid',
+  originServerTs: DateTime.fromMillisecondsSinceEpoch(ts),
+  type: EventTypes.Message,
+  room: room,
+  content: {
+    'msgtype': 'm.text',
+    'body': 'старое сообщение из импорта',
+    'ru.liza.history_import': {
+      'operation_id': 'op-1',
+      'kind': 'event',
+      'mode': 'timeline',
+    },
+  },
+);
+
 void main() {
   late Client client;
   late _ReceiptApi api;
@@ -191,7 +252,8 @@ void main() {
     client.backgroundSync = false;
     await client.abortSync();
     client.rooms.clear();
-    matrixState = _MatrixState(client);
+    matrixState = _MatrixState(client)
+      ..testStore = await SharedPreferences.getInstance();
     AppBadge.bindPrimary(matrixState, () => client);
     room = Room(
       id: '!ack:example.invalid',
@@ -233,6 +295,8 @@ void main() {
       onUpdate: () => key.currentState?.updateView(),
     );
     badgeCalls = [];
+    openBanner = null;
+    realOpen = false;
     ScreenLockState.reset();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(const MethodChannel('flutter_new_badger'), (
@@ -249,6 +313,7 @@ void main() {
   });
 
   tearDown(() async {
+    ReadReceiptOutbox.instance.reset();
     AppBadge.unbindPrimary(matrixState);
     for (final pending in api.pending) {
       if (!pending.isCompleted) pending.complete(http.Response('{}', 200));
@@ -496,8 +561,8 @@ void main() {
           // AC:RL-edited-message-read-cursor/2
           expect(
             dotHeight(tester),
-            14,
-            reason: 'нет ACK — нет локального прочтения',
+            20,
+            reason: 'до ACK сохраняется счётчик нового сообщения',
           );
           api.answer(0);
           await flush(tester);
@@ -560,7 +625,9 @@ void main() {
     },
   );
 
-  testWidgets('edited cursor SDK update waits for actual new frame', (
+  // AC-4 RL-edited-message-read-cursor снят 08.12: правка над дочитанной
+  // строкой — невидимый хвост, кадр с новой версией ей не нужен.
+  testWidgets('edited cursor SDK update is covered as invisible tail', (
     tester,
   ) async {
     await mount(tester);
@@ -587,11 +654,11 @@ void main() {
       ),
     );
     expect(original.getDisplayEvent(timeline).eventId, edit.eventId);
-    // AC:RL-edited-message-read-cursor/4
+    // AC:RL-read-receipt-invisible-tail/1
     expect(
       api.requests.where((r) => r['m.read.private'] == edit.eventId),
-      isEmpty,
-      reason: 'SDK update/build intent ещё не означает отрисованный edit',
+      isNotEmpty,
+      reason: 'строка дочитана, правка — невидимый хвост',
     );
     for (var i = 0; i < api.pending.length; i++) {
       if (!api.pending[i].isCompleted) api.answer(i);
@@ -610,6 +677,24 @@ void main() {
     await finishRequests(tester);
   });
 
+  // Невидимый хвост над дочитанной строкой (RL-read-receipt-invisible-tail):
+  // такие правки покрываются квитанцией без доказательства версии.
+  const tailCovers = {
+    'sender',
+    'room',
+    'type',
+    'state-empty',
+    'state-nonempty',
+    'new-content-missing',
+    'new-content-malformed',
+    'new-content-encrypted',
+    'redacted',
+    'edit-of-edit',
+    'inverted-ts',
+    'equal-original-ts',
+    'ambiguous-edit-ts',
+    'intervening-message',
+  };
   for (final invalid in [
     'sender',
     'room',
@@ -745,6 +830,19 @@ void main() {
       }
       key.currentState!.setReadMarker();
       await flush(tester);
+      if (tailCovers.contains(invalid)) {
+        // С 08.12 невидимая правка над дочитанной строкой — хвост: квитанция
+        // покрывает её как «всё новее строки невидимо», не как показанную
+        // версию. До ACK прочтение не засчитано.
+        // AC:RL-read-receipt-invisible-tail/1
+        expect(api.requests.last['m.fully_read'], edit.eventId);
+        expect(room.notificationCount, 2);
+        await finishRequests(tester);
+        return;
+      }
+      // Видимое сообщение новее строки (old-original, intervening-thread)
+      // хвост не пропускает.
+      // AC:RL-read-receipt-invisible-tail/3
       // AC:RL-edited-message-read-cursor/5
       expect(
         api.requests.map((r) => r['m.read.private']),
@@ -930,7 +1028,14 @@ void main() {
     await tester.pump(const Duration(seconds: 30));
     await flush(tester);
     // AC:RL-edited-message-read-cursor/2
-    expect(dotHeight(tester), 14);
+    expect(dotHeight(tester), 20);
+    expect(
+      find.descendant(
+        of: find.byType(UnreadBubble).first,
+        matching: find.text('1+'),
+      ),
+      findsOneWidget,
+    );
     expect(api.requests, hasLength(1));
     await tester.pump(const Duration(seconds: 1));
     await flush(tester);
@@ -980,6 +1085,8 @@ void main() {
         key.currentState!.setReadMarker();
         await flush(tester);
         // AC:RL-edited-message-read-cursor/8
+        // Низ строки ниже viewport — частичное чтение, хвоста нет.
+        // AC:RL-read-receipt-invisible-tail/4
         expect(
           api.requests.where((r) => r['m.read.private'] == edit.eventId),
           isEmpty,
@@ -1460,6 +1567,78 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  // Лена/«Laba RIL» 07.12: полная квитанция упала по сети, пользователь уже
+  // вышел из чата — таймер повтора умер вместе с экраном, точка висела ~2 ч.
+  for (final when in ['retry-pending', 'in-flight']) {
+    testWidgets('transient failure after leaving chat is resent on next sync '
+        '($when)', (tester) async {
+      await mount(tester);
+      key.currentState!.setReadMarker();
+      await flush(tester);
+      expect(api.requests, hasLength(1));
+      final sent = api.requests.single['m.read.private'];
+      if (when == 'retry-pending') {
+        api.answer(0, status: 503);
+        await flush(tester);
+        await tester.pumpWidget(const SizedBox.shrink());
+      } else {
+        await tester.pumpWidget(const SizedBox.shrink());
+        api.answer(0, status: 503);
+        await flush(tester);
+      }
+      // AC:RL-read-marker-ack-consistency/14
+      expect(ReadReceiptOutbox.instance.pendingCount(client), 1);
+      expect(api.requests, hasLength(1), reason: 'без sync не шлём вслепую');
+      client.onSync.add(SyncUpdate(nextBatch: 'after-network'));
+      await flush(tester);
+      // AC:RL-read-marker-ack-consistency/14
+      expect(api.requests, hasLength(2));
+      expect(api.requests.last['m.read.private'], sent);
+      expect(api.requests.last['m.fully_read'], sent);
+      api.answer(1);
+      await flush(tester);
+      expect(ReadReceiptOutbox.instance.pendingCount(client), 0);
+      client.onSync.add(SyncUpdate(nextBatch: 'later'));
+      await flush(tester);
+      expect(api.requests, hasLength(2), reason: 'досланная не повторяется');
+    });
+  }
+
+  testWidgets('network failure, skipped retry, then leaving still resends', (
+    tester,
+  ) async {
+    await mount(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    api.answer(0, status: 503);
+    await flush(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 20));
+    await flush(tester);
+    expect(api.requests, hasLength(1), reason: 'в фоне повтор пропущен');
+    // В paused тестовый биндинг не строит кадры — уходим уже из активного.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpWidget(const SizedBox.shrink());
+    // AC:RL-read-marker-ack-consistency/14
+    expect(ReadReceiptOutbox.instance.pendingCount(client), 1);
+  });
+
+  testWidgets('permanent failure after leaving chat is not resent', (
+    tester,
+  ) async {
+    await mount(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    api.answer(0, status: 403);
+    await flush(tester);
+    // AC:RL-read-marker-ack-consistency/14
+    expect(ReadReceiptOutbox.instance.pendingCount(client), 0);
+    client.onSync.add(SyncUpdate(nextBatch: 'after'));
+    await flush(tester);
+    expect(api.requests, hasLength(1));
+  });
+
   testWidgets('bounded retries survive repeated ordinary updateView calls', (
     tester,
   ) async {
@@ -1580,6 +1759,165 @@ void main() {
     api.answer(2);
     await flush(tester);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  // ledger:RL-read-receipt-invisible-tail
+  // Эталон UNREAD-DOT 07.12: квитанция уходила на строку, а lastEvent был
+  // невидимым хвостом (правка после чужой реакции, импорт) — точка не гасла.
+  for (final tail in [
+    'reaction-then-edit',
+    'edit-then-own-reaction',
+    'reaction',
+    'edit-of-older-row',
+    'import',
+  ]) {
+    testWidgets('full read covers invisible tail: $tail', (tester) async {
+      final a = timeline.events.first;
+      final before = timeline.events[1];
+      late String expected;
+      Future<void> store(List<Event> events) => tester.runAsync(() async {
+        for (final event in events) {
+          await client.database.storeEventUpdate(
+            room.id,
+            event,
+            EventUpdateType.timeline,
+            client,
+          );
+        }
+      });
+      final added = <Event>[];
+      switch (tail) {
+        case 'reaction-then-edit':
+          final edit = _edit(a);
+          added.addAll([_reaction(a, id: r'$carol-like', ts: 2500), edit]);
+          room.lastEvent = edit;
+          expected = edit.eventId;
+        case 'edit-then-own-reaction':
+          final edit = _edit(a);
+          final own = _reaction(
+            a,
+            id: r'$own-like',
+            ts: 3500,
+            sender: client.userID,
+          );
+          added.addAll([edit, own]);
+          room.lastEvent = edit;
+          expected = own.eventId;
+        case 'reaction':
+          final like = _reaction(a, id: r'$carol-like', ts: 2500);
+          added.add(like);
+          expected = like.eventId;
+        case 'edit-of-older-row':
+          final edit = _edit(before, id: r'$edit-before');
+          added.add(edit);
+          expected = edit.eventId;
+        case 'import':
+          final imported = _imported(room, r'$imported', 3000);
+          added.add(imported);
+          room.lastEvent = imported;
+          expected = imported.eventId;
+      }
+      await store([...timeline.events.reversed, ...added]);
+      for (final event in added) {
+        timeline.events.insert(0, event);
+        if (event.relationshipType != null) timeline.addAggregatedEvent(event);
+      }
+      await mount(tester);
+      key.currentState!.setReadMarker();
+      await flush(tester);
+      // AC:RL-read-receipt-invisible-tail/1
+      expect(
+        api.requests.last['m.fully_read'],
+        expected,
+        reason: 'низ ленты дочитан, всё новее строки $a невидимо',
+      );
+      expect(api.requests.last['m.read.private'], expected);
+      api.answer(api.requests.length - 1);
+      await flush(tester);
+      if (tail == 'import') {
+        // AC:RL-read-receipt-invisible-tail/7
+        expect(room.notificationCount, 0, reason: 'импорт-хвост подтверждён');
+      }
+      // Хвост новее lastEvent локально не подтверждается (ConfirmedReadState
+      // требует raw == preview) — точку гасит sync со своей квитанцией.
+      await echoRead(tester, expected);
+      expect(room.hasUnseenMessages, isFalse);
+      final sent = api.requests.length;
+      await tester.pumpWidget(const SizedBox.shrink());
+      key = GlobalKey<ChatController>();
+      await mount(tester);
+      await flush(tester);
+      expect(dotHeight(tester), 0, reason: 'точка в списке погасла');
+      expect(api.requests, hasLength(sent), reason: 'повторный вход молчит');
+      await finishRequests(tester);
+    });
+  }
+
+  testWidgets('thread event above row keeps receipt on the row', (
+    tester,
+  ) async {
+    final a = timeline.events.first;
+    timeline.events.insert(
+      0,
+      Event(
+        eventId: r'$thread-reply',
+        senderId: '@bob:example.invalid',
+        originServerTs: DateTime.fromMillisecondsSinceEpoch(2500),
+        type: EventTypes.Message,
+        room: room,
+        content: {
+          'msgtype': 'm.text',
+          'body': 'thread reply',
+          'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+        },
+      ),
+    );
+    timeline.events.insert(0, _reaction(a, id: r'$carol-like', ts: 3000));
+    await mount(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    // AC:RL-read-receipt-invisible-tail/2
+    expect(api.requests.single['m.fully_read'], r'$a');
+    await finishRequests(tester);
+  });
+
+  testWidgets('reaction after covered last event sends nothing', (
+    tester,
+  ) async {
+    final a = timeline.events.first;
+    await echoRead(tester, a.eventId);
+    expect(room.hasUnseenMessages, isFalse);
+    timeline.events.insert(0, _reaction(a, id: r'$carol-like', ts: 3000));
+    await mount(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    // AC:RL-read-receipt-invisible-tail/5
+    expect(api.requests, isEmpty);
+    await finishRequests(tester);
+  });
+
+  testWidgets('permanent failure on tail falls back to the row', (
+    tester,
+  ) async {
+    final a = timeline.events.first;
+    timeline.events.insert(0, _reaction(a, id: r'$carol-like', ts: 3000));
+    await mount(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    expect(api.requests.single['m.fully_read'], r'$carol-like');
+    api.pending.single.complete(
+      http.Response(
+        '{"errcode":"M_NOT_FOUND","error":"unknown event"}',
+        404,
+        headers: {'content-type': 'application/json'},
+      ),
+    );
+    await flush(tester);
+    key.currentState!.setReadMarker();
+    await flush(tester);
+    // AC:RL-read-receipt-invisible-tail/6
+    expect(api.requests.last['m.fully_read'], r'$a');
+    await finishRequests(tester);
   });
 
   testWidgets('raw thread tail never becomes main timeline receipt target', (
@@ -2379,5 +2717,131 @@ void main() {
     expect(room.notificationCount, 3);
     expect(key.currentState!.readMarkerEventId, r'$before');
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  // ledger:RL-read-receipt-unreached-marker
+  group('полоса «Перейти к последнему прочитанному»', () {
+    testWidgets('счётчик 0, человек внизу — одна квитанция без касаний', (
+      tester,
+    ) async {
+      openBanner = (fromLink: false);
+      room.notificationCount = 0;
+      room.highlightCount = 0;
+      await mount(tester);
+      // Тот же вызов, что делает открытие чата.
+      key.currentState!.setReadMarker(force: true);
+      await flush(tester);
+
+      // AC:RL-read-receipt-unreached-marker/1
+      expect(api.requests, hasLength(1));
+      expect(api.requests.single['m.fully_read'], r'$a');
+      expect(key.currentState!.scrollUpBannerEventId, r'$far-away');
+
+      // AC:RL-read-receipt-unreached-marker/5
+      key.currentState!.discardScrollUpBannerEventId();
+      api.answer(0);
+      await flush(tester);
+      expect(key.currentState!.scrollUpBannerEventId, isNull);
+      expect(api.requests, hasLength(1));
+      await finishRequests(tester);
+    });
+
+    testWidgets('при открытии был счётчик, человек внизу — одна квитанция на '
+        'хвост без касаний, полоса остаётся', (tester) async {
+      // Лена, «Laba RILA», 17.12: счётчик 7 → 50, место чтения вне ленты.
+      openBanner = (fromLink: false);
+      await mount(tester);
+      key.currentState!.setReadMarker(force: true);
+      await flush(tester);
+
+      // AC:RL-read-receipt-unreached-marker/2
+      expect(api.requests, hasLength(1));
+      expect(api.requests.single['m.fully_read'], r'$a');
+      expect(key.currentState!.scrollUpBannerEventId, r'$far-away');
+      await finishRequests(tester);
+    });
+
+    testWidgets('цель пришла из ссылки — квитанции нет до крестика', (
+      tester,
+    ) async {
+      openBanner = (fromLink: true);
+      await mount(tester);
+      room.notificationCount = 0;
+      room.highlightCount = 0;
+      key.currentState!.setReadMarker(force: true);
+      await flush(tester);
+      // AC:RL-read-receipt-unreached-marker/4
+      expect(api.requests, isEmpty);
+
+      // AC:RL-read-receipt-unreached-marker/5
+      key.currentState!.discardScrollUpBannerEventId();
+      key.currentState!.setReadMarker();
+      await flush(tester);
+      expect(api.requests, hasLength(1));
+      await finishRequests(tester);
+    });
+
+    testWidgets('лента прокручена вверх — квитанции нет', (tester) async {
+      for (var i = 0; i < 40; i++) {
+        timeline.events.add(_message(room, '\$old-$i', 900 - i));
+      }
+      openBanner = (fromLink: false);
+      await mount(tester);
+      final controller = key.currentState!;
+      controller.scrollController.jumpTo(400);
+      await tester.pumpAndSettle();
+      // Запрещает только геометрия.
+      controller.showScrollUpBanner(r'$far-away', fromLink: false);
+      controller.setReadMarker(force: true);
+      await flush(tester);
+
+      // AC:RL-read-receipt-unreached-marker/3
+      expect(api.requests, isEmpty);
+      await finishRequests(tester);
+    });
+
+    // 0 — Даниэль, «Алерты (prod)», 14.12; 50 — Лена, «Laba RILA», 17.12.
+    for (final unread in [0, 50]) {
+      testWidgets('настоящее открытие, счётчик $unread: место чтения не '
+          'загрузилось — квитанция уходит сама', (tester) async {
+        room.notificationCount = unread;
+        room.highlightCount = 0;
+        room.roomAccountData['m.fully_read'] = BasicEvent(
+          type: 'm.fully_read',
+          content: {'event_id': r'$far-away'},
+        );
+        await tester.runAsync(() async {
+          for (final event in timeline.events.reversed) {
+            await client.database.storeEventUpdate(
+              room.id,
+              event,
+              EventUpdateType.timeline,
+              client,
+            );
+          }
+        });
+        matrixState.testStore = (await tester.runAsync(
+          SharedPreferences.getInstance,
+        ))!;
+        realOpen = true;
+        await mount(tester);
+        for (var i = 0; i < 6; i++) {
+          await flush(tester);
+        }
+
+        expect(key.currentState!.scrollUpBannerEventId, r'$far-away');
+        // AC:RL-read-receipt-unreached-marker/7
+        expect(api.requests, hasLength(1));
+        expect(api.requests.single['m.fully_read'], r'$a');
+        await finishRequests(tester);
+      });
+    }
+
+    test('датчик и правки смотрят на тот же гейт, что и квитанция', () {
+      final chat = File('lib/pages/chat/chat.dart').readAsStringSync();
+      // AC:RL-read-receipt-unreached-marker/6
+      expect(chat, contains('banner: _bannerBlocksRead'));
+      expect('_bannerBlocksRead'.allMatches(chat), hasLength(4));
+    });
   });
 }

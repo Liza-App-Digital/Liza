@@ -5,10 +5,12 @@
 // Кейсы ∀ сущность ∈ {группа, канал, подпространство, компания}.
 //
 // Red-proof: вернуть `maxLevel: user.room.ownPowerLevel` в меню → AC-5
-// (админ видит «Администратор») краснеет; убрать пункт transferOwnership → AC-6.
+// (админ может назначить администратора) краснеет; убрать пункт transferOwnership → AC-6.
 // ignore_for_file: depend_on_referenced_packages
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 import 'package:provider/provider.dart';
@@ -227,21 +229,58 @@ void main() {
     await closeAll(tester);
   });
 
+  // AC:RL-chat-audit-december/12
+  testWidgets('Удержание и правая кнопка открывают одно меню участника', (
+    tester,
+  ) async {
+    final room = makeRoom(Entity.group, {owner: 100, me: 100, mod: 50});
+    await tester.pumpWidget(
+      _wrap(
+        ParticipantListItem(User(mod, membership: 'join', room: room)),
+        client,
+        store,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final tile = find.byType(ListTile);
+    await tester.longPress(tile);
+    await tester.pumpAndSettle();
+    List<String?> labels() => tester
+        .widgetList<Text>(find.byType(Text))
+        .map((text) => text.data)
+        .toList();
+    final held = labels();
+    expect(held, contains('Права в чате'));
+    expect(held, contains('Передать владение'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Права в чате'), findsNothing);
+    final mouse = await tester.startGesture(
+      tester.getCenter(tile),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryButton,
+    );
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(labels(), held);
+    await closeAll(tester);
+  });
+
   // Проводка меню → выбор роли: maxLevel меню = assignableRoleMaxLevel.
   for (final (own, expectAdmin) in const [(99, false), (100, true)]) {
     testWidgets('AC:RL-room-owner-transfer/5 меню «Права» (PL $own) → '
-        '«Администратор» ${expectAdmin ? "есть" : "нет"}', (tester) async {
+        '«Администратор» ${expectAdmin ? "доступен" : "недоступен"}', (
+      tester,
+    ) async {
       final room = makeRoom(Entity.group, {owner: 100, me: own, mod: 50});
       await openMenu(tester, User(mod, membership: 'join', room: room));
       await tester.tap(find.text('Права в чате'));
       await tester.pumpAndSettle();
-      expect(
-        find.descendant(
-          of: find.byType(Dialog),
-          matching: find.text('Администратор'),
-        ),
-        expectAdmin ? findsOneWidget : findsNothing,
+      final tile = tester.widget<ListTile>(
+        find.widgetWithText(ListTile, 'Администратор'),
       );
+      expect(tile.enabled, expectAdmin);
+      expect(tile.onTap != null, expectAdmin);
       // Выбор не делаем: setPower ушёл бы в сеть. Дерево снимает closeAll.
       await closeAll(tester);
     });
@@ -273,24 +312,458 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
-      final labels = [
-        for (final l in ['Администратор', 'Модератор', 'Пользователь'])
-          if (find.text(l).evaluate().isNotEmpty) l,
-      ];
+      // AC:RL-chat-audit-december/10
+      final tiles = tester.widgetList<ListTile>(find.byType(ListTile)).toList();
+      String label(ListTile t) => (t.title! as Text).data!;
+      // AC:RL-chat-refinements/10a
+      expect(tiles.map(label), ['Администратор', 'Модератор', 'Пользователь']);
+      expect(find.text('Владелец'), findsNothing);
+      expect(
+        find.byIcon(Icons.lock_outline),
+        own == 100 ? findsNothing : findsOneWidget,
+      );
+      final active = tiles.singleWhere((t) => t.selected);
+      expect(label(active), current == 50 ? 'Модератор' : 'Пользователь');
+      expect(active.onTap, isNull);
+      expect(find.text('Текущая роль'), findsOneWidget);
+      final labels = tiles.where((t) => t.enabled).map(label).toList();
       if (labels.contains('Администратор')) {
         await tester.tap(find.text('Администратор'));
+        await tester.pumpAndSettle();
+        expect(picked, isNull);
+        await tester.tap(find.text('Сохранить'));
         await tester.pumpAndSettle();
         expect(picked, adminPowerLevel, reason: '«Администратор» = 99');
       } else {
         await tester.tap(find.text(labels.first));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Сохранить'));
         await tester.pumpAndSettle();
       }
       expect(find.byType(Dialog), findsNothing);
       return labels;
     }
 
-    // Текущий уровень цели в списке не показывается: цель-пользователь (0)
-    // и цель-модератор (50) — оба кейса.
+    // AC:RL-chat-audit-december/11
+    testWidgets('Отмена, Escape, крестик и клик снаружи возвращают null', (
+      tester,
+    ) async {
+      final results = <int?>[];
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () async => results.add(
+                await showPermissionChooser(context, currentLevel: 50),
+              ),
+              child: const Text('open'),
+            ),
+          ),
+          client,
+          store,
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final close in [
+        () => tester.tap(find.text('Отмена')),
+        () => tester.sendKeyEvent(LogicalKeyboardKey.escape),
+        () => tester.tap(find.byIcon(Icons.close)),
+        () => tester.tapAt(const Offset(2, 2)),
+        () => tester.binding.handlePopRoute(),
+      ]) {
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(RegExp('esc', caseSensitive: false)),
+          findsNothing,
+        );
+        expect(
+          tester
+              .widget<ListTile>(find.widgetWithText(ListTile, 'Модератор'))
+              .selected,
+          isTrue,
+        );
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Сохранить'),
+              )
+              .onPressed,
+          isNull,
+        );
+        await tester.tap(find.text('Пользователь'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Сохранить'),
+              )
+              .onPressed,
+          isNotNull,
+        );
+        await close();
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsNothing);
+      }
+      expect(results, [null, null, null, null, null]);
+    });
+
+    testWidgets(
+      'До сохранения роль прежняя, ошибка допускает повтор, двойной клик пишет один раз',
+      (tester) async {
+        final results = <int?>[];
+        final writes = <int>[];
+        await tester.pumpWidget(
+          _wrap(
+            Builder(
+              builder: (context) => TextButton(
+                onPressed: () async => results.add(
+                  await showPermissionChooser(
+                    context,
+                    currentLevel: 0,
+                    powerLevels: const {
+                      'invite': 70,
+                      'kick': 50,
+                      'state_default': 99,
+                      'ban': 99,
+                      'redact': 99,
+                      'events': {EventTypes.RoomTopic: 20},
+                    },
+                    onSave: (power) async {
+                      writes.add(power);
+                      await Future<void>.delayed(
+                        const Duration(milliseconds: 200),
+                      );
+                      if (writes.length == 1) {
+                        return Future<void>.error('Отказ сервера');
+                      }
+                    },
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+            client,
+            store,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Модератор'));
+        await tester.pumpAndSettle();
+        expect(find.text('Появятся права'), findsNothing);
+        expect(find.textContaining('Изменить описание чата'), findsNothing);
+        await tester.tap(find.byTooltip('Права роли «Модератор»'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Появятся права'), findsOneWidget);
+        expect(find.textContaining('Изменить описание чата'), findsOneWidget);
+        expect(find.textContaining('Приглашать'), findsNothing);
+        await tester.tap(find.byTooltip('Назад'));
+        await tester.pumpAndSettle();
+        expect(writes, isEmpty);
+        final save = find.text('Сохранить');
+        await tester.tap(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+        expect(writes, [50]);
+        expect(results, isEmpty);
+        expect(find.text('Текущая роль'), findsOneWidget);
+        expect(find.textContaining('Отказ сервера'), findsOneWidget);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+        expect(results, [50]);
+        expect(writes, [50, 50]);
+      },
+    );
+
+    // AC:RL-chat-refinements/10b
+    testWidgets('Справка растёт по высоте и сохраняет выбор и размер списка', (
+      tester,
+    ) async {
+      const tall = Size(340, 840);
+      await tester.binding.setSurfaceSize(tall);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final writes = <int>[];
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showPermissionChooser(
+                context,
+                powerLevels: const {
+                  'events': {EventTypes.HistoryVisibility: 100},
+                },
+                onSave: (level) async => writes.add(level),
+              ),
+              child: const Text('выбрать'),
+            ),
+          ),
+          client,
+          store,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('выбрать'));
+      await tester.pumpAndSettle();
+      final save = find.widgetWithText(FilledButton, 'Сохранить');
+      final dialog = find
+          .descendant(of: find.byType(Dialog), matching: find.byType(Material))
+          .first;
+      final box = tester.getRect(dialog);
+      final button = tester.getRect(save);
+      // AC:RL-chat-refinements/10c
+      expect(find.text('Владелец'), findsNothing);
+      expect(find.textContaining('Доступно сейчас'), findsNothing);
+      expect(find.byIcon(Icons.chevron_right), findsNothing);
+      expect(find.byIcon(Icons.info_outline), findsNWidgets(3));
+      expect(find.byTooltip('Права роли «Владелец»'), findsNothing);
+      await tester.tap(find.byTooltip('Права роли «Пользователь»'));
+      await tester.pumpAndSettle();
+      expect(find.text('Отправить сообщения'), findsOneWidget);
+      expect(find.text('Закреплять сообщения'), findsNothing);
+      expect(find.textContaining('Доступно сейчас'), findsOneWidget);
+      final help = find.ancestor(
+        of: find.text('Отправить сообщения'),
+        matching: find.byType(Scrollbar),
+      );
+      expect(
+        tester.widget<Scrollbar>(help).controller!.position.maxScrollExtent,
+        0,
+      );
+      expect(tester.getRect(dialog), box);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      for (final role in ['Администратор', 'Пользователь', 'Модератор']) {
+        await tester.tap(find.text(role));
+        await tester.pumpAndSettle();
+        expect(tester.getRect(dialog), box);
+        expect(tester.getRect(save), button);
+        expect(find.text('Закреплять сообщения'), findsNothing);
+        expect(find.text('Снять роль может только владелец'), findsNothing);
+        expect(find.textContaining('Появятся права'), findsNothing);
+        expect(find.textContaining('Исчезнут права'), findsNothing);
+        expect(find.textContaining('Доступно сейчас'), findsNothing);
+        expect(find.byIcon(Icons.chevron_right), findsNothing);
+      }
+      await tester.tap(find.byTooltip('Права роли «Администратор»'));
+      await tester.pumpAndSettle();
+      // AC:RL-chat-refinements/10d
+      final expanded = tester.getRect(dialog);
+      expect(expanded.width, box.width);
+      expect(expanded.height, greaterThan(box.height));
+      expect(expanded.center, box.center);
+      expect(find.text('Снять роль может только владелец'), findsOneWidget);
+      expect(find.text('Изменить видимость истории чата'), findsOneWidget);
+      expect(find.text('Закреплять сообщения'), findsOneWidget);
+      final back = tester.getRect(find.byTooltip('Назад'));
+      final heading = tester.getRect(find.text('Администратор').last);
+      expect(heading.left - back.right, greaterThanOrEqualTo(8));
+      final bar = find.ancestor(
+        of: find.text('Закреплять сообщения'),
+        matching: find.byType(Scrollbar),
+      );
+      final scrollbar = tester.widget<Scrollbar>(bar);
+      expect(scrollbar.thumbVisibility, isTrue);
+      final barContext = tester.element(bar);
+      expect(
+        ScrollbarTheme.of(barContext).thumbColor?.resolve({}),
+        Theme.of(barContext).colorScheme.outline,
+      );
+      final controller = scrollbar.controller!;
+      expect(controller.position.maxScrollExtent, 0);
+      // При избытке места окно заканчивается сразу за списком.
+      final last = tester.getRect(find.byKey(const ValueKey('kept')));
+      expect(expanded.bottom - last.bottom, closeTo(20, 0.1));
+      await tester.binding.setSurfaceSize(const Size(340, 360));
+      await tester.pumpAndSettle();
+      final constrained = tester.getRect(dialog);
+      expect(constrained.width, expanded.width);
+      expect(constrained.top, greaterThanOrEqualTo(8));
+      expect(constrained.bottom, lessThanOrEqualTo(352));
+      expect(controller.position.maxScrollExtent, greaterThan(0));
+      expect(controller.offset, 0);
+      final fixedBack = tester.getRect(find.byTooltip('Назад'));
+      await tester.drag(
+        find.text('Снять роль может только владелец'),
+        const Offset(0, -100),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.offset, greaterThan(0));
+      expect(tester.getRect(find.byTooltip('Назад')), fixedBack);
+      await tester.binding.setSurfaceSize(tall);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(dialog), expanded);
+      expect(controller.position.maxScrollExtent, 0);
+      expect(controller.offset, 0);
+      expect(find.text('Сохранить').hitTestable(), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(dialog), box);
+      expect(tester.getRect(save), button);
+      expect(
+        tester
+            .widget<ListTile>(find.widgetWithText(ListTile, 'Модератор'))
+            .selected,
+        isTrue,
+      );
+      expect(writes, isEmpty);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(writes, [moderatorPowerLevel]);
+    });
+
+    // AC:RL-chat-refinements/10e
+    testWidgets('При смене ширины Esc остаётся в диалоге прав', (tester) async {
+      final background = FocusNode();
+      addTearDown(background.dispose);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(const Size(390, 780));
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) => TextButton(
+              focusNode: background,
+              onPressed: () =>
+                  showPermissionChooser(context, powerLevels: const {}),
+              child: const Text('выбрать'),
+            ),
+          ),
+          client,
+          store,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('выбрать'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Права роли «Администратор»'));
+      await tester.pumpAndSettle();
+      // При возврате второй колонки вложенный навигатор запрашивает фокус.
+      await tester.binding.setSurfaceSize(const Size(988, 780));
+      background.requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Назад'), findsNothing);
+      expect(find.text('Сохранить').hitTestable(), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(Dialog), findsNothing);
+    });
+
+    testWidgets('Справка учитывает права канала и предел назначения', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showPermissionChooser(
+                context,
+                isChannel: true,
+                encrypted: true,
+                maxLevel: moderatorPowerLevel,
+                powerLevels: const {
+                  'events': {EventTypes.Encrypted: moderatorPowerLevel},
+                },
+              ),
+              child: const Text('выбрать'),
+            ),
+          ),
+          client,
+          store,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('выбрать'));
+      await tester.pumpAndSettle();
+      expect(find.text('Права в канале'), findsOneWidget);
+      expect(find.byTooltip('Права роли «Администратор»'), findsNothing);
+      expect(find.byIcon(Icons.info_outline), findsNWidgets(2));
+      await tester.tap(find.byTooltip('Права роли «Пользователь»'));
+      await tester.pumpAndSettle();
+      expect(find.text('Публиковать в канале'), findsNothing);
+      await tester.tap(find.byTooltip('Назад'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Права роли «Модератор»'));
+      await tester.pumpAndSettle();
+      expect(find.text('Публиковать в канале'), findsOneWidget);
+      expect(find.text('Исключить из канала'), findsOneWidget);
+      expect(find.text('Исключить из чата'), findsNothing);
+      await tester.tap(find.byTooltip('Назад'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+    });
+
+    // AC:RL-chat-refinements/10 AC:RL-chat-refinements/11
+    for (final (before, threshold, visible) in [
+      (0, 50, true),
+      (50, 50, true),
+      (0, 99, false),
+      (0, 0, false),
+    ]) {
+      testWidgets('Закрепление с порогом $threshold, текущая роль $before', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(340, 580));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final writes = <int>[];
+        await tester.pumpWidget(
+          _wrap(
+            Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showPermissionChooser(
+                  context,
+                  currentLevel: before,
+                  powerLevels: {
+                    'state_default': 99,
+                    'events': {EventTypes.RoomPinnedEvents: threshold},
+                  },
+                  onSave: (power) async => writes.add(power),
+                ),
+                child: const Text('выбрать'),
+              ),
+            ),
+            client,
+            store,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('выбрать'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(before == 0 ? 'Модератор' : 'Пользователь'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Закреплять сообщения'), findsNothing);
+        expect(find.textContaining('Исчезнут права'), findsNothing);
+        expect(find.textContaining('Esc'), findsNothing);
+        expect(find.text('Текущая роль'), findsOneWidget);
+        expect(find.byIcon(Icons.check), findsOneWidget);
+        final role = before == 0 ? 'Модератор' : 'Пользователь';
+        await tester.tap(find.byTooltip('Права роли «$role»'));
+        await tester.pumpAndSettle();
+        final changes = find.byKey(ValueKey(before == 0 ? 'added' : 'removed'));
+        expect(
+          find.descendant(
+            of: changes,
+            matching: find.text('Закреплять сообщения'),
+          ),
+          visible ? findsOneWidget : findsNothing,
+        );
+        if (threshold == 0) {
+          expect(find.text('Закреплять сообщения'), findsOneWidget);
+        }
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text('Сохранить'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(writes, isEmpty);
+        expect(find.byType(AlertDialog), findsNothing);
+      });
+    }
+
     testWidgets('владелец: Администратор + Модератор/Пользователь', (
       tester,
     ) async {

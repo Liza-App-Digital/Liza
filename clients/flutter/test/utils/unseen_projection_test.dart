@@ -362,8 +362,12 @@ void main() {
       matching: find.byType(AnimatedContainer),
     );
     double? height() =>
-        tester.widget<AnimatedContainer>(bubble).constraints?.maxHeight;
-    expect(height(), 14);
+        tester.widget<AnimatedContainer>(bubble).constraints?.minHeight;
+    expect(height(), 20);
+    expect(
+      find.descendant(of: bubble, matching: find.text('1+')),
+      findsOneWidget,
+    );
     await tester.runAsync(() async {
       await UnseenOrderCache.reconcileRoom(room);
       await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -423,7 +427,10 @@ void main() {
           ],
           supportedLocales: L10n.supportedLocales,
           home: Provider<liza.MatrixState>.value(
-            value: _MatrixContext(client),
+            value: _MatrixContext(
+              client,
+              await SharedPreferences.getInstance(),
+            ),
             child: Scaffold(body: ChatListItem(room, onTap: () {})),
           ),
         ),
@@ -438,10 +445,14 @@ void main() {
         matching: find.byType(AnimatedContainer),
       );
       double? height() =>
-          tester.widget<AnimatedContainer>(bubble).constraints?.maxHeight;
+          tester.widget<AnimatedContainer>(bubble).constraints?.minHeight;
       FontWeight? weight() =>
           tester.widget<Text>(find.text('Projection room')).style?.fontWeight;
-      expect(height(), 14);
+      expect(height(), 20);
+      expect(
+        find.descendant(of: bubble, matching: find.text('1+')),
+        findsOneWidget,
+      );
       expect(weight(), FontWeight.w500);
       await tester.runAsync(() async {
         api.response = {
@@ -480,7 +491,7 @@ void main() {
       expect(height(), 0);
       expect(weight(), isNull);
       expect(room.notificationCount, 0);
-      // Настоящее e3 после границы должно вернуть точку и жирность.
+      // Настоящее e3 после границы должно вернуть приглушённый счётчик и жирность.
       await tester.runAsync(() async {
         final e3 = event(r'$e3', 60000);
         api.response = {
@@ -505,7 +516,11 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(height(), 14);
+      expect(height(), 20);
+      expect(
+        find.descendant(of: bubble, matching: find.text('1+')),
+        findsOneWidget,
+      );
       expect(weight(), FontWeight.w500);
       subscription!.dispose();
       await tester.pumpWidget(const SizedBox.shrink());
@@ -999,7 +1014,10 @@ class _ProjectionApi extends FakeMatrixApi {
 
 class _MatrixContext extends liza.MatrixState {
   final Client _client;
-  _MatrixContext(this._client);
+  _MatrixContext(this._client, this._store);
+  final SharedPreferences _store;
+  @override
+  SharedPreferences get store => _store;
   @override
   Client get client => _client;
 }

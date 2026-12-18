@@ -5,6 +5,18 @@ import 'package:web/web.dart' as web;
 @JS('JSON.stringify')
 external JSString _stringify(JSAny? value);
 
+/// Плагин flutter_inappwebview_web присваивает iframe этот id по номеру
+/// представления. Отправляем только ему и только на адрес из каталога.
+void postMiniAppFrameEvent(String viewId, String origin, String event) {
+  final frame = web.document.getElementById('flutter_inappwebview-$viewId');
+  if (frame != null && frame.isA<web.HTMLIFrameElement>()) {
+    (frame as web.HTMLIFrameElement).contentWindow?.postMessage(
+      event.toJS,
+      origin.toJS,
+    );
+  }
+}
+
 /// На Web мини-апп живёт в iframe с чужого домена: `__lizaBridge` туда не
 /// подложить, и SDK страницы шлёт события `window.parent.postMessage(
 /// '{"eventType":…,"eventData":…}')`. Принимаем только сообщения с origin

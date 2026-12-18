@@ -97,9 +97,9 @@ void main() {
     expect(branch, contains('_newestVisibleEventId()'));
     expect(branch, contains('setReadMarker(eventId: visibleEventId)'));
     expect(
-      RegExp(r'setReadMarker\(\)').hasMatch(
-        branch.substring(0, branch.indexOf('_showScrollUpMaterialBanner')),
-      ),
+      RegExp(
+        r'setReadMarker\(\)',
+      ).hasMatch(branch.substring(0, branch.indexOf('showScrollUpBanner('))),
       isFalse,
       reason: 'голый setReadMarker() при неудавшемся позиционировании = full',
     );

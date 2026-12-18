@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -12,6 +13,7 @@ import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_expanded_view.dart';
 import 'package:liza/utils/adaptive_orientation.dart';
+import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/layouts/mini_app_host_scope.dart';
 
@@ -544,6 +546,7 @@ class _MiniAppPanelBody extends StatefulWidget {
 
 class _MiniAppPanelBodyState extends State<_MiniAppPanelBody> {
   final _manager = MiniAppManager.instance;
+  late final StreamSubscription<MiniAppInstance> _uploadRequests;
 
   // Ключи для сохранения состояния WebView каждого miniApp
   final Map<String, GlobalKey> _contentKeys = {};
@@ -558,10 +561,18 @@ class _MiniAppPanelBodyState extends State<_MiniAppPanelBody> {
   void initState() {
     super.initState();
     _manager.addListener(_onManagerChanged);
+    _uploadRequests = _manager.capsuleUploadRequests.listen((app) {
+      if (!mounted || app != _manager.activeApp || !app.sessionCurrent) return;
+      final state = _contentKeys[app.contentKey]?.currentState;
+      if (state is MiniAppWebViewContentState) {
+        unawaited(state.requestCapsuleUpload());
+      }
+    });
   }
 
   @override
   void dispose() {
+    unawaited(_uploadRequests.cancel());
     _manager.removeListener(_onManagerChanged);
     super.dispose();
   }
@@ -676,6 +687,7 @@ class _MiniAppPanelBodyState extends State<_MiniAppPanelBody> {
               ? FluidPageView(
                   key: _keyFor(app),
                   pageKey: app.contentKey,
+                  policy: fluidPagePolicy(app.pageEvent!),
                   loadDocument: () => loadFluidPageDocument(app.pageEvent!),
                 )
               : MiniAppWebViewContent(
@@ -783,6 +795,8 @@ class _MiniAppHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final appName = app?.appName ?? '';
+    final pageEvent = app?.kind == MiniAppKind.html ? app?.pageEvent : null;
+    final pageAuthor = pageEvent != null ? fluidPageAuthor(pageEvent) : null;
     // Свайп вниз закрывает только мобильный лист.
     final draggable = mode == MiniAppLayoutMode.sheet && !wide;
 
@@ -813,15 +827,35 @@ class _MiniAppHeader extends StatelessWidget {
                 children: [
                   const SizedBox(width: 4),
                   Expanded(
-                    child: Text(
-                      appName,
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      textAlign: TextAlign.start,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          appName,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          textAlign: TextAlign.start,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (pageAuthor != null && pageAuthor.isNotEmpty)
+                          Text(
+                            pageAuthor,
+                            key: const ValueKey('fluid-page-author'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.15,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
                     ),
                   ),
                   if (app?.isPageLike == true && mode == MiniAppLayoutMode.side)

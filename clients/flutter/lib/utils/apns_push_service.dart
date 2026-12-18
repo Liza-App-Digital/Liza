@@ -489,15 +489,33 @@ class ApnsPushService {
 
   /// macOS: показан ли системой баннер события (матч по `userInfo["event_id"]`).
   /// Ошибка/недоступный канал — `false`: лишний баннер безопаснее потерянного.
-  Future<bool> isEventDelivered(String eventId) async {
+  Future<bool> isEventDelivered(
+    String eventId, {
+    String? clientName,
+    bool singleAccount = true,
+  }) async {
     try {
       return await _channel.invokeMethod<bool>('isEventDelivered', {
             'eventId': eventId,
+            if (clientName != null) 'clientName': clientName,
+            'singleAccount': singleAccount,
           }) ??
           false;
     } catch (e) {
       Logs().w('[APNs] isEventDelivered failed', e);
       return false;
+    }
+  }
+
+  /// macOS: `NSApp.isActive`. Flutter-`inactive` для этого не годится —
+  /// приложение активно и при фокусе в отдельном окне mini App. Ошибка →
+  /// `true`: тогда локальный баннер показывается без ожидания.
+  Future<bool> isAppActive() async {
+    try {
+      return await _channel.invokeMethod<bool>('isAppActive') ?? true;
+    } catch (e) {
+      Logs().w('[APNs] isAppActive failed', e);
+      return true;
     }
   }
 

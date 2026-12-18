@@ -145,7 +145,7 @@ class ThumbnailResource(RestServlet):
     ) -> None:
         # Validate the server name, raising if invalid
         parse_and_validate_server_name(server_name)
-        await self.auth.get_user_by_req(request, allow_guest=True)
+        requester = await self.auth.get_user_by_req(request, allow_guest=True)
 
         set_cors_headers(request)
         set_corp_headers(request)
@@ -170,6 +170,7 @@ class ThumbnailResource(RestServlet):
                     m_type,
                     max_timeout_ms,
                     False,
+                    requester_user_id=requester.user.to_string(),
                 )
             else:
                 await self.thumbnailer.respond_local_thumbnail(
@@ -181,6 +182,7 @@ class ThumbnailResource(RestServlet):
                     m_type,
                     max_timeout_ms,
                     False,
+                    requester_user_id=requester.user.to_string(),
                 )
             self.media_repo.mark_recently_accessed(None, media_id)
         else:
@@ -295,6 +297,7 @@ class DownloadResource(RestServlet):
                 file_name,
                 max_timeout_ms,
                 bypass_quarantine=bypass_quarantine,
+                requester_user_id=requester.user.to_string(),
             )
         else:
             ip_address = request.getClientAddress().host

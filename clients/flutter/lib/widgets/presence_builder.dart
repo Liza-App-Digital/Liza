@@ -39,7 +39,12 @@ class _PresenceBuilderState extends State<PresenceBuilder> {
     final client = widget.client ?? Matrix.of(context).client;
     final userId = widget.userId;
     if (userId != null) {
-      client.fetchCurrentPresence(userId).then(_updatePresence);
+      // Ошибку (закрытая БД при разборе экрана, сеть) глотаем: присутствие —
+      // украшение, а необработанное async-исключение валило соседние тесты
+      // («database_closed» после завершения теста, флейк search_users_carousel).
+      client
+          .fetchCurrentPresence(userId)
+          .then(_updatePresence, onError: (_) {});
       _sub = client.onPresenceChanged.stream
           .where((presence) => presence.userid == userId)
           .listen(_updatePresence);

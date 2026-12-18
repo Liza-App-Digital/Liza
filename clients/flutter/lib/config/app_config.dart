@@ -104,6 +104,13 @@ abstract class AppConfig {
   static const String _authProxyDev = 'auth.dev.tech.liza.ru';
   static String get authProxyBaseUrl => isDev ? _authProxyDev : _authProxyProd;
 
+  /// Хост auth-proxy для КОНКРЕТНОГО homeserver аккаунта: локальный стенд
+  /// отвечает на `liza.local` (Traefik `deploy/local/traefik`), остальные — по
+  /// режиму сборки. Как `lizaBotApiBaseForHomeserver`: в одном приложении
+  /// рядом живут локальный и прод аккаунт.
+  static String authProxyHostForHomeserver(String? host) =>
+      isLocalHost(host) ? 'liza.local' : authProxyBaseUrl;
+
   /// База Liza Bot API (BotFather). Панель BotFather в композере ходит
   /// на `{base}/liza/mybots` (список ботов и mini App владельца). Эмулятор один
   /// (prod-хост); локально — проброшенный порт контейнера liza-bot-api-local.

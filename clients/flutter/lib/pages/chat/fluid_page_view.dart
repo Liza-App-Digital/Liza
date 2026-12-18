@@ -2,36 +2,42 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:matrix/matrix.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/fluid_page_web_frame.dart';
 import 'package:liza/utils/fluid_page.dart';
 
 /// Документ страницы из события: скачать (в E2EE — расшифровать), сверить
-/// sha256 и размер, обернуть в CSP.
+/// sha256 и размер; для v1 (`static`) обернуть в строгий CSP, для v2 (`browser`)
+/// вернуть исходный проверенный HTML без урезания скриптов и форм.
 Future<String> loadFluidPageDocument(Event event) async =>
-    fluidPageDocument(await loadFluidPageHtml(event));
+    fluidPageDocumentForEvent(event, await loadFluidPageHtml(event));
 
-/// Статичная HTML-страница — ответ ИИ-бота («жидкий интерфейс»).
+/// HTML-страница — ответ бота или навыка («жидкий интерфейс» v1 / v2).
 ///
-/// Намеренно НЕ часть mini App: нет JS-мостов, нет initData, нет сети.
-/// Документ (уже с CSP) отдаёт [loadDocument]: в панели — прямо из события,
-/// в отдельном окне ОС — запросом к главному окну (у окна нет Matrix-клиента).
-/// JavaScript в WebView выключен, любая навигация отменяется.
+/// Намеренно НЕ получает JS-мостов Лизы (`window.Liza`, widget-шимов,
+/// `initData`) и изолирована от хранилища и сессии приложения.
+/// - `FluidPagePolicy.static` (v1): JS выключен, любая внешняя навигация отменена.
+/// - `FluidPagePolicy.browser` (v2): полная браузерная свобода (JS, формы, медиа,
+///   внешние HTTPS-ресурсы) в изолированном WebView / непрозрачном iframe;
+///   внешние переходы верхнего уровня уходят в системный браузер.
 class FluidPageView extends StatefulWidget {
   /// Какая страница показана. Сменился — документ грузится заново, а ответ на
   /// прежний запрос отбрасывается (окно ОС одно, в него приходит следующая).
   final String pageKey;
   final Future<String> Function() loadDocument;
+  final FluidPagePolicy policy;
 
   const FluidPageView({
     required this.pageKey,
     required this.loadDocument,
+    this.policy = FluidPagePolicy.static,
     super.key,
   });
 
   /// Подмена WebView в widget-тестах: он там не поднимается. Получает
-  /// готовый документ (с CSP).
+  /// готовый документ.
   @visibleForTesting
   static Widget Function(BuildContext context, String document)?
   debugWebViewBuilder;
@@ -54,7 +60,10 @@ class _FluidPageViewState extends State<FluidPageView> {
   @override
   void didUpdateWidget(FluidPageView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.pageKey == widget.pageKey) return;
+    if (oldWidget.pageKey == widget.pageKey &&
+        oldWidget.policy == widget.policy) {
+      return;
+    }
     _document = null;
     _error = null;
     _load();
@@ -76,6 +85,22 @@ class _FluidPageViewState extends State<FluidPageView> {
       if (!mounted || request != _request) return;
       setState(() => _error = e);
     }
+  }
+
+  Future<NavigationActionPolicy> _onNavigate(NavigationAction action) async {
+    final raw = action.request.url?.toString();
+    if (fluidPageNavigationAllowed(raw, policy: widget.policy)) {
+      return NavigationActionPolicy.ALLOW;
+    }
+    if (widget.policy == FluidPagePolicy.browser &&
+        action.isForMainFrame &&
+        raw != null) {
+      final uri = Uri.tryParse(raw);
+      if (uri != null && (uri.scheme == 'https' || uri.scheme == 'http')) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }
+    }
+    return NavigationActionPolicy.CANCEL;
   }
 
   @override
@@ -108,52 +133,80 @@ class _FluidPageViewState extends State<FluidPageView> {
     final debugBuilder = FluidPageView.debugWebViewBuilder;
     if (debugBuilder != null) return debugBuilder(context, document);
     if (kIsWeb) {
-      // Web: InAppWebView — iframe без песочницы, в origin приложения. Здесь —
-      // sandbox без скриптов и same-origin; ссылки уходят в новую вкладку.
+      // Web: sandbox без allow-same-origin — непрозрачный origin, доступа к
+      // токенам Matrix и хранилищу Лизы нет.
       return ColoredBox(
         color: Colors.white,
-        child: fluidPageWebFrame(fluidPageLinksInNewTab(document)),
+        child: fluidPageWebFrame(
+          fluidPageLinksInNewTab(document),
+          policy: widget.policy,
+        ),
       );
     }
     return ColoredBox(
       color: Colors.white,
       child: InAppWebView(
         // Новый документ — новый WebView: initialData читается один раз.
-        key: ValueKey('fluid-page-webview-${widget.pageKey}'),
+        key: ValueKey(
+          'fluid-page-webview-${widget.pageKey}-${widget.policy.name}',
+        ),
         initialData: InAppWebViewInitialData(
           data: document,
           baseUrl: WebUri('about:blank'),
         ),
-        initialSettings: fluidPageWebViewSettings(),
-        // Первая загрузка initialData идёт как about:blank — её пропускаем
-        // (CANCEL на всё глушит и саму страницу, см. howItWoks/miniApps/
-        // widgets.md); всё остальное, включая ссылки внутри страницы, — нет.
-        shouldOverrideUrlLoading: (controller, action) async =>
-            fluidPageNavigationAllowed(action.request.url?.toString())
-            ? NavigationActionPolicy.ALLOW
-            : NavigationActionPolicy.CANCEL,
-        onCreateWindow: (controller, action) async => false,
+        initialSettings: fluidPageWebViewSettings(policy: widget.policy),
+        // Первая загрузка initialData идёт как about:blank — её пропускаем;
+        // в режиме browser внешние клики уходят в системный браузер.
+        shouldOverrideUrlLoading: (controller, action) => _onNavigate(action),
+        onCreateWindow: (controller, action) async {
+          if (widget.policy == FluidPagePolicy.browser) {
+            final uri = Uri.tryParse(action.request.url?.toString() ?? '');
+            if (uri != null &&
+                (uri.scheme == 'https' || uri.scheme == 'http')) {
+              await launchUrl(uri, mode: LaunchMode.externalApplication);
+            }
+          }
+          return false;
+        },
       ),
     );
   }
 }
 
-/// Пропускаем только загрузку самого документа.
+/// Пропускаем загрузку самого документа (`about:blank`, а в режиме `browser`
+/// также якорные ссылки внутри него).
 @visibleForTesting
-bool fluidPageNavigationAllowed(String? url) => url == 'about:blank';
+bool fluidPageNavigationAllowed(
+  String? url, {
+  FluidPagePolicy policy = FluidPagePolicy.static,
+}) {
+  if (url == 'about:blank') return true;
+  if (policy == FluidPagePolicy.browser &&
+      url != null &&
+      url.startsWith('about:blank#')) {
+    return true;
+  }
+  return false;
+}
 
 @visibleForTesting
-InAppWebViewSettings fluidPageWebViewSettings() => InAppWebViewSettings(
-  javaScriptEnabled: false,
-  javaScriptCanOpenWindowsAutomatically: false,
-  supportMultipleWindows: false,
-  allowFileAccess: false,
-  allowFileAccessFromFileURLs: false,
-  allowUniversalAccessFromFileURLs: false,
-  allowContentAccess: false,
-  geolocationEnabled: false,
-  saveFormData: false,
-  cacheEnabled: false,
-  clearCache: true,
-  transparentBackground: false,
-);
+InAppWebViewSettings fluidPageWebViewSettings({
+  FluidPagePolicy policy = FluidPagePolicy.static,
+}) {
+  final isBrowser = policy == FluidPagePolicy.browser;
+  return InAppWebViewSettings(
+    javaScriptEnabled: isBrowser,
+    javaScriptCanOpenWindowsAutomatically: false,
+    supportMultipleWindows: isBrowser,
+    incognito: isBrowser,
+    allowFileAccess: false,
+    allowFileAccessFromFileURLs: false,
+    allowUniversalAccessFromFileURLs: false,
+    allowContentAccess: false,
+    geolocationEnabled: false,
+    saveFormData: false,
+    cacheEnabled: isBrowser,
+    clearCache: !isBrowser,
+    transparentBackground: false,
+  );
+}

@@ -13,11 +13,14 @@
 
 // ignore_for_file: depend_on_referenced_packages
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -36,6 +39,9 @@ const _companyA = '!alpha:example.invalid';
 const _companyB = '!beta:example.invalid';
 const _subB = '!beta-sub:example.invalid';
 const _createdEncoded = '!1234%3AfakeServer.notExisting';
+const _createdRoomId = '!1234:fakeServer.notExisting';
+const _pendingSyncMessage =
+    'Чат создан. Он появится в списке после синхронизации.';
 
 final _picker = find.byKey(const ValueKey('newGroupPlacePicker'));
 
@@ -78,14 +84,30 @@ class _TestMatrixState extends MatrixState {
   SharedPreferences get store => _store;
 }
 
+/// После логина держит новый /sync незавершённым: проверяем именно ожидание
+/// успешного createRoom при застрявшем ответе. Fake async не начинает новую
+/// SQLite-транзакцию, которую SDK dispose иначе ждёт в tearDown бесконечно.
+class _ControlledSyncApi extends FakeMatrixApi {
+  bool holdSync = false;
+  final _blockedSync = Completer<http.Response>();
+
+  @override
+  Future<http.Response> mockIntercept(http.Request request) async {
+    if (holdSync && request.url.path.endsWith('/sync')) {
+      return _blockedSync.future;
+    }
+    return await super.mockIntercept(request);
+  }
+}
+
 void main() {
   late Client client;
   late SharedPreferences store;
-  late FakeMatrixApi api;
+  late _ControlledSyncApi api;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
-    api = FakeMatrixApi();
+    api = _ControlledSyncApi();
     api.api['PUT'] ??= {};
     client = await prepareTestClient(loggedIn: true, httpClient: api);
     // Виджет Matrix после первого sync запускает чистку призраков со случайной
@@ -101,6 +123,7 @@ void main() {
     client.backgroundSync = false;
     store = await SharedPreferences.getInstance();
     await AppSettings.init(loadWebConfigFile: false);
+    api.holdSync = true;
   });
 
   tearDown(() async {
@@ -170,9 +193,8 @@ void main() {
           GlobalCupertinoLocalizations.delegate,
         ],
         supportedLocales: L10n.supportedLocales,
-        home: Matrix(
-          clients: [client],
-          store: store,
+        home: Provider<MatrixState>.value(
+          value: _TestMatrixState(client, SingleSpaceService(client), store),
           child: NewGroup(createGroupType: type),
         ),
       ),
@@ -214,6 +236,84 @@ void main() {
     await settleRequests(tester);
     // Переход на /invite без GoRouter в обёртке бросает — не предмет теста.
     tester.takeException();
+  }
+
+  /// Реальный маршрутизатор: переход и сообщение проверяются на экране списка,
+  /// после удаления NewGroup из дерева. Подмена конечных экранов не подменяет
+  /// проверяемый экран создания и его логику.
+  Future<GoRouter> pumpRoutedNewGroup(
+    WidgetTester tester,
+    CreateGroupType type,
+  ) async {
+    final router = GoRouter(
+      initialLocation: '/rooms/new',
+      routes: [
+        GoRoute(
+          path: '/rooms',
+          builder: (_, _) => const Scaffold(body: Text('СПИСОК ЧАТОВ')),
+        ),
+        GoRoute(
+          path: '/rooms/new',
+          builder: (_, _) => Provider<MatrixState>.value(
+            value: _TestMatrixState(client, SingleSpaceService(client), store),
+            child: NewGroup(createGroupType: type),
+          ),
+        ),
+        GoRoute(
+          path: '/rooms/:roomid/invite',
+          builder: (_, state) => Scaffold(
+            body: Text('ПРИГЛАШЕНИЕ ${state.pathParameters['roomid']}'),
+          ),
+        ),
+        GoRoute(
+          path: '/rooms/:roomid',
+          builder: (_, state) =>
+              Scaffold(body: Text('КАНАЛ ${state.pathParameters['roomid']}')),
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp.router(
+        locale: const Locale('ru'),
+        localizationsDelegates: const [
+          L10n.delegate,
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        supportedLocales: L10n.supportedLocales,
+        routerConfig: router,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    return router;
+  }
+
+  void makeCreatedRoomReady() {
+    client.rooms.add(
+      Room(id: _createdRoomId, client: client, membership: Membership.join),
+    );
+  }
+
+  void stubCreatedRoom({required bool ready}) {
+    api.api['POST']!['/client/v3/createRoom'] = (payload) {
+      final body = jsonDecode(payload as String) as Map<String, dynamic>;
+      if (ready && body['is_direct'] != true) makeCreatedRoomReady();
+      return {'room_id': _createdRoomId};
+    };
+  }
+
+  Future<void> enterAndCreate(
+    WidgetTester tester, {
+    bool doubleTap = false,
+  }) async {
+    FakeMatrixApi.calledEndpoints.clear();
+    await tester.enterText(find.byType(TextField).first, 'Отдел');
+    await tester.pump();
+    await tester.tap(find.byType(ElevatedButton));
+    if (doubleTap) await tester.tap(find.byType(ElevatedButton));
+    await settleRequests(tester);
   }
 
   /// Тела createRoom групп. Виджет Matrix в фоне заводит DM с ботом Лизой
@@ -386,6 +486,110 @@ void main() {
 
     expect(groupCreateBodies(), hasLength(1));
     await teardownScreen(tester);
+  });
+
+  // LABA-3004: прежние тесты создания проверяли тело createRoom, но гасили
+  // исключение перехода без GoRouter. Здесь route и snackbar — реальные.
+  for (final (type, selectedPlace, label) in [
+    (CreateGroupType.group, false, 'группа без выбора места'),
+    (CreateGroupType.group, true, 'группа в выбранной компании'),
+    (CreateGroupType.channel, false, 'канал'),
+  ]) {
+    testWidgets('$label: готовая комната открывается — '
+        'AC:RL-new-group-place-picker/12', (tester) async {
+      if (selectedPlace) {
+        addSpace(_companyA, 'Альфа');
+        addSpace(_companyB, 'Бета');
+        api.api['PUT']![childPut(_companyB)] = (_) => {'event_id': '\$child'};
+      }
+      stubCreatedRoom(ready: true);
+      final router = await pumpRoutedNewGroup(tester, type);
+      if (selectedPlace) await choose(tester, 'Бета');
+      await enterAndCreate(tester);
+
+      expect(groupCreateBodies(), hasLength(1));
+      if (type == CreateGroupType.channel) {
+        expect(find.text('КАНАЛ $_createdRoomId'), findsOneWidget);
+        expect(find.textContaining('ПРИГЛАШЕНИЕ'), findsNothing);
+      } else {
+        expect(find.text('ПРИГЛАШЕНИЕ $_createdRoomId'), findsOneWidget);
+        expect(find.textContaining('КАНАЛ'), findsNothing);
+      }
+      expect(find.text(_pendingSyncMessage), findsNothing);
+      await teardownScreen(tester);
+      router.dispose();
+    });
+
+    testWidgets('$label: sync задержан — список и уведомление — '
+        'AC:RL-new-group-place-picker/13', (tester) async {
+      if (selectedPlace) {
+        addSpace(_companyA, 'Альфа');
+        addSpace(_companyB, 'Бета');
+        api.api['PUT']![childPut(_companyB)] = (_) => {'event_id': '\$child'};
+      }
+      stubCreatedRoom(ready: false);
+      final router = await pumpRoutedNewGroup(tester, type);
+      if (selectedPlace) await choose(tester, 'Бета');
+      await enterAndCreate(tester, doubleTap: !selectedPlace);
+
+      expect(groupCreateBodies(), hasLength(1));
+      expect(find.text('СПИСОК ЧАТОВ'), findsOneWidget);
+      expect(find.text(_pendingSyncMessage), findsOneWidget);
+      expect(find.textContaining('ПРИГЛАШЕНИЕ'), findsNothing);
+      expect(find.textContaining('КАНАЛ'), findsNothing);
+
+      if (type == CreateGroupType.group && !selectedPlace) {
+        // Sync приезжает ПОСЛЕ возврата: старый экран не должен повторно
+        // перенаправить пользователя или отправить второй createRoom.
+        makeCreatedRoomReady();
+        client.onSync.add(SyncUpdate(nextBatch: 'late'));
+        await tester.pump();
+        expect(find.text('СПИСОК ЧАТОВ'), findsOneWidget);
+        expect(groupCreateBodies(), hasLength(1));
+      }
+      await teardownScreen(tester);
+      router.dispose();
+    });
+  }
+
+  testWidgets('закрытая во время sync форма не переходит и не уведомляет — '
+      'AC:RL-new-group-place-picker/14', (tester) async {
+    stubCreatedRoom(ready: false);
+    final router = await pumpRoutedNewGroup(tester, CreateGroupType.group);
+    FakeMatrixApi.calledEndpoints.clear();
+    await tester.enterText(find.byType(TextField).first, 'Отдел');
+    await tester.pump();
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pump();
+    router.go('/rooms');
+    await tester.pump();
+    await settleRequests(tester);
+
+    expect(find.text('СПИСОК ЧАТОВ'), findsOneWidget);
+    expect(find.text(_pendingSyncMessage), findsNothing);
+    expect(groupCreateBodies(), hasLength(1));
+    await teardownScreen(tester);
+    router.dispose();
+  });
+
+  testWidgets('отказ createRoom остаётся ошибкой формы — '
+      'AC:RL-new-group-place-picker/15', (tester) async {
+    api.api['POST']!['/client/v3/createRoom'] = (_) => {
+      'errcode': 'M_FORBIDDEN',
+      'error': 'Нельзя создать комнату',
+    };
+    final router = await pumpRoutedNewGroup(tester, CreateGroupType.group);
+    await enterAndCreate(tester);
+
+    final controller = tester.state<NewGroupController>(find.byType(NewGroup));
+    expect(controller.error, isNotNull);
+    expect(controller.loading, isFalse);
+    expect(find.byIcon(Icons.warning_outlined), findsOneWidget);
+    expect(find.text('СПИСОК ЧАТОВ'), findsNothing);
+    expect(find.text(_pendingSyncMessage), findsNothing);
+    expect(groupCreateBodies(), hasLength(1));
+    await teardownScreen(tester);
+    router.dispose();
   });
 
   // AC:RL-company-create-rights/5 — после холодного старта пространства

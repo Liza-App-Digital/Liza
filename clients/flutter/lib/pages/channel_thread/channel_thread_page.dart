@@ -573,6 +573,7 @@ class _CommentTile extends StatelessWidget {
     final quoted = this.quoted;
     return InkWell(
       onLongPress: onReply,
+      onSecondaryTap: onReply,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         child: Row(

@@ -9,22 +9,10 @@ const developerOnlyActions = {CreateMenuAction.channel};
 const highlightedActions = {CreateMenuAction.newRequest};
 
 /// Разделы меню «+» шапки списка чатов; между разделами — разделитель.
-///
-/// Состав и порядок — задание Надежды 18.10 (спека
-/// `2026-10-19-nadya-interface-1810-design.md`, задача 02): «Новый запрос»,
-/// «Создать группу» | «Разработчику» (всем; бот, mini-app и агент живут в
-/// главном меню BotFather) + «Создать канал» и «Добавить МСР» только
-/// разработчику | «Пригласить контакт». «Контакты» живут только в меню аватара —
-/// на всех платформах одинаково (замечание Надежды 20.10,
-/// RL-contacts-entry-avatar-all-platforms).
-/// Каналы в разработке — весь их функционал за ролью developer (06.11,
-/// RL-channels-developer-only); серверный `channel_guard` роль не проверяет.
+/// Пустой служебный блок не создаём, чтобы меню не заканчивалось разделителем.
 List<List<CreateMenuAction>> createMenuSections({required bool isDeveloper}) =>
     [
       [CreateMenuAction.newRequest, CreateMenuAction.group],
-      [
-        CreateMenuAction.developers,
-        if (isDeveloper) ...[CreateMenuAction.channel],
-      ],
-      [CreateMenuAction.invite],
+      [CreateMenuAction.invite, CreateMenuAction.developers],
+      if (isDeveloper) [CreateMenuAction.channel],
     ];

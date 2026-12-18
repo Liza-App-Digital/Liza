@@ -52,6 +52,59 @@ Map<String, int> timelinePositions(List<String> timelineIds) => {
   for (var i = 0; i < timelineIds.length; i++) timelineIds[i]: i,
 };
 
+/// Снимок таймлайна сторис-комнаты для позиционного «просмотрено».
+class StoryTimelineIndex {
+  const StoryTimelineIndex({
+    required this.positions,
+    required this.anchorIds,
+    this.ownReactions = const {},
+  });
+
+  /// См. [timelinePositions].
+  final Map<String, int> positions;
+
+  /// Сообщения комнаты, включая удалённые.
+  final Set<String> anchorIds;
+
+  /// Мои реакции: eventId реакции → целевой сегмент.
+  final Map<String, String> ownReactions;
+}
+
+/// Индекс последнего сегмента из [segmentIds] (по возрастанию времени),
+/// покрытого хотя бы одной из моих отметок [receiptIds], или -1.
+///
+/// Отметка может стоять на удалённой сторис или на сегменте, которого среди
+/// активных уже нет — тогда покрыто всё, что не новее неё по таймлайну
+/// (LABA-3003: раньше такое кольцо снова становилось «непросмотренным»).
+/// Отметки на служебных событиях не считаются, как и в [viewersInTimeline].
+int coveredSegmentIndex({
+  required List<String> segmentIds,
+  required Iterable<String> receiptIds,
+  StoryTimelineIndex? index,
+}) {
+  var best = -1;
+  for (final id in receiptIds) {
+    var covered = segmentIds.indexOf(id);
+    if (index != null) {
+      final anchor = index.ownReactions[id] ?? id;
+      final pos = index.anchorIds.contains(anchor)
+          ? index.positions[anchor]
+          : null;
+      if (pos != null) {
+        for (var i = segmentIds.length - 1; i > covered; i--) {
+          final segment = index.positions[segmentIds[i]];
+          if (segment != null && segment >= pos) {
+            covered = i;
+            break;
+          }
+        }
+      }
+    }
+    if (covered > best) best = covered;
+  }
+  return best;
+}
+
 /// Зрители сегмента [segmentId] по порядку таймлайна (LABA-2617, LABA-2616).
 ///
 /// Receipt — одна отметка «прочитал всё до этого события», поэтому зритель

@@ -17,33 +17,33 @@ import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/pending_send_echo.dart';
+import 'package:liza/utils/upload_stall_guard.dart';
 import '../../utils/test_client.dart';
 
 Event _audioEvent(
   Room room, {
   required String eventId,
   EventStatus status = EventStatus.error,
-}) =>
-    Event.fromMatrixEvent(
-      MatrixEvent(
-        content: {'msgtype': MessageTypes.Audio, 'body': 'voice.ogg'},
-        type: EventTypes.Message,
-        eventId: eventId,
-        senderId: '@alice:example.invalid',
-        originServerTs: DateTime.now(),
-        unsigned: {'transaction_id': eventId},
-      ),
-      room,
-      status: status,
-    );
+}) => Event.fromMatrixEvent(
+  MatrixEvent(
+    content: {'msgtype': MessageTypes.Audio, 'body': 'voice.ogg'},
+    type: EventTypes.Message,
+    eventId: eventId,
+    senderId: '@alice:example.invalid',
+    originServerTs: DateTime.now(),
+    unsigned: {'transaction_id': eventId},
+  ),
+  room,
+  status: status,
+);
 
 MatrixAudioFile _audioFile() =>
     MatrixAudioFile(bytes: Uint8List.fromList([1, 2, 3]), name: 'voice.ogg');
 
 SyncStatusUpdate _connError() => SyncStatusUpdate(
-      SyncStatus.error,
-      error: SdkError(exception: SyncConnectionException('dns errno=7')),
-    );
+  SyncStatus.error,
+  error: SdkError(exception: SyncConnectionException('dns errno=7')),
+);
 
 // ledger:RL-media-autoresend-on-reconnect
 void main() {
@@ -61,23 +61,29 @@ void main() {
 
   group('canAutoResend (предикат)', () {
     test(
-        'AC:RL-media-autoresend-on-reconnect/4 — медиа без плейсхолдера → false '
-        '(анти-LABA-2239: sendAgain удалил бы)', () {
-      final e = _audioEvent(room, eventId: 'car-nomedia');
-      expect(e.isUnresendableMissingMedia, isTrue);
-      expect(canAutoResend(e), isFalse);
-    });
+      'AC:RL-media-autoresend-on-reconnect/4 — медиа без плейсхолдера → false '
+      '(анти-LABA-2239: sendAgain удалил бы)',
+      () {
+        final e = _audioEvent(room, eventId: 'car-nomedia');
+        expect(e.isUnresendableMissingMedia, isTrue);
+        expect(canAutoResend(e), isFalse);
+      },
+    );
 
     test(
-        'AC:RL-media-autoresend-on-reconnect/3 — терминальная причина (413/диск) '
-        '→ false даже с плейсхолдером (анти-шторм)', () {
-      final e = _audioEvent(room, eventId: 'car-terminal');
-      room.pendingSendFiles[e.eventId] = _audioFile();
-      UploadProgressTracker.instance
-          .reportErrorKind(e.eventId, UploadErrorKind.terminal);
-      expect(e.isUnresendableMissingMedia, isFalse);
-      expect(canAutoResend(e), isFalse);
-    });
+      'AC:RL-media-autoresend-on-reconnect/3 — терминальная причина (413/диск) '
+      '→ false даже с плейсхолдером (анти-шторм)',
+      () {
+        final e = _audioEvent(room, eventId: 'car-terminal');
+        room.pendingSendFiles[e.eventId] = _audioFile();
+        UploadProgressTracker.instance.reportErrorKind(
+          e.eventId,
+          UploadErrorKind.terminal,
+        );
+        expect(e.isUnresendableMissingMedia, isFalse);
+        expect(canAutoResend(e), isFalse);
+      },
+    );
 
     test('транзиентная медиа с плейсхолдером (kind не записан) → true', () {
       final e = _audioEvent(room, eventId: 'car-ok');
@@ -101,55 +107,57 @@ void main() {
       StreamController<SyncStatusUpdate> ctrl,
       Future<List<Event>> Function() events,
       List<String> resent,
-    ) =>
-        FailedSendRetryService(
-          syncStatus: ctrl.stream,
-          failedMediaEvents: events,
-          resend: (ev) async => resent.add(ev.eventId),
-          debounce: const Duration(seconds: 3),
-        );
+    ) => FailedSendRetryService(
+      syncStatus: ctrl.stream,
+      failedMediaEvents: events,
+      resend: (ev) async => resent.add(ev.eventId),
+      debounce: const Duration(seconds: 3),
+    );
 
     test(
-        'AC:RL-media-autoresend-on-reconnect/1 — error(SyncConnectionException)→'
-        'finished досылает транзиентное автоматически', () {
-      final e = _audioEvent(room, eventId: 't1');
-      room.pendingSendFiles[e.eventId] = _audioFile();
-      fakeAsync((async) {
-        final resent = <String>[];
-        final ctrl = StreamController<SyncStatusUpdate>.broadcast();
-        final svc = build(ctrl, () async => [e], resent)..start();
-        ctrl.add(_connError());
-        async.flushMicrotasks();
-        ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
-        async.elapse(const Duration(seconds: 4));
-        async.flushMicrotasks();
-        expect(resent, ['t1']);
-        svc.dispose();
-        ctrl.close();
-      });
-    });
+      'AC:RL-media-autoresend-on-reconnect/1 — error(SyncConnectionException)→'
+      'finished досылает транзиентное автоматически',
+      () {
+        final e = _audioEvent(room, eventId: 't1');
+        room.pendingSendFiles[e.eventId] = _audioFile();
+        fakeAsync((async) {
+          final resent = <String>[];
+          final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+          final svc = build(ctrl, () async => [e], resent)..start();
+          ctrl.add(_connError());
+          async.flushMicrotasks();
+          ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+          async.elapse(const Duration(seconds: 4));
+          async.flushMicrotasks();
+          expect(resent, ['t1']);
+          svc.dispose();
+          ctrl.close();
+        });
+      },
+    );
 
     test(
-        'AC:RL-media-autoresend-on-reconnect/2 — голый finished (без предыдущей '
-        'connection-error) НЕ досылает', () {
-      final e = _audioEvent(room, eventId: 't2');
-      room.pendingSendFiles[e.eventId] = _audioFile();
-      fakeAsync((async) {
-        final resent = <String>[];
-        final ctrl = StreamController<SyncStatusUpdate>.broadcast();
-        final svc = build(ctrl, () async => [e], resent)..start();
-        // Штатный успешный цикл без обрыва — не должен ничего досылать.
-        ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
-        async.elapse(const Duration(seconds: 4));
-        async.flushMicrotasks();
-        expect(resent, isEmpty);
-        svc.dispose();
-        ctrl.close();
-      });
-    });
+      'AC:RL-media-autoresend-on-reconnect/2 — голый finished (без предыдущей '
+      'connection-error) НЕ досылает',
+      () {
+        final e = _audioEvent(room, eventId: 't2');
+        room.pendingSendFiles[e.eventId] = _audioFile();
+        fakeAsync((async) {
+          final resent = <String>[];
+          final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+          final svc = build(ctrl, () async => [e], resent)..start();
+          // Штатный успешный цикл без обрыва — не должен ничего досылать.
+          ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+          async.elapse(const Duration(seconds: 4));
+          async.flushMicrotasks();
+          expect(resent, isEmpty);
+          svc.dispose();
+          ctrl.close();
+        });
+      },
+    );
 
-    test(
-        'AC:RL-media-autoresend-on-reconnect/5 — кап 1 авто-ретрай/событие/'
+    test('AC:RL-media-autoresend-on-reconnect/5 — кап 1 авто-ретрай/событие/'
         'сессия: два возврата связи → один досыл', () {
       final e = _audioEvent(room, eventId: 't5');
       room.pendingSendFiles[e.eventId] = _audioFile();
@@ -170,8 +178,7 @@ void main() {
       });
     });
 
-    test(
-        'AC:RL-media-autoresend-on-reconnect/6 — событие дважды в списке '
+    test('AC:RL-media-autoresend-on-reconnect/6 — событие дважды в списке '
         'кандидатов за один возврат → один досыл (in-flight/cap guard)', () {
       final e = _audioEvent(room, eventId: 't6');
       room.pendingSendFiles[e.eventId] = _audioFile();
@@ -214,27 +221,32 @@ void main() {
     });
 
     test(
-        'AC:RL-media-autoresend-on-reconnect/8 — после dispose сервис НЕ реагирует '
-        'на возврат связи (D-1: нет утечки подписки при reinitialize)', () {
-      final e = _audioEvent(room, eventId: 't8');
-      room.pendingSendFiles[e.eventId] = _audioFile();
-      fakeAsync((async) {
-        final resent = <String>[];
-        final ctrl = StreamController<SyncStatusUpdate>.broadcast();
-        final svc = build(ctrl, () async => [e], resent)..start();
-        svc.dispose(); // как в initMatrix ПЕРЕД созданием нового экземпляра
-        ctrl.add(_connError());
-        async.flushMicrotasks();
-        ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
-        async.elapse(const Duration(seconds: 4));
-        async.flushMicrotasks();
-        expect(resent, isEmpty, reason: 'задиспозенный сервис не должен досылать');
-        ctrl.close();
-      });
-    });
+      'AC:RL-media-autoresend-on-reconnect/8 — после dispose сервис НЕ реагирует '
+      'на возврат связи (D-1: нет утечки подписки при reinitialize)',
+      () {
+        final e = _audioEvent(room, eventId: 't8');
+        room.pendingSendFiles[e.eventId] = _audioFile();
+        fakeAsync((async) {
+          final resent = <String>[];
+          final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+          final svc = build(ctrl, () async => [e], resent)..start();
+          svc.dispose(); // как в initMatrix ПЕРЕД созданием нового экземпляра
+          ctrl.add(_connError());
+          async.flushMicrotasks();
+          ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+          async.elapse(const Duration(seconds: 4));
+          async.flushMicrotasks();
+          expect(
+            resent,
+            isEmpty,
+            reason: 'задиспозенный сервис не должен досылать',
+          );
+          ctrl.close();
+        });
+      },
+    );
 
-    test(
-        'AC:RL-media-autoresend-on-reconnect/9 — сбой getEventById одного '
+    test('AC:RL-media-autoresend-on-reconnect/9 — сбой getEventById одного '
         'кандидата НЕ рвёт досыл остальных (D-4)', () {
       final ok = _audioEvent(room, eventId: 't9-ok');
       room.pendingSendFiles[ok.eventId] = _audioFile();
@@ -259,18 +271,129 @@ void main() {
 
   group('UploadProgressTracker.clearErrorKind (D-3)', () {
     // ledger:RL-media-autoresend-on-reconnect
-    test(
-        'AC:RL-media-autoresend-on-reconnect/10 — ручной сброс terminal-kind '
+    test('AC:RL-media-autoresend-on-reconnect/10 — ручной сброс terminal-kind '
         'разблокирует авто-ретрай (canAutoResend снова true)', () {
       final e = _audioEvent(room, eventId: 't10');
       room.pendingSendFiles[e.eventId] = _audioFile();
-      UploadProgressTracker.instance
-          .reportErrorKind(e.eventId, UploadErrorKind.terminal);
+      UploadProgressTracker.instance.reportErrorKind(
+        e.eventId,
+        UploadErrorKind.terminal,
+      );
       expect(canAutoResend(e), isFalse, reason: 'terminal блокирует');
       // Ручной повтор снимает устаревший класс.
       UploadProgressTracker.instance.clearErrorKind(e.eventId);
-      expect(canAutoResend(e), isTrue,
-          reason: 'после сброса null=transient → досыл разрешён');
+      expect(
+        canAutoResend(e),
+        isTrue,
+        reason: 'после сброса null=transient → досыл разрешён',
+      );
+    });
+  });
+
+  // ledger:RL-upload-stall-guard
+  group('авто-досыл после сторожа простоя заливки', () {
+    FailedSendRetryService build(
+      StreamController<StallAbort> stalls,
+      Future<List<Event>> Function() events,
+      List<String> resent,
+    ) => FailedSendRetryService(
+      syncStatus: const Stream.empty(),
+      failedMediaEvents: events,
+      resend: (ev) async => resent.add(ev.eventId),
+      stallAborts: stalls.stream,
+    );
+
+    test('AC:RL-upload-stall-guard/10 — обрыв сторожем → один авто-досыл без '
+        'возврата sync; второй обрыв того же txid — нет', () {
+      final e = _audioEvent(room, eventId: 'st1');
+      room.pendingSendFiles[e.eventId] = _audioFile();
+      fakeAsync((async) {
+        final resent = <String>[];
+        final stalls = StreamController<StallAbort>.broadcast();
+        final svc = build(stalls, () async => [e], resent)..start();
+        stalls.add((txid: 'st1', manual: false));
+        async.elapse(const Duration(seconds: 2));
+        expect(resent, isEmpty, reason: 'ждём 3 с: SDK отпускает txid');
+        async.elapse(const Duration(seconds: 2));
+        expect(resent, ['st1']);
+        stalls.add((txid: 'st1', manual: false));
+        async.elapse(const Duration(seconds: 10));
+        expect(resent, ['st1'], reason: 'один авто-повтор на txid');
+        // Тап «начать заново» — явное действие, лимит не действует.
+        stalls.add((txid: 'st1', manual: true));
+        async.elapse(const Duration(seconds: 4));
+        expect(resent, ['st1', 'st1']);
+        svc.dispose();
+        stalls.close();
+      });
+    });
+
+    test('AC:RL-upload-stall-guard/11 — SDK повторил заливку сам (txid '
+        'удерживается) → досыла нет, ждём; отпустил с error → досыл', () {
+      final e = _audioEvent(room, eventId: 'st2');
+      room.pendingSendFiles[e.eventId] = _audioFile();
+      final token = holdSendingTxid(room, 'st2');
+      fakeAsync((async) {
+        final resent = <String>[];
+        final stalls = StreamController<StallAbort>.broadcast();
+        final svc = build(stalls, () async => [e], resent)..start();
+        stalls.add((txid: 'st2', manual: false));
+        async.elapse(const Duration(seconds: 7));
+        expect(resent, isEmpty);
+        releaseSendingTxid(room, 'st2', token);
+        async.elapse(const Duration(seconds: 4));
+        expect(resent, ['st2']);
+        svc.dispose();
+        stalls.close();
+      });
+    });
+
+    test('в фоне не досылаем', () {
+      final e = _audioEvent(room, eventId: 'st3');
+      room.pendingSendFiles[e.eventId] = _audioFile();
+      fakeAsync((async) {
+        final resent = <String>[];
+        final stalls = StreamController<StallAbort>.broadcast();
+        final svc = FailedSendRetryService(
+          syncStatus: const Stream.empty(),
+          failedMediaEvents: () async => [e],
+          resend: (ev) async => resent.add(ev.eventId),
+          isForeground: () => false,
+          stallAborts: stalls.stream,
+        )..start();
+        stalls.add((txid: 'st3', manual: false));
+        async.elapse(const Duration(seconds: 10));
+        expect(resent, isEmpty);
+        svc.dispose();
+        stalls.close();
+      });
+    });
+  });
+
+  test('sync повис (TimeoutException long-poll) → finished тоже досылает', () {
+    final e = _audioEvent(room, eventId: 'to1');
+    room.pendingSendFiles[e.eventId] = _audioFile();
+    fakeAsync((async) {
+      final resent = <String>[];
+      final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+      final svc = FailedSendRetryService(
+        syncStatus: ctrl.stream,
+        failedMediaEvents: () async => [e],
+        resend: (ev) async => resent.add(ev.eventId),
+        stallAborts: const Stream.empty(),
+      )..start();
+      ctrl.add(
+        SyncStatusUpdate(
+          SyncStatus.error,
+          error: SdkError(exception: TimeoutException('sync')),
+        ),
+      );
+      async.flushMicrotasks();
+      ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+      async.elapse(const Duration(seconds: 4));
+      expect(resent, ['to1']);
+      svc.dispose();
+      ctrl.close();
     });
   });
 }

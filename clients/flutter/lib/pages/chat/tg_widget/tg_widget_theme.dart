@@ -57,9 +57,12 @@ class TgWidgetTheme {
 
   /// CSS-переменные на `:root` (шим ставит их `!important`).
   Map<String, String> get cssVars => {
-    for (final e in themeParams.entries)
+    for (final e in themeParams.entries) ...{
       '--tg-theme-${e.key.replaceAll('_', '-')}': e.value,
+      '--liza-theme-${e.key.replaceAll('_', '-')}': e.value,
+    },
     '--tg-color-scheme': colorScheme,
+    '--liza-color-scheme': colorScheme,
     '--tg-text-font-size': '${fontSize.toStringAsFixed(0)}px',
     '--tg-text-line-height': '1.35',
     '--tg-text-padding': '8px 12px',

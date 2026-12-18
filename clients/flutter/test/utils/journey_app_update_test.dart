@@ -157,6 +157,7 @@ void main() {
           home: UpdateGate(
             controller: c,
             hasActiveCall: () => false,
+            platform: UpdatePlatform.other,
             child: const Scaffold(body: TextField(key: Key('composer'))),
           ),
         ),

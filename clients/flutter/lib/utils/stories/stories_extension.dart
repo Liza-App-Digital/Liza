@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
 import '../../widgets/story_avatar_ring.dart';
 import '../channel_stories.dart';
 import '../chat_topology.dart';
+import '../journey.dart';
+import '../journey_stories.dart';
 import '../monitoring.dart';
+import '../pending_send_echo.dart';
 import 'deleted_stories_store.dart';
 import 'stories_seen_store.dart';
 import 'story_model.dart';
@@ -100,6 +105,45 @@ void resetResurrectedStoryReports() => _reportedResurrected.clear();
 void Function(String message) reportResurrectedStory =
     Monitoring.captureMessage;
 
+/// Таймлайн, по которому считается «просмотрено»: заполняется при каждом чтении
+/// активных сторис, поэтому лента, кольца и вьюер судят по одному снимку.
+final Expando<StoryTimelineIndex> _storyTimelines = Expando('storyTimeline');
+
+final Expando<Future<int>> _storyAutoJoin = Expando('storyAutoJoin');
+
+/// Непринятые приглашения: roomId → сколько раз и когда пробовать снова.
+/// Без паузы мёртвое приглашение (сервер автора недоступен) долбилось бы на
+/// каждом sync до конца жизни приложения.
+final Expando<Map<String, ({int fails, int retryAtMs})>> _storyJoinBackoff =
+    Expando('storyJoinBackoff');
+
+const Duration _storyJoinRetry = Duration(seconds: 30);
+const Duration _storyJoinRetryCap = Duration(minutes: 30);
+
+/// Последняя отправленная квитанция просмотра по комнате: повтор старой не
+/// должен идти следом за новой.
+final Expando<Map<String, String>> _latestStoryReceipt = Expando(
+  'storyReceipt',
+);
+
+StoryTimelineIndex _indexStoryTimeline(List<Event> events, String? ownUserId) =>
+    StoryTimelineIndex(
+      positions: timelinePositions([for (final e in events) e.eventId]),
+      anchorIds: {
+        for (final e in events)
+          if (e.type == EventTypes.Message) e.eventId,
+      },
+      ownReactions: {
+        for (final e in events)
+          if (e.type == EventTypes.Reaction && e.senderId == ownUserId)
+            if (e.content
+                    .tryGetMap<String, Object?>('m.relates_to')
+                    ?.tryGet<String>('event_id')
+                case final String target)
+              e.eventId: target,
+      },
+    );
+
 void _reportIfResurrected(Event event, Set<String> deletedIds) {
   if (!isResurrectedStoryEvent(event, deletedIds)) return;
   if (!_reportedResurrected.add(event.eventId)) return;
@@ -107,6 +151,7 @@ void _reportIfResurrected(Event event, Set<String> deletedIds) {
   reportResurrectedStory(
     '[stories-resurrected] web=$kIsWeb status=${event.status.name}',
   );
+  JourneyStories.ux('resurrected', 1);
 }
 
 extension StoriesExtension on Client {
@@ -142,6 +187,7 @@ extension StoriesExtension on Client {
   Future<(Timeline, List<Event>)?> activeStoriesWithTimeline(
     Room room, {
     DeletedStoriesStore? deleted,
+    void Function()? onIncomplete,
   }) async {
     // Комнаты с membership != join (invite, leave) не имеют доступного таймлайна.
     if (room.membership != Membership.join) return null;
@@ -160,6 +206,7 @@ extension StoriesExtension on Client {
         e,
         s,
       );
+      JourneyStories.roomFail('load', room.id, e);
       return null;
     }
     // Догружаем историю, пока не дойдём до события старше cutoff. Догрузку
@@ -168,15 +215,18 @@ extension StoriesExtension on Client {
     const maxPages = 5;
     final historyFilter = StateFilter(types: const [EventTypes.Message]);
     var pages = 0;
-    while (shouldRequestMoreStoryHistory(
-      oldestLoadedTs: timeline.events.isEmpty
-          ? null
-          : timeline.events.last.originServerTs.millisecondsSinceEpoch,
-      cutoffTs: cutoff,
-      canRequestHistory: timeline.canRequestHistory,
-      pagesLoaded: pages,
-      maxPages: maxPages,
-    )) {
+    // Пустая лента при известном prev_batch — это не «сторис нет»: limited sync
+    // стёр локальные события, спросить сервер всё равно нужно.
+    while (timeline.events.isEmpty
+        ? pages == 0 && room.prev_batch != null
+        : shouldRequestMoreStoryHistory(
+            oldestLoadedTs:
+                timeline.events.last.originServerTs.millisecondsSinceEpoch,
+            cutoffTs: cutoff,
+            canRequestHistory: timeline.canRequestHistory,
+            pagesLoaded: pages,
+            maxPages: maxPages,
+          )) {
       try {
         // Именно timeline.requestHistory (не room.requestHistory): пополняет
         // ТОТ открытый timeline-объект, чьи events читает цикл. filter
@@ -191,6 +241,9 @@ extension StoriesExtension on Client {
           e,
           s,
         );
+        // После limited sync локально пусто: без истории это не «сторис нет».
+        JourneyStories.roomFail('history', room.id, e);
+        onIncomplete?.call();
         break;
       }
       pages++;
@@ -214,6 +267,7 @@ extension StoriesExtension on Client {
         .where((e) => isActiveStoryEvent(e, nowMs: now, deletedIds: deletedIds))
         .toList();
     result.sort((a, b) => a.originServerTs.compareTo(b.originServerTs));
+    _storyTimelines[room] = _indexStoryTimeline(timeline.events, userID);
     return (timeline, result);
   }
 
@@ -324,18 +378,100 @@ extension StoriesExtension on Client {
     return createdRoom;
   }
 
-  /// Автоматически принять входящие инвайты в сторис-комнаты.
-  Future<void> autoJoinStoryInvites() async {
-    for (final room in rooms) {
-      if (room.membership != Membership.invite) continue;
-      final isStories = room.lizaChatType == 'stories';
-      if (isStories) {
-        await room.join();
-        try {
-          await room.setPushRuleState(PushRuleState.dontNotify);
-        } catch (e, s) {
-          Logs().w('Не удалось замьютить сторис-комнату после join', e, s);
+  /// Автоматически принять входящие инвайты в сторис-комнаты. Возвращает,
+  /// сколько принять не удалось: один мёртвый инвайт (сервер автора недоступен)
+  /// не должен ронять остальные и ленту (LABA-3003).
+  Future<int> autoJoinStoryInvites({
+    Duration joinTimeout = const Duration(seconds: 20),
+  }) => _storyAutoJoin[this] ??= _joinStoryInvites(
+    joinTimeout,
+  ).whenComplete(() => _storyAutoJoin[this] = null);
+
+  Future<int> _joinStoryInvites(Duration joinTimeout) async {
+    // Копия: sync во время await меняет список комнат.
+    final invites = [
+      for (final room in rooms)
+        if (room.membership == Membership.invite &&
+            room.lizaChatType == 'stories')
+          room,
+    ];
+    var failed = 0;
+    final backoff = _storyJoinBackoff[this] ??= {};
+    await Future.wait([
+      for (final room in invites)
+        () async {
+          final previous = backoff[room.id];
+          if (previous != null && Journey.clock() < previous.retryAtMs) {
+            failed++;
+            return;
+          }
+          Future<void> mute() async {
+            try {
+              await room
+                  .setPushRuleState(PushRuleState.dontNotify)
+                  .timeout(joinTimeout);
+            } catch (e, s) {
+              Logs().w('Не удалось замьютить сторис-комнату после join', e, s);
+            }
+          }
+
+          Future<void>? join;
+          try {
+            // SDK по умолчанию выходит из приглашения на `M_UNKNOWN`, а им
+            // сервер отвечает и на временный сбой: автор пропадал бы навсегда.
+            join = room.join(leaveIfNotFound: false);
+            await join.timeout(joinTimeout);
+            backoff.remove(room.id);
+          } catch (e, s) {
+            // Таймаут не отменяет запрос: комната может стать `join` позже, а
+            // следующие проходы берут только приглашения — без мьюта здесь
+            // каждая сторис удалённого автора присылала бы пуш.
+            if (e is TimeoutException && join != null) {
+              unawaited(join.then((_) => mute(), onError: (Object _) {}));
+            }
+            failed++;
+            final fails = (previous?.fails ?? 0) + 1;
+            var pause = _storyJoinRetry * (1 << (fails > 7 ? 6 : fails - 1));
+            if (pause > _storyJoinRetryCap) pause = _storyJoinRetryCap;
+            backoff[room.id] = (
+              fails: fails,
+              retryAtMs: Journey.clock() + pause.inMilliseconds,
+            );
+            JourneyStories.roomFail('join', room.id, e);
+            Logs().w('Не удалось принять приглашение в сторис-комнату', e, s);
+            return;
+          }
+          await mute();
+        }(),
+    ]);
+    return failed;
+  }
+
+  /// Квитанция просмотра чужой сторис: из неё автор видит «👁». Обрыв сети —
+  /// не повод терять просмотр, поэтому три попытки.
+  Future<void> sendStoryReceipt(
+    Room room,
+    String eventId, {
+    List<Duration> retryDelays = const [
+      Duration(seconds: 2),
+      Duration(seconds: 8),
+    ],
+  }) async {
+    final latest = _latestStoryReceipt[this] ??= {};
+    latest[room.id] = eventId;
+    for (var attempt = 0; ; attempt++) {
+      try {
+        await room.setReadMarker(eventId, mRead: eventId, public: true);
+        JourneyStories.receipt(attempt == 0 ? 'ok' : 'retried');
+        return;
+      } catch (e, s) {
+        Logs().w('Story receipt failed', e, s);
+        if (attempt >= retryDelays.length) {
+          JourneyStories.receipt('failed', e);
+          return;
         }
+        await Future<void>.delayed(retryDelays[attempt]);
+        if (latest[room.id] != eventId) return;
       }
     }
   }
@@ -436,11 +572,20 @@ extension StoriesExtension on Client {
   /// Индекс сегмента, покрытого МОИМ receipt (private или public), или -1.
   int myReceiptIndexIn(Room room, List<Event> segments) {
     final state = room.receiptState;
-    final own = _mergedReceipt(
-      state.global.latestOwnReceipt,
-      state.mainThread?.latestOwnReceipt,
+    final mine = <String>{
+      for (final timeline in [state.global, ?state.mainThread])
+        for (final data in [
+          timeline.ownPrivate,
+          timeline.ownPublic,
+          timeline.latestOwnReceipt,
+        ])
+          ?data?.eventId,
+    };
+    return coveredSegmentIndex(
+      segmentIds: [for (final e in segments) e.eventId],
+      receiptIds: mine,
+      index: _storyTimelines[room],
     );
-    return indexOfEvent(segments.map((e) => e.eventId).toList(), own?.eventId);
   }
 
   /// userId -> eventId последнего receipt зрителя (максимум по ts из
@@ -500,19 +645,25 @@ extension StoriesExtension on Client {
   }) async {
     final room = targetRoom ?? await ensureMyStoriesRoom();
     final expiresTs = DateTime.now().millisecondsSinceEpoch + ttlMs;
-    await room.sendFileEvent(
-      file,
-      thumbnail: thumbnail,
-      extraContent: {
-        // fallback body для старых клиентов/превью — «Story», а не имя файла ОС.
-        'body': 'Story',
-        storyContentKey: StoryContent(
-          expiresTs: expiresTs,
-          overlays: overlays,
-          caption: caption,
-          media: media,
-        ).toJson(),
-      },
+    final txid = room.client.generateUniqueTransactionId();
+    await withSendingTxidHeld(
+      room,
+      txid,
+      () => room.sendFileEvent(
+        file,
+        txid: txid,
+        thumbnail: thumbnail,
+        extraContent: {
+          // fallback body для старых клиентов/превью — «Story», а не имя файла ОС.
+          'body': 'Story',
+          storyContentKey: StoryContent(
+            expiresTs: expiresTs,
+            overlays: overlays,
+            caption: caption,
+            media: media,
+          ).toJson(),
+        },
+      ),
     );
   }
 

@@ -251,3 +251,42 @@ def root_response(room_id: str | None, company: bool) -> dict:
     admin-only). Старый сервер поля не отдаёт — клиент читает это как false.
     """
     return {"exists": room_id is not None, "room_id": room_id, "company": bool(company)}
+
+
+def pick_space_sender(power_content, joined, prefer=None) -> str | None:
+    """Кто пишет m.space.child в главное пространство вместо ушедшего создателя.
+
+    Автопривязку шлёт один «системный» отправитель — создатель главного
+    пространства. Он деактивируется/уходит (на Laba — 22.01.2026), и каждый
+    PUT получает 403 «not in room»: новые чаты молча перестают привязываться.
+    Берём участника (joined) с самым высоким уровнем, которому хватает уровня
+    на m.space.child (events[m.space.child], иначе state_default, иначе 50).
+    Равные уровни — по user_id, чтобы выбор был стабильным. Некого — None.
+    prefer (создатель главного) выигрывает, если он joined и его уровня хватает.
+    """
+    content = power_content if isinstance(power_content, dict) else {}
+    events = content.get("events")
+    required = _as_level(events.get("m.space.child")) if isinstance(events, dict) else None
+    if required is None:
+        required = _as_level(content.get("state_default"))
+    if required is None:
+        required = 50
+    users_default = _as_level(content.get("users_default"))
+    if users_default is None:
+        users_default = 0
+    users = content.get("users")
+    users = users if isinstance(users, dict) else {}
+    def level_of(user_id):
+        level = _as_level(users.get(user_id))
+        return users_default if level is None else level
+
+    if prefer in joined and level_of(prefer) >= required:
+        return prefer
+    best = None
+    for user_id in sorted(joined):
+        level = _as_level(users.get(user_id))
+        if level is None:
+            level = users_default
+        if level >= required and (best is None or level > best[0]):
+            best = (level, user_id)
+    return best[1] if best else None

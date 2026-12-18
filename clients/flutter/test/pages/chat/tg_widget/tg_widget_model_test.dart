@@ -38,4 +38,22 @@ void main() {
       expect(block!.hasDetails, isTrue);
     });
   });
+
+  group('форматы и адаптивная ширина (TgWidgetSize)', () {
+    test('maxWidth допускает широкие форматы до 720 px', () {
+      expect(TgWidgetSize.maxWidth, 720);
+      expect(TgWidgetSize.resolveWidth(248, 700), 248);
+      expect(TgWidgetSize.resolveWidth(280, 700), 280);
+      expect(TgWidgetSize.resolveWidth(400, 700), 400);
+      expect(TgWidgetSize.resolveWidth(680, 700), 680);
+      expect(TgWidgetSize.resolveWidth(900, 800), 720);
+    });
+
+    test('на узком экране ширина зажимается по доступной строке', () {
+      expect(TgWidgetSize.resolveWidth(680, 320), 320);
+      expect(TgWidgetSize.resolveWidth(400, 320), 320);
+      expect(TgWidgetSize.resolveWidth(248, 320), 248);
+      expect(TgWidgetSize.resolveWidth(0, 320), 320);
+    });
+  });
 }

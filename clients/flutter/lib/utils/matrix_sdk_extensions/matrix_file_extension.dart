@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -10,7 +11,9 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/android_file_save.dart';
 import 'package:liza/utils/file_download_helper.dart';
+import 'package:liza/utils/media_download_journey.dart';
 import 'package:liza/utils/object_url.dart';
 import 'package:liza/utils/size_string.dart';
 
@@ -65,10 +68,12 @@ String? _sniffMissingMagic(List<int> bytes) {
 /// basename, иначе `../../secret` превратился бы в `.._.._secret`.
 /// [now] инъектируется в тестах ради детерминизма.
 String safeSaveFileName(MatrixFile file, {DateTime? now}) {
-  final raw = p
-      .basename(file.name)
-      .trim()
-      .replaceAll(RegExp(r'[:/\\*?"<>|\x00-\x1f]'), '_');
+  final raw = _fitNameBytes(
+    p
+        .basename(file.name)
+        .trim()
+        .replaceAll(RegExp(r'[:/\\*?"<>|\x00-\x1f]'), '_'),
+  );
   final lastDot = raw.lastIndexOf('.');
   final base = lastDot > 0
       ? raw.substring(0, lastDot)
@@ -79,17 +84,18 @@ String safeSaveFileName(MatrixFile file, {DateTime? now}) {
   // неизвестным. Тип для скачанного вложения определяем по mime, а не по
   // Dart-классу: downloadAndDecryptAttachment всегда отдаёт базовый MatrixFile.
   final mime = _resolveMimeType(file);
-  final mimeExt =
-      mime == 'application/octet-stream' ? null : extensionFromMime(mime);
+  final mimeExt = mime == 'application/octet-stream'
+      ? null
+      : extensionFromMime(mime);
 
   if (base.isEmpty) {
     final prefix = mime.startsWith('image/')
         ? 'image'
         : mime.startsWith('video/')
-            ? 'video'
-            : mime.startsWith('audio/')
-                ? 'audio'
-                : 'file';
+        ? 'video'
+        : mime.startsWith('audio/')
+        ? 'audio'
+        : 'file';
     final ext = mimeExt ?? (currentExt.isNotEmpty ? currentExt : null);
     final ts = _saveFileTimestamp(now ?? DateTime.now());
     return ext == null ? '${prefix}_$ts' : '${prefix}_$ts.$ext';
@@ -103,11 +109,45 @@ String safeSaveFileName(MatrixFile file, {DateTime? now}) {
   return raw;
 }
 
+/// Имя уходит и в локальный временный файл, а там предел — 255 БАЙТ (не букв):
+/// длинное кириллическое имя не записывалось (`ENAMETOOLONG`). Запас оставлен
+/// под префиксы и расширение, которые добавляют вызывающие.
+const _maxNameBytes = 200;
+
+String _fitNameBytes(String name) {
+  if (utf8.encode(name).length <= _maxNameBytes) return name;
+  final dot = name.lastIndexOf('.');
+  final ext = dot > 0 && name.length - dot <= 16 ? name.substring(dot) : '';
+  final base = StringBuffer();
+  var bytes = utf8.encode(ext).length;
+  for (final rune in name.substring(0, name.length - ext.length).runes) {
+    final char = String.fromCharCode(rune);
+    bytes += utf8.encode(char).length;
+    if (bytes > _maxNameBytes) break;
+    base.write(char);
+  }
+  return '$base$ext';
+}
+
+/// Прямоугольник-источник для листа «Поделиться» на iPad:
+/// https://github.com/fluttercommunity/plus_plugins/tree/main/packages/share_plus/share_plus#ipad
+Rect? sharePositionOrigin(BuildContext context) {
+  final box = context.findRenderObject() as RenderBox?;
+  return box == null ? null : box.localToGlobal(Offset.zero) & box.size;
+}
+
 String _saveFileTimestamp(DateTime dt) {
   String two(int n) => n.toString().padLeft(2, '0');
   return '${dt.year}${two(dt.month)}${two(dt.day)}_'
       '${two(dt.hour)}${two(dt.minute)}${two(dt.second)}';
 }
+
+/// Системный диалог Android отдаёт только имя документа, а не путь: «сохранён
+/// в probe.bin» читалось бы как имя папки.
+String savedFileMessage(L10n l10n, String saved) =>
+    saved.contains('/') || saved.contains(r'\')
+    ? l10n.fileHasBeenSavedAt(saved)
+    : l10n.fileSavedNamed(saved);
 
 extension MatrixFileExtension on MatrixFile {
   /// Сохраняет файл на диск, возвращает итоговый путь (`null` — пользователь
@@ -116,9 +156,14 @@ extension MatrixFileExtension on MatrixFile {
   /// открывает системный диалог «Сохранить как» (web — прямая загрузка
   /// браузером). Снэкбар не показывает — это забота вызывающего (чтобы при
   /// пакетном скачивании не сыпать по уведомлению на файл).
-  Future<String?> saveToDisk(BuildContext context, {Directory? directory}) async {
+  Future<String?> saveToDisk(
+    L10n l10n, {
+    Directory? directory,
+    void Function(String stage)? onStage,
+  }) async {
     final fileName = safeSaveFileName(this);
     if (directory != null) {
+      onStage?.call('write');
       try {
         return await writeToDownloadDirectory(directory, fileName, bytes);
       } on FileSystemException catch (e) {
@@ -135,13 +180,22 @@ extension MatrixFileExtension on MatrixFile {
       downloadBytes(fileName, bytes, _resolveMimeType(this));
       return null;
     }
+    if (!kIsWeb && Platform.isAndroid) {
+      return saveViaAndroidDocument(
+        bytes,
+        fileName,
+        _resolveMimeType(this),
+        onStage: onStage,
+      );
+    }
     // Одного `fileName` мало: с FileType.any NSSavePanel только подставляет имя
     // по умолчанию, но не удерживает расширение (сотрёшь — сохранит без него).
     // FileType.custom + allowedExtensions заставляет панель закрепить расширение.
     // allowedExtensions валиден только с FileType.custom и обязан быть непустым.
     final ext = p.posix.extension(fileName).replaceFirst('.', '');
+    onStage?.call('dialog');
     return FilePicker.platform.saveFile(
-      dialogTitle: L10n.of(context).saveFile,
+      dialogTitle: l10n.saveFile,
       fileName: fileName,
       type: ext.isEmpty ? filePickerFileType : FileType.custom,
       allowedExtensions: ext.isEmpty ? null : [ext],
@@ -149,29 +203,48 @@ extension MatrixFileExtension on MatrixFile {
     );
   }
 
-  void save(BuildContext context) async {
-    final scaffoldMessenger = ScaffoldMessenger.of(context);
-    final l10n = L10n.of(context);
+  /// Messenger и тексты берутся синхронно, до первого `await`: виджет, с
+  /// которого нажали, может исчезнуть, пока файл сохраняется.
+  Future<FileActionResult> save(
+    BuildContext context, {
+    void Function(String stage)? onStage,
+  }) => saveWith(
+    ScaffoldMessenger.of(context),
+    L10n.of(context),
+    onStage: onStage,
+  );
+
+  Future<FileActionResult> saveWith(
+    ScaffoldMessengerState scaffoldMessenger,
+    L10n l10n, {
+    void Function(String stage)? onStage,
+  }) async {
     // Одиночное скачивание — всегда системный диалог «Сохранить как»
     // (directory: null). Пакетное скачивание (LABA-2202) отдельно вызывает
     // saveToDisk с директорией для тихого сохранения в «Загрузки».
     final String? downloadPath;
     try {
-      downloadPath = await saveToDisk(context);
+      downloadPath = await saveToDisk(l10n, onStage: onStage);
     } catch (e, s) {
-      // `save` никто не ждёт (`void async`): без catch исключение ушло бы в
+      // Результат `save` часто никто не ждёт: без catch исключение ушло бы в
       // zone, и пользователь не увидел бы ничего (заявка №51).
       Logs().e('Failed to save file', e, s);
       scaffoldMessenger.showSnackBar(
         SnackBar(content: Text(l10n.fileSaveFailed)),
       );
-      return;
+      return FileActionResult.failed('write', e);
     }
-    if (downloadPath == null) return;
+    // На Web путь неизвестен всегда — это не отмена.
+    if (downloadPath == null) {
+      return kIsWeb
+          ? const FileActionResult.ok()
+          : const FileActionResult.canceled();
+    }
 
     scaffoldMessenger.showSnackBar(
-      SnackBar(content: Text(l10n.fileHasBeenSavedAt(downloadPath))),
+      SnackBar(content: Text(savedFileMessage(l10n, downloadPath))),
     );
+    return const FileActionResult.ok();
   }
 
   FileType get filePickerFileType {
@@ -181,20 +254,39 @@ extension MatrixFileExtension on MatrixFile {
     return FileType.any;
   }
 
-  void share(BuildContext context) async {
-    // Workaround for iPad from
-    // https://github.com/fluttercommunity/plus_plugins/tree/main/packages/share_plus/share_plus#ipad
-    final box = context.findRenderObject() as RenderBox?;
+  Future<FileActionResult> share(BuildContext context) => shareWith(
+    ScaffoldMessenger.of(context),
+    L10n.of(context),
+    sharePositionOrigin(context),
+  );
 
-    await SharePlus.instance.share(
-      ShareParams(
-        files: [XFile.fromData(bytes, name: name, mimeType: mimeType)],
-        sharePositionOrigin: box == null
-            ? null
-            : box.localToGlobal(Offset.zero) & box.size,
-      ),
-    );
-    return;
+  Future<FileActionResult> shareWith(
+    ScaffoldMessengerState scaffoldMessenger,
+    L10n l10n,
+    Rect? origin,
+  ) async {
+    // `XFile.fromData` на IO игнорирует `name`, и получатель видит случайное
+    // имя — задаём его через fileNameOverrides.
+    final fileName = safeSaveFileName(this);
+    try {
+      final result = await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile.fromData(bytes, name: fileName, mimeType: mimeType)],
+          fileNameOverrides: [fileName],
+          sharePositionOrigin: origin,
+        ),
+      );
+      // `unavailable` — система не сообщила исход: успехом не считаем.
+      return result.status == ShareResultStatus.success
+          ? const FileActionResult.ok()
+          : const FileActionResult.canceled();
+    } catch (e, s) {
+      Logs().e('Failed to share file', e, s);
+      scaffoldMessenger.showSnackBar(
+        SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
+      );
+      return FileActionResult.failed('handoff', e);
+    }
   }
 
   /// MIME передаём явно: без него конструктор SDK сниффит magic-байты, а

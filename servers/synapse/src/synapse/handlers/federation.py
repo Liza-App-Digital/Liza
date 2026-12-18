@@ -61,6 +61,10 @@ from synapse.events import EventBase
 from synapse.events.snapshot import EventContext, UnpersistedEventContextBase
 from synapse.events.validator import EventValidator
 from synapse.federation.federation_client import InvalidResponseError
+from synapse.handlers.liza_history_access import (
+    assert_federation_allowed_for_history_room,
+    is_protected_history_room,
+)
 from synapse.handlers.pagination import PURGE_PAGINATION_LOCK_NAME
 from synapse.http.servlet import assert_params_in_dict
 from synapse.logging.context import nested_logging_context
@@ -208,6 +212,9 @@ class FederationHandler:
         Returns:
             True if we actually tried to backfill something, otherwise False.
         """
+        if await is_protected_history_room(self.store, room_id):
+            return False
+
         # Starting the processing time here so we can include the room backfill
         # linearizer lock queue in the timing
         processing_start_time = self.clock.time_msec() if record_time else 0
@@ -545,6 +552,8 @@ class FederationHandler:
 
         Invites must be signed by the invitee's server before distribution.
         """
+        await assert_federation_allowed_for_history_room(self.store, event.room_id)
+
         try:
             pdu = await self.federation_client.send_invite(
                 destination=target_host,
@@ -557,8 +566,8 @@ class FederationHandler:
 
         return pdu
 
-    async def on_event_auth(self, event_id: str) -> list[EventBase]:
-        event = await self.store.get_event(event_id)
+    async def on_event_auth(self, room_id: str, event_id: str) -> list[EventBase]:
+        event = await self.store.get_event(event_id, check_room_id=room_id)
         auth = await self.store.get_auth_chain(
             event.room_id, list(event.auth_event_ids()), include_given=True
         )
@@ -587,6 +596,8 @@ class FederationHandler:
 
             content: The event content to use for the join event.
         """
+        await assert_federation_allowed_for_history_room(self.store, room_id)
+
         # TODO: We should be able to call this on workers, but the upgrading of
         # room stuff after join currently doesn't work on workers.
         # TODO: Before we relax this condition, we need to allow re-syncing of
@@ -828,6 +839,8 @@ class FederationHandler:
             SynapseError: If the chosen remote server returns a 3xx/4xx code.
             RuntimeError: If no servers were reachable.
         """
+        await assert_federation_allowed_for_history_room(self.store, room_id)
+
         logger.debug("Knocking on room %s on behalf of user %s", room_id, knockee)
 
         # Inform the remote server of the room versions we support
@@ -1402,8 +1415,7 @@ class FederationHandler:
             filter_out_erased_senders=True,
             filter_out_remote_partial_state_events=True,
         )
-        event = events[0]
-        return event
+        return events[0] if events else None
 
     async def on_get_missing_events(
         self,
@@ -1536,6 +1548,10 @@ class FederationHandler:
 
         """
         assert_params_in_dict(event_dict, ["room_id"])
+        await assert_federation_allowed_for_history_room(
+            self.store, event_dict["room_id"]
+        )
+
         room_version_obj = await self.store.get_room_version(event_dict["room_id"])
 
         # NB: event_dict has a particular specced format we might need to fudge

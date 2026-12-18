@@ -21,6 +21,8 @@ import 'package:liza/pages/chat/fluid_page_view.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_window_bridge.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_window_view.dart';
+import 'package:liza/utils/fluid_page.dart';
+import 'package:liza/utils/fluid_page_export.dart';
 import 'package:liza/utils/monitoring.dart';
 
 /// Первый аргумент `main`, с которым desktop_multi_window запускает движок
@@ -58,9 +60,12 @@ class MiniAppWindowConfig {
   final bool dark;
   final int seedColor;
 
-  /// Жидкая страница ([MiniAppKind.html]): окно рисует статичный документ,
-  /// запрошенный у главного окна, а не mini App.
+  /// Жидкая страница ([MiniAppKind.html]): окно рисует HTML-документ,
+  /// запрошенный у главного окна, с учётом политики v1/v2.
   final MiniAppKind kind;
+  final FluidPagePolicy pagePolicy;
+  final bool pageProtectContent;
+  final String? pageAuthor;
 
   const MiniAppWindowConfig({
     required this.appId,
@@ -78,26 +83,37 @@ class MiniAppWindowConfig {
     required this.dark,
     required this.seedColor,
     this.kind = MiniAppKind.miniApp,
+    this.pagePolicy = FluidPagePolicy.static,
+    this.pageProtectContent = false,
+    this.pageAuthor,
   });
 
-  factory MiniAppWindowConfig.of(MiniAppInstance app, ThemeData? theme) =>
-      MiniAppWindowConfig(
-        appId: app.appId,
-        appUrl: app.appUrl,
-        appName: app.appName,
-        appType: app.appType,
-        appStartPath: app.appStartPath,
-        startParam: app.startParam,
-        botMxid: app.botMxid,
-        joinRequestQueryId: app.joinRequestQueryId,
-        interactiveSessionId: app.interactiveSessionId,
-        accountUserId: app.accountUserId,
-        roomId: app.room.id,
-        contentKey: app.contentKey,
-        dark: theme?.brightness == Brightness.dark,
-        seedColor: (theme?.colorScheme.primary ?? Colors.indigo).toARGB32(),
-        kind: app.kind,
-      );
+  factory MiniAppWindowConfig.of(MiniAppInstance app, ThemeData? theme) {
+    final pageEvent = app.pageEvent;
+    return MiniAppWindowConfig(
+      appId: app.appId,
+      appUrl: app.appUrl,
+      appName: app.appName,
+      appType: app.appType,
+      appStartPath: app.appStartPath,
+      startParam: app.startParam,
+      botMxid: app.botMxid,
+      joinRequestQueryId: app.joinRequestQueryId,
+      interactiveSessionId: app.interactiveSessionId,
+      accountUserId: app.accountUserId,
+      roomId: app.room.id,
+      contentKey: app.contentKey,
+      dark: theme?.brightness == Brightness.dark,
+      seedColor: (theme?.colorScheme.primary ?? Colors.indigo).toARGB32(),
+      kind: app.kind,
+      pagePolicy: pageEvent != null
+          ? fluidPagePolicy(pageEvent)
+          : FluidPagePolicy.static,
+      pageProtectContent:
+          pageEvent != null && fluidPageProtectContent(pageEvent),
+      pageAuthor: pageEvent != null ? fluidPageAuthor(pageEvent) : null,
+    );
+  }
 
   factory MiniAppWindowConfig.fromJson(Map<String, Object?> json) =>
       MiniAppWindowConfig(
@@ -117,6 +133,11 @@ class MiniAppWindowConfig {
         seedColor: json['seed_color'] as int,
         kind:
             MiniAppKind.values.asNameMap()[json['kind']] ?? MiniAppKind.miniApp,
+        pagePolicy:
+            FluidPagePolicy.values.asNameMap()[json['page_policy']] ??
+            FluidPagePolicy.static,
+        pageProtectContent: json['page_protect_content'] as bool? ?? false,
+        pageAuthor: json['page_author'] as String?,
       );
 
   Map<String, Object?> toJson() => {
@@ -135,6 +156,9 @@ class MiniAppWindowConfig {
     'dark': dark,
     'seed_color': seedColor,
     'kind': kind.name,
+    'page_policy': pagePolicy.name,
+    'page_protect_content': pageProtectContent,
+    'page_author': pageAuthor,
   };
 }
 
@@ -180,6 +204,14 @@ class MiniAppWindows {
     _started = true;
     _manager.addListener(_reconcile);
     _manager.windowFocusRequests.listen(_focus);
+    _manager.capsuleUploadRequests.listen((app) {
+      if (!app.sessionCurrent || !_manager.detachedApps.contains(app)) return;
+      final window = _windows[app.appId];
+      final controller = window?.controller;
+      if (controller != null && window!.ready) {
+        _invoke(controller, 'capsuleUpload', app.interactiveSessionId);
+      }
+    });
     onWindowsChanged.listen((_) => _forgetClosedWindows());
     unawaited(_hostChannel.setMethodCallHandler(_handleHostCall));
   }
@@ -362,7 +394,18 @@ class MiniAppWindows {
     }
   }
 
-  RoomMiniAppHostApi _hostFor(String appId, Map<String, Object?> args) {
+  /// Вызовы окна, на которые оно не ждёт ответа. От уже сменившейся сессии
+  /// они приходят штатно (окно закрывается асинхронно) — это не ошибка (#2378).
+  static const _notifications = {
+    'windowVisibility',
+    'widgetPointer',
+    'widgetStage',
+    'widgetMessage',
+    'widgetEngineReady',
+  };
+
+  /// Приложение этой сессии окна, `null` — сессия сменилась.
+  MiniAppInstance? _sessionApp(String appId, Map<String, Object?> args) {
     final app = _manager.detachedApps
         .where((a) => a.appId == appId)
         .firstOrNull;
@@ -371,8 +414,14 @@ class MiniAppWindows {
         args['content_key'] != app.contentKey ||
         args['session_id'] != app.interactiveSessionId ||
         args['account_user_id'] != app.accountUserId) {
-      throw StateError('Mini App window session changed');
+      return null;
     }
+    return app;
+  }
+
+  RoomMiniAppHostApi _hostFor(String appId, Map<String, Object?> args) {
+    final app = _sessionApp(appId, args);
+    if (app == null) throw StateError('Mini App window session changed');
     return RoomMiniAppHostApi(
       room: app.room,
       appId: app.appId,
@@ -492,6 +541,10 @@ class MiniAppWindows {
       _sync(appId, window);
       return true;
     }
+    if (_notifications.contains(call.method) &&
+        _sessionApp(appId, args) == null) {
+      return null;
+    }
     if (call.method != 'reportError') _hostFor(appId, args);
     switch (call.method) {
       case 'windowVisibility':
@@ -512,6 +565,25 @@ class MiniAppWindows {
             ?.pageEvent;
         if (event == null) throw StateError('нет страницы для окна $appId');
         return loadFluidPageDocument(event);
+      case 'fetchPageExport':
+        final event = _manager.detachedApps
+            .where((a) => a.appId == appId)
+            .firstOrNull
+            ?.pageEvent;
+        if (event == null || fluidPageProtectContent(event)) return null;
+        final bytes = await loadFluidPageBytes(event);
+        final rawName = event.content['filename'];
+        final filename = rawName is String && rawName.trim().isNotEmpty
+            ? rawName.trim()
+            : 'page.html';
+        return {'filename': filename, 'bytes_b64': base64Encode(bytes)};
+      case 'openPageInBrowser':
+        final event = _manager.detachedApps
+            .where((a) => a.appId == appId)
+            .firstOrNull
+            ?.pageEvent;
+        if (event == null || fluidPageProtectContent(event)) return false;
+        return openFluidPageInBrowser(event);
       case 'sendData':
         final content = jsonDecode(args['content'] as String);
         await _hostFor(
@@ -636,10 +708,18 @@ class RemoteMiniAppHostApi
   Future<String> createInviteLink(String? startPath) async =>
       (await _call<String>('createInviteLink', {'start_path': startPath}))!;
 
-  /// Документ жидкой страницы (с CSP): у окна нет Matrix-клиента, событие
+  /// Документ жидкой страницы: у окна нет Matrix-клиента, событие
   /// скачивает и расшифровывает главное окно.
   Future<String> fetchPageDocument() async =>
       (await _call<String>('fetchPageDocument'))!;
+
+  Future<Map<String, Object?>?> fetchPageExport() async {
+    final res = await _call<Map>('fetchPageExport');
+    return res == null ? null : Map<String, Object?>.from(res);
+  }
+
+  Future<bool> openPageInBrowser() async =>
+      await _call<bool>('openPageInBrowser') == true;
 
   /// Документ живого виджета. Подпись, Web Storage и запросы боту остаются в
   /// главном окне; окно получает готовый и уже проверенный документ.
@@ -744,6 +824,7 @@ enum MiniAppWindowEdge { top, topLeft, topRight }
 /// [onResizeStart] — полоса верхнего края (Windows), скрыта у развёрнутого окна.
 class MiniAppWindowHeader extends StatefulWidget {
   final String title;
+  final String? subtitle;
   final String attachTooltip;
   final String closeTooltip;
   final String? maximizeTooltip;
@@ -757,6 +838,7 @@ class MiniAppWindowHeader extends StatefulWidget {
 
   const MiniAppWindowHeader({
     required this.title,
+    this.subtitle,
     required this.attachTooltip,
     required this.closeTooltip,
     this.maximizeTooltip,
@@ -835,14 +917,34 @@ class _MiniAppWindowHeaderState extends State<MiniAppWindowHeader> {
               alignment: Alignment.centerLeft,
               child: Padding(
                 padding: const EdgeInsets.only(left: 16),
-                child: Text(
-                  widget.title,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.title,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        height: 1.15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (widget.subtitle != null && widget.subtitle!.isNotEmpty)
+                      Text(
+                        widget.subtitle!,
+                        key: const ValueKey('fluid-page-author'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          height: 1.15,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                  ],
                 ),
               ),
             ),
@@ -1047,6 +1149,12 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
     switch (call.method) {
       case 'interactiveVisibility':
         return _nativeVisibility();
+      case 'capsuleUpload':
+        if (!_closing &&
+            mounted &&
+            call.arguments == _config.interactiveSessionId) {
+          await _contentKey.currentState?.requestCapsuleUpload();
+        }
       case 'navigate':
         if (_closing || !mounted) return null;
         final config = MiniAppWindowConfig.fromJson(
@@ -1102,6 +1210,7 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
         return FluidPageView(
           key: ValueKey(_config.contentKey),
           pageKey: _config.contentKey,
+          policy: _config.pagePolicy,
           loadDocument: _host.fetchPageDocument,
         );
       case MiniAppKind.widget:
@@ -1216,6 +1325,9 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
                   children: [
                     MiniAppWindowHeader(
                       title: _config.appName,
+                      subtitle: _config.kind == MiniAppKind.html
+                          ? _config.pageAuthor
+                          : null,
                       attachTooltip: l10n.miniAppAttach,
                       closeTooltip: l10n.close,
                       onAttach: _config.kind == MiniAppKind.html
@@ -1241,7 +1353,7 @@ class _MiniAppWindowAppState extends State<MiniAppWindowApp> {
                   ],
                 ),
                 // Индикатор системного края изменения ширины, без перехвата мыши.
-                if (_config.kind == MiniAppKind.miniApp && !_maximized)
+                if (!_maximized)
                   Positioned(
                     left: 0,
                     top: 0,

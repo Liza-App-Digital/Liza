@@ -4,7 +4,7 @@ publish_to: none
 # On version bump please also increase:
 # 1. The build number (for F-Droid)
 # 2. The version in /snap/snapcraft.yaml
-version: 2.4.1+3823
+version: 2.4.1+3834
 environment:
   # matrix ≥7.5 требует Dart 3.11 (Flutter 3.41) — нижняя граница не ниже SDK.
   sdk: ">=3.11.0 <4.0.0"
@@ -81,6 +81,8 @@ dependencies:
   path: ^1.9.0
   path_provider: ^2.1.2
   permission_handler: ^12.0.1
+  pf2_recurrent_flutter:
+    path: packages/pf2_recurrent_flutter
   phone_numbers_parser: ^9.0.25
   pretty_qr_code: ^3.5.0
   provider: ^6.0.2

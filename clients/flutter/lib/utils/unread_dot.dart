@@ -3,91 +3,151 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/news_audience.dart';
+import 'package:liza/utils/read_marker_logic.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
 /// Что рисует точка/пузырь комнаты в списке чатов. Единый предикат для
-/// `UnreadBubble` и датчика `unread_dot`: второй формулы нет.
+/// `UnreadBubble`, фильтра «Непрочитанные» и датчика `unread_dot`: второй
+/// формулы нет.
+///
+/// Яркий индикатор (пилюля с числом или яркая точка) — ровно комнаты, которые
+/// идут в число на иконке приложения (`countsTowardAppBadge`), поэтому иконка
+/// всегда равна числу ярких строк во «Все» (LABA-3009, RL-badge-equals-list).
+/// Приглушённый счётчик — «есть новое без уведомления» (заглушённый чат,
+/// m.notice бота): в иконку не идёт, как приглушённый счётчик в популярных
+/// мессенджерах. Серверный `notificationCount` при квитанции на последнем
+/// событии больше НЕ рисуется: раньше строка держала «1», которой не было на
+/// иконке.
 class UnreadDotState {
   const UnreadDotState({
     required this.unread,
     required this.hasNotifications,
     required this.hasNewMessages,
     required this.branch,
+    this.count,
   });
 
   factory UnreadDotState.of(Room room) {
     final newsHiddenTail = room.hasNewsAudienceHiddenTail;
     final hasNew = room.hasUnseenMessages && !newsHiddenTail;
+    // Хвост Liza News не для этого устройства исключён в самом предикате
+    // иконки (`_isUnreadForBadge`) — второй фильтр здесь развёл бы строку и
+    // иконку.
+    // Если вручную пометили уже прочитанное, старый счётчик из sync
+    // не должен снова перекрывать точку напоминания.
+    final count = room.markedUnread && !hasNew && room.visibleInChatList
+        ? 0
+        : room.badgeRowCount;
     return UnreadDotState(
-      unread: room.isUnread && !newsHiddenTail,
-      hasNotifications: room.notificationCount > 0 && !newsHiddenTail,
+      unread: count != null,
+      hasNotifications: (count ?? 0) > 0,
       hasNewMessages: hasNew,
       branch: hasNew ? room.unseenBranch : 'none',
+      count: count,
     );
   }
 
+  /// Яркий индикатор: комната в числе на иконке.
   final bool unread;
+
+  /// Яркий индикатор с числом ([count] > 0).
   final bool hasNotifications;
+
+  /// Есть новые сообщения после своей квитанции (приглушённый счётчик, если не [unread]).
   final bool hasNewMessages;
+
+  /// Число в пилюле: `null` — комната не в иконке.
+  final int? count;
 
   /// Ветка `unseenWithOverlay`, давшая `hasNewMessages` (иначе `none`).
   final String branch;
 
   bool get shown => unread || hasNewMessages;
 
-  /// Точка без серверного основания: счётчик /sync нулевой, ручной метки нет.
-  bool isCandidate(Room room) =>
-      shown &&
-      !hasNotifications &&
-      !room.markedUnread &&
-      room.highlightCount == 0;
+  /// Для тихих событий Matrix может прислать только факт нового сообщения.
+  /// Без точного числа показываем нижнюю границу, точка остаётся для напоминаний.
+  String? get displayLabel {
+    if (hasNotifications) return count.toString();
+    return hasNewMessages ? '1+' : null;
+  }
 }
 
-/// Датчик `unread_dot`: точка у комнаты держится, хотя серверный счётчик
-/// нулевой. Только читает — рендер и модели прочтения не меняет.
+/// Датчик `unread_dot`: «прочитал чат — точка в списке погасла».
+///
+/// Попытка — чат, открытый с точкой, где человек хоть раз видел новейшие
+/// сообщения при развёрнутом окне (там же, где уходит квитанция). Через [holdMs]
+/// после выхода или сворачивания смотрим на ту же точку, что рисует
+/// `UnreadBubble`. Счётчик сервера > 0 — сбой, только если известно, где стоит
+/// своя квитанция (`receipt`); иначе «не знаем».
+/// Фонового скана нет: до 04.12 датчик мерил все комнаты и называл «залипшей»
+/// правдивую точку в непрочитанных заглушённых/m.notice-чатах и скрытых Stories
+/// (135 из 147 ложных `stale`). Только читает — рендер и прочтение не меняет.
 abstract final class JourneyUnreadDot {
   static const holdMs = 30 * 1000;
 
-  static final _since = <String, _Dot>{};
-  static final _reported = <String>{};
-  static final _subs = <String, StreamSubscription>{};
+  /// Короче — «пролистнул мимо»: квитанция ещё не успела уйти.
+  static const dwellMs = 1500;
 
-  /// Комната, открытая на экране прямо сейчас (точку в ней не меряем).
-  static String? Function() activeRoomId = () => null;
+  /// Перевзвод, пока квитанция комнаты ещё в outbox (своя придёт ближайшим sync).
+  static const outboxHoldMs = 10 * 1000;
+
+  /// Сколько раз перевзводим проверку, пока приложение в фоне.
+  static const maxRearms = 20;
+  static const maxPending = 50;
+
+  static final _pending = <String, _Read>{};
+  static final _reported = <String>{};
+  static final _clients = <String>{};
+
   static bool Function() inForeground = () =>
       WidgetsBinding.instance.lifecycleState == null ||
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   static bool Function(Client client) reportsFor =
       MediaQoeReporter.journey.reportsFor;
+  static bool Function(Client client) online = (client) =>
+      client.onSyncStatus.value?.status != SyncStatus.error;
 
-  static void attach(Client client) {
-    final name = client.clientName;
-    if (_subs.containsKey(name)) return;
-    _subs[name] = client.onSync.stream.listen(
-      (_) => _guard(() => scan(client)),
-    );
-    _clients[name] = client;
-  }
-
-  static final _clients = <String, Client>{};
+  static void attach(Client client) => _clients.add(client.clientName);
 
   static void detach(String clientName) {
-    _since.removeWhere((k, _) => k.startsWith('$clientName|'));
     _clients.remove(clientName);
-    unawaited(_subs.remove(clientName)?.cancel());
+    _pending.removeWhere((k, v) {
+      if (!k.startsWith('$clientName|')) return false;
+      v.timer?.cancel();
+      return true;
+    });
   }
 
   @visibleForTesting
   static void resetForTest() {
-    for (final n in _clients.keys.toList()) {
-      detach(n);
+    for (final v in _pending.values) {
+      v.timer?.cancel();
     }
-    _since.clear();
+    _pending.clear();
     _reported.clear();
+    _clients.clear();
+  }
+
+  @visibleForTesting
+  static int get pendingCount => _pending.length;
+
+  static String _key(Room room) => '${room.client.clientName}|${room.id}';
+
+  /// Вход в чат: снимок точки до того, как чат начнёт отмечать прочитанное.
+  static UnreadDotVisit enter(Room room) {
+    var shown = false;
+    _guard(() {
+      _pending.remove(_key(room))?.timer?.cancel();
+      shown = UnreadDotState.of(room).shown;
+    });
+    return UnreadDotVisit._(room, Journey.clock(), shown);
   }
 
   static void _guard(void Function() f) {
@@ -96,36 +156,179 @@ abstract final class JourneyUnreadDot {
     } catch (_) {}
   }
 
-  @visibleForTesting
-  static void scan(Client client) {
-    if (!reportsFor(client)) return;
+  static void _left(UnreadDotVisit visit, bool sawNewest, String phase) {
+    final room = visit.room;
     final now = Journey.clock();
-    if (!inForeground()) {
-      // Скан идёт по sync (long-poll ≤30 с), без таймера: отсчёт по wall-clock
-      // и сбрасывается в фоне. Таймер в фоне замерзает: отсчёт «30 с» начинаем заново после возврата.
-      _since.removeWhere((k, _) => k.startsWith('${client.clientName}|'));
+    final read = sawNewest || visit.latched;
+    final gate = read ? null : visit._blockedBy;
+    if (!visit.shownAtEntry || !(read || gate != null)) return;
+    if (now - visit.enteredAt < dwellMs) return;
+    if (!reportsFor(room.client)) return;
+    if (room.membership != Membership.join || room.isHiddenChat) return;
+    final last = room.lastEvent?.eventId;
+    if (last == null) return;
+    final key = _key(room);
+    _pending.remove(key)?.timer?.cancel();
+    if (gate != null) {
+      // Квитанции не было — ждать нечего: точка останется, и это уже известно.
+      final blocked = _Read(room, last, now, phase);
+      _report(
+        room,
+        'read_blocked',
+        UnreadDotState.of(room).branch,
+        0,
+        blocked,
+        gate: gate,
+      );
       return;
     }
-    final active = activeRoomId();
-    final live = <String>{};
-    for (final room in client.rooms) {
-      if (room.id == active || room.membership != Membership.join) continue;
-      final state = UnreadDotState.of(room);
-      final key = '${client.clientName}|${room.id}';
-      if (!state.isCandidate(room)) {
-        final was = _since.remove(key);
-        if (was != null && was.reported == null) {
-          _report(room, 'cleared', state.branch, now - was.at, was);
-        }
-        continue;
-      }
-      live.add(key);
-      final dot = _since.putIfAbsent(key, () => _Dot(now, state.branch));
-      if (now - dot.at < holdMs || dot.reported != null) continue;
-      final ambiguous = room.encrypted;
-      dot.reported = ambiguous ? 'ambiguous' : 'stale';
-      _report(room, dot.reported!, state.branch, now - dot.at, dot);
+    if (_pending.length >= maxPending) {
+      final oldest = _pending.keys.first;
+      _pending.remove(oldest)?.timer?.cancel();
     }
+    final pending = _pending[key] = _Read(room, last, now, phase);
+    _arm(key, pending);
+  }
+
+  static void _arm(String key, _Read read) {
+    read.timer = Timer(
+      const Duration(milliseconds: holdMs),
+      () => _guard(() => _check(key, read)),
+    );
+  }
+
+  static void _check(String key, _Read read) {
+    if (!identical(_pending[key], read)) return;
+    if (!inForeground()) {
+      if (read.rearms++ < maxRearms) {
+        _arm(key, read);
+      } else {
+        _pending.remove(key);
+        // Не вернулся за ~10 мин: проверить не успели. Пишем, а не теряем молча,
+        // иначе из выборки уходят именно долгие случаи.
+        final room = read.room.client.getRoomById(read.room.id);
+        if (room != null) {
+          _report(
+            room,
+            'read_expired',
+            'none',
+            Journey.clock() - read.leftAt,
+            read,
+          );
+        }
+      }
+      return;
+    }
+    final room = read.room.client.getRoomById(read.room.id);
+    // Квитанция ещё в пути (досылка после возврата из фона, outbox): точка,
+    // проверенная в первом кадре после resumed, давала ложный
+    // read_receipt_missing. Один перевзвод — не бесконечное ожидание.
+    if (room != null &&
+        !read.outboxWaited &&
+        ReadReceiptOutbox.instance.hasOpen(room)) {
+      read.outboxWaited = true;
+      read.timer = Timer(
+        const Duration(milliseconds: outboxHoldMs),
+        () => _guard(() => _check(key, read)),
+      );
+      return;
+    }
+    _pending.remove(key);
+    if (room == null || room.membership != Membership.join) return;
+    final state = UnreadDotState.of(room);
+    final String outcome;
+    if (room.lastEvent?.eventId != read.lastEventId || room.markedUnread) {
+      outcome = 'read_superseded';
+    } else if (!online(room.client)) {
+      outcome = 'read_offline';
+    } else if (!state.shown) {
+      // Раньше счётчика: точку не видно (хвост Liza News) — человек доволен.
+      outcome = 'read_cleared';
+    } else if (room.lastEvent?.type == EventTypes.Encrypted) {
+      outcome = 'ambiguous';
+    } else if (room.notificationCount > 0 || room.highlightCount > 0) {
+      outcome = switch (receiptAt(room)) {
+        'last' => 'read_counter_stuck',
+        'older' => 'read_receipt_missing',
+        _ => 'read_server_unread',
+      };
+    } else {
+      outcome = 'read_stuck';
+    }
+    _report(room, outcome, state.branch, Journey.clock() - read.leftAt, read);
+  }
+
+  /// «Видел новейшие» считается только там, где квитанция до последнего события
+  /// уходит: окно развёрнуто, не тред, нет баннера, позиционирование при открытии
+  /// закончено. Иначе квитанция законно молчит — и точка честно держится.
+  static bool readableForDot({
+    required bool positioning,
+    required bool inThread,
+    required bool banner,
+    required ReadableForeground readable,
+  }) =>
+      blockedGate(
+        positioning: positioning,
+        inThread: inThread,
+        banner: banner,
+        readable: readable,
+      ) ==
+      null;
+
+  /// Что запрещает квитанцию человеку внизу ленты, или null. Порядок — от
+  /// временного запрета к внешнему; условия те же, что в [readableForDot].
+  static String? blockedGate({
+    required bool positioning,
+    required bool inThread,
+    required bool banner,
+    required ReadableForeground readable,
+  }) {
+    if (positioning) return 'positioning';
+    if (inThread) return 'thread';
+    if (banner) return 'banner';
+    if (readable != ReadableForeground.full) return 'lifecycle';
+    return null;
+  }
+
+  /// Где своя квитанция относительно последнего события: `last`, `older` или
+  /// `unknown` (в памяти клиента её нет). Тяжёлый `receiptState` — раз на попытку.
+  @visibleForTesting
+  static String receiptAt(Room room) {
+    final last = room.lastEvent;
+    final me = room.client.userID;
+    if (last == null || me == null) return 'unknown';
+    if (last.senderId == me) return 'last';
+    final receipts = room.receiptState;
+    final own =
+        (receipts.global.latestOwnReceipt ??
+                receipts.mainThread?.latestOwnReceipt)
+            ?.eventId;
+    if (own == null) return 'unknown';
+    if (own == last.eventId) return 'last';
+    return 'older';
+  }
+
+  @visibleForTesting
+  static String lastType(Event? event) {
+    if (event?.type != EventTypes.Message) return 'other';
+    return switch (event!.messageType) {
+      MessageTypes.Text || MessageTypes.Emote => 'text',
+      MessageTypes.Notice => 'notice',
+      MessageTypes.Image ||
+      MessageTypes.Video ||
+      MessageTypes.Audio ||
+      MessageTypes.File => 'media',
+      _ => 'other',
+    };
+  }
+
+  /// Класс последнего события: у правки `last_type` = text, отличить её
+  /// и импорт истории можно только по связи (Эталон UNREAD-DOT 08.12).
+  @visibleForTesting
+  static String lastRel(Event? event) {
+    if (event?.relationshipType == RelationshipTypes.edit) return 'edit';
+    if (event?.historyImport != null) return 'import';
+    return 'none';
   }
 
   static void _report(
@@ -133,9 +336,10 @@ abstract final class JourneyUnreadDot {
     String outcome,
     String branch,
     int waitMs,
-    _Dot dot,
-  ) {
-    final dedupe = '${room.client.clientName}|${room.id}|$outcome|$branch';
+    _Read read, {
+    String? gate,
+  }) {
+    final dedupe = '${_key(room)}|${read.lastEventId}|$outcome';
     if (!_reported.add(dedupe)) return;
     if (_reported.length > 500) _reported.clear();
     Journey.record('unread_dot', outcome, {
@@ -150,14 +354,61 @@ abstract final class JourneyUnreadDot {
           : 'other',
       'wait_ms': waitMs.clamp(0, 86400000),
       'e2ee': room.encrypted,
+      'phase': read.phase,
+      'notif': room.notificationCount.clamp(0, 99),
+      'hl': room.highlightCount.clamp(0, 99),
+      'last_type': lastType(room.lastEvent),
+      'last_rel': lastRel(room.lastEvent),
+      'receipt': receiptAt(room),
+      'outbox': read.outboxWaited,
+      'gate': ?gate,
       ...MediaQoe.tags(roomId: room.id),
     });
   }
 }
 
-class _Dot {
-  _Dot(this.at, this.branch);
-  final int at;
-  final String branch;
-  String? reported;
+/// Один заход в чат. [leave] — ровно один раз: выход (`exit`) или
+/// сворачивание приложения (`bg`), что раньше.
+class UnreadDotVisit {
+  UnreadDotVisit._(this.room, this.enteredAt, this.shownAtEntry);
+  final Room room;
+  final int enteredAt;
+  final bool shownAtEntry;
+  bool _done = false;
+
+  /// Человек видел новейшие сообщения там, где уходит квитанция. Прокрутка
+  /// вверх не снимает: «прочитал» уже случилось.
+  bool latched = false;
+
+  /// Вызывающий проверяет те же условия, что гейт квитанции (окно развёрнуто,
+  /// не тред, не баннер, не позиционирование при открытии).
+  void sawNewest() => latched = true;
+
+  String? _blockedBy;
+
+  /// Человек внизу ленты, но квитанцию держит [gate]
+  /// ([JourneyUnreadDot.blockedGate]). Важна последняя причина: временная
+  /// (открытие) могла смениться постоянной (полоса).
+  void sawBottom(String gate) => _blockedBy = gate;
+
+  void leave({required bool sawNewest, String phase = 'exit'}) {
+    if (_done) return;
+    _done = true;
+    JourneyUnreadDot._guard(
+      () => JourneyUnreadDot._left(this, sawNewest, phase),
+    );
+  }
+}
+
+class _Read {
+  _Read(this.room, this.lastEventId, this.leftAt, this.phase);
+  final Room room;
+  final String lastEventId;
+  final int leftAt;
+  final String phase;
+  Timer? timer;
+  int rearms = 0;
+
+  /// Проверку откладывали из-за несошедшейся квитанции в outbox.
+  bool outboxWaited = false;
 }

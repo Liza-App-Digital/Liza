@@ -1,0 +1,248 @@
+// ledger:RL-startup-never-silent-exit — сбой старта не закрывает приложение
+// (LABA-3005).
+// ignore_for_file: depend_on_referenced_packages
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:liza/pages/init_error/startup_failure_app.dart';
+import 'package:liza/utils/client_manager.dart';
+import 'package:liza/utils/keychain_locked.dart';
+import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/cipher.dart';
+import 'package:liza/utils/startup_gate.dart';
+
+class _Paths extends PathProviderPlatform {
+  _Paths(this.path);
+  final String path;
+  @override
+  Future<String?> getLibraryPath() async => path;
+  @override
+  Future<String?> getApplicationSupportPath() async => path;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  // AC:RL-startup-never-silent-exit/1
+  test('повторы внутри процесса не приближают пересоздание пароля', () async {
+    final dir = Directory.systemTemp.createTempSync('keychain');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    File('${dir.path}/liza.sqlite').writeAsStringSync('x');
+    PathProviderPlatform.instance = _Paths(dir.path);
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+    resetLockedBootCountedForTest();
+    final prefs = await SharedPreferences.getInstance();
+
+    for (var i = 0; i < 6; i++) {
+      // «Прошло больше 10 минут» с прошлого засчитанного раза.
+      await prefs.setInt('keychain_locked_last_boot_ms', 0);
+      await expectLater(getDatabaseCipher(), throwsA(anything));
+    }
+    expect(prefs.getInt('keychain_locked_boot_count'), 1);
+    expect(
+      await const FlutterSecureStorage().read(key: 'database_password'),
+      isNull,
+    );
+  });
+
+  // AC:RL-startup-never-silent-exit/2
+  test(
+    'пока старт идёт, повтор не запускает второй; после успеха — никогда',
+    () async {
+      var boots = 0;
+      var fail = true;
+      final gate = Completer<void>();
+      final runner = StartupRunner(() async {
+        boots++;
+        await gate.future;
+        if (fail) throw StateError('db');
+      });
+      final first = runner.run();
+      final second = runner.run();
+      expect(boots, 1);
+      gate.complete();
+      await expectLater(first, throwsStateError);
+      await expectLater(second, throwsStateError);
+      fail = false;
+      await runner.run();
+      await runner.run();
+      expect(boots, 2);
+    },
+  );
+
+  // AC:RL-startup-never-silent-exit/3
+  testWidgets('экран с «Повторить»: по кнопке и при возврате, без таймера', (
+    tester,
+  ) async {
+    var retries = 0;
+    await tester.pumpWidget(
+      StartupFailureApp(
+        locale: const Locale('ru'),
+        onRetry: () async {
+          retries++;
+          throw StateError('still broken');
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(minutes: 30));
+    expect(retries, 0);
+
+    await tester.tap(find.text('Повторить'));
+    await tester.pumpAndSettle();
+    expect(retries, 1);
+
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pumpAndSettle();
+    expect(retries, 2);
+    expect(find.text('Повторить'), findsOneWidget);
+    // Неудавшийся повтор — подсказка про перезапуск.
+    expect(find.textContaining('через 10 минут'), findsOneWidget);
+  });
+
+  // AC:RL-startup-never-silent-exit/5
+  test('посторонняя ошибка не поднимает экран и не метит запуск', () async {
+    final log = <String>[];
+    final gate = StartupGate(
+      markFailed: () => log.add('failed'),
+      markRunning: () async => log.add('running'),
+      showFailure: () => log.add('screen'),
+      showSlow: () => log.add('slow'),
+      report: (e, s, {required fatal}) => log.add('report:$fatal'),
+    );
+    gate.strayError(StateError('preview'), null);
+    expect(log, ['report:false']);
+
+    log.clear();
+    gate.bootFailure(StateError('db'), null);
+    expect(log, ['report:true', 'failed', 'screen']);
+
+    // AC:RL-startup-never-silent-exit/6 — после открытия интерфейса экран
+    // сбоя не поднимается (в том числе после фонового старта Android).
+    await gate.guiShown();
+    log.clear();
+    gate
+      ..bootFailure(StateError('late'), null)
+      ..slowBoot(waitingForActivity: false);
+    expect(log, ['report:false']);
+  });
+
+  // AC:RL-startup-never-silent-exit/7
+  test('долгий старт: ожидание только когда интерфейса ждут', () {
+    var slow = 0;
+    final gate = StartupGate(
+      markFailed: () {},
+      markRunning: () async {},
+      showFailure: () {},
+      showSlow: () => slow++,
+      report: (e, s, {required fatal}) {},
+    );
+    gate.slowBoot(waitingForActivity: true);
+    expect(slow, 0);
+    gate.slowBoot(waitingForActivity: false);
+    expect(slow, 1);
+  });
+
+  testWidgets('экран долгого старта без кнопки', (tester) async {
+    // AC:RL-startup-never-silent-exit/8
+    await tester.pumpWidget(
+      const StartupFailureApp.waiting(locale: Locale('ru')),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(FilledButton), findsNothing);
+    expect(find.textContaining('больше времени'), findsOneWidget);
+  });
+
+  testWidgets('зависший повтор: подсказка через 30 с', (tester) async {
+    // AC:RL-startup-never-silent-exit/8
+    final never = Completer<void>();
+    await tester.pumpWidget(
+      StartupFailureApp(
+        locale: const Locale('ru'),
+        onRetry: () => never.future,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Повторить'));
+    await tester.pump(const Duration(seconds: 29));
+    expect(find.textContaining('через 10 минут'), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.textContaining('через 10 минут'), findsOneWidget);
+  });
+
+  // AC:RL-startup-never-silent-exit/9
+  group('заблокированный Keychain (Мак после сна)', () {
+    final locked = PlatformException(
+      code: 'Unexpected security result code',
+      message: 'Code: -25308, Message: User interaction is not allowed.',
+    );
+
+    tearDown(() => ClientManager.initializationError = null);
+
+    test('распознаётся -25308 и KeychainLocked, чужие ошибки — нет', () {
+      expect(isKeychainLockedError(locked), isTrue);
+      expect(
+        isKeychainLockedError(PlatformException(code: 'KeychainLocked')),
+        isTrue,
+      );
+      expect(isKeychainLockedError(StateError('db')), isFalse);
+      expect(
+        isKeychainLockedError(PlatformException(code: 'other', message: 'x')),
+        isFalse,
+      );
+    });
+
+    testWidgets('после разблокировки старт идёт сам, без нажатия', (
+      tester,
+    ) async {
+      ClientManager.initializationError = locked;
+      var retries = 0;
+      await tester.pumpWidget(
+        StartupFailureApp(
+          locale: const Locale('ru'),
+          onRetry: () async {
+            retries++;
+            if (retries < 3) throw locked;
+          },
+        ),
+      );
+      await tester.pump(const Duration(seconds: 9));
+      expect(retries, 0);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(retries, 1);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pump();
+      expect(retries, 2);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pump();
+      expect(retries, 3);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('другая ошибка — по-прежнему без таймера', (tester) async {
+      ClientManager.initializationError = StateError('db');
+      var retries = 0;
+      await tester.pumpWidget(
+        StartupFailureApp(
+          locale: const Locale('ru'),
+          onRetry: () async => retries++,
+        ),
+      );
+      await tester.pump(const Duration(minutes: 5));
+      expect(retries, 0);
+    });
+  });
+}

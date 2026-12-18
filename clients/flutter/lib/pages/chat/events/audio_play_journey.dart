@@ -1,9 +1,67 @@
 import 'dart:async';
 
+import 'dart:io' show HandshakeException, SocketException, TlsException;
+
+import 'package:http/http.dart' show ClientException;
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/media_qoe_session.dart';
+import 'package:liza/utils/pending_send_echo.dart';
+
+/// Что видно из подготовки файла (скачать → расшифровать): без этого отказ
+/// «network» за 30 с не отличить от медленного соединения, обрыва тела или
+/// двух подряд таймаутов подключения (разбор 04.12: два отказа ровно по 30,0 с).
+class AudioPrepareStats {
+  /// Сколько раз стартовала загрузка (1 или 2: единственный повтор обрыва).
+  int attempts = 0;
+
+  /// От начала подготовки до первого принятого байта; null — байт так и не пришёл.
+  int? firstByteMs;
+
+  /// Сколько байт принято в последней попытке.
+  int bytesRecv = 0;
+
+  /// Размер вложения по `info.size` события.
+  int? fileBytes;
+
+  final Stopwatch _clock = Stopwatch()..start();
+
+  void startAttempt() {
+    attempts++;
+    bytesRecv = 0;
+  }
+
+  void onReceived(int received) {
+    if (received > 0 && firstByteMs == null) {
+      firstByteMs = _clock.elapsedMilliseconds;
+    }
+    bytesRecv = received;
+  }
+}
+
+/// Класс транспортной ошибки для `err_class` (закрытое перечисление сервера).
+String audioPlayErrorClass(Object error) {
+  final text = error.toString().toLowerCase();
+  if (error is TimeoutException || text.contains('timed out')) return 'timeout';
+  if (error is HandshakeException ||
+      error is TlsException ||
+      text.contains('handshake') ||
+      text.contains('certificate')) {
+    return 'tls';
+  }
+  if (text.contains('failed host lookup') || text.contains('nodename')) {
+    return 'dns';
+  }
+  if (error is SocketException ||
+      error is ClientException ||
+      text.contains('connection') ||
+      text.contains('broken pipe')) {
+    return 'closed';
+  }
+  return 'other';
+}
 
 /// Попытки «Эталона» `audio_play`: тап play (или авто-переход цепочки) →
 /// позиция плеера > 0. Возврат `play()` сигналом не годится: just_audio
@@ -106,10 +164,31 @@ class AudioPlayAttempt {
 
   /// Файл готов: [downloadMs] — время подготовки (скачать, расшифровать,
   /// переупаковать).
-  void prepared(int downloadMs) {
+  void prepared(int downloadMs, {AudioPrepareStats? stats}) {
     if (done) return;
     _fields['download_ms'] = downloadMs < 0 ? 0 : downloadMs;
+    if (stats != null) _applyStats(stats);
+    _stageStartedMs = Journey.clock();
     _attempt.stage('source');
+  }
+
+  int? _stageStartedMs;
+  int? _playCalledMs;
+
+  void _applyStats(AudioPrepareStats stats) {
+    if (stats.attempts > 0) _fields['dl_attempts'] = stats.attempts;
+    final first = stats.firstByteMs;
+    if (first != null) _fields['first_byte_ms'] = first;
+    _fields['bytes_recv'] = stats.bytesRecv;
+    final size = stats.fileBytes;
+    if (size != null && size > 0) _fields['file_bytes'] = size;
+  }
+
+  /// Источник поставлен в плеер ([AudioPlayer.setFilePath] вернулся).
+  void sourceReady() {
+    final started = _stageStartedMs;
+    if (done || started == null) return;
+    _fields['source_ms'] = (Journey.clock() - started).clamp(0, 86400000);
   }
 
   /// `play()` вызван — ждём первую ненулевую позицию не дольше таймаута.
@@ -117,6 +196,7 @@ class AudioPlayAttempt {
   void watch(Stream<Duration> position, {Object? player}) {
     if (done) return;
     _player = player;
+    _playCalledMs = Journey.clock();
     _attempt.stage('play');
     _watching = true;
     try {
@@ -134,7 +214,16 @@ class AudioPlayAttempt {
     } catch (_) {}
   }
 
-  void fail(String errorKind) => _finish('failed', errorKind);
+  /// [error] и [stats] — для разбора причины: класс ошибки и на чём оборвалось.
+  void fail(String errorKind, {Object? error, AudioPrepareStats? stats}) {
+    if (done) return;
+    if (stats != null) {
+      _applyStats(stats);
+      _fields['fail_phase'] = stats.bytesRecv > 0 ? 'body' : 'connect';
+    }
+    if (error != null) _fields['err_class'] = audioPlayErrorClass(error);
+    _finish('failed', errorKind);
+  }
 
   void cancel() => _finish('canceled');
 
@@ -151,6 +240,10 @@ class AudioPlayAttempt {
         0,
         86400000,
       );
+      final played = _playCalledMs;
+      if (played != null) {
+        fields['play_ms'] = (Journey.clock() - played).clamp(0, 86400000);
+      }
     }
     if (errorKind != null) fields['error_kind'] = errorKind;
     _attempt.finish(outcome, fields);
@@ -158,6 +251,20 @@ class AudioPlayAttempt {
 }
 
 /// Ошибка подготовки/плеера → короткий `error_kind` ([a-z0-9_]).
+/// Сбой подготовки неотправленного медиа без байтов — не авария плеера:
+/// ни алёрта, ни `failed` в Эталоне (#2080, #2371). По типу исключения, а не
+/// только по памяти `pendingSendFiles`: после перезапуска память пуста, а
+/// исход «байтов нет» решает `pendingSendFile` (память + кэш SDK).
+bool isPendingMediaFailure(Event event, Object error) =>
+    error is PendingMediaBytesMissingException ||
+    event.isPendingMediaWithoutBytes;
+
+/// Вид сбоя play — один для пузыря и автозапуска.
+String audioFailKind(Event event, Object error) =>
+    isPendingMediaFailure(event, error)
+    ? 'pending_media'
+    : audioPlayErrorKind(error);
+
 String audioPlayErrorKind(Object error) {
   if (error is TimeoutException) return 'timeout';
   final name = error.runtimeType.toString().toLowerCase();

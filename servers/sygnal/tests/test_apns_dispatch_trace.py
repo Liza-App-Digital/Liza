@@ -153,6 +153,8 @@ class DispatchTraceTest(unittest.IsolatedAsyncioTestCase):
         pushkin = helper.pushkin(ApnsPushkin)
         n = helper.notification(clearing=True)
         n.devices[0].data["default_payload"] = {"aps": {"badge": 2}}
+        # Апстрим-ветка «только число» живёт лишь при явном флаге (LABA-3009).
+        pushkin.cfg["send_badge_counts"] = True
         pushkin._send_notification = AsyncMock(
             return_value=NotificationResult("id", "200")
         )

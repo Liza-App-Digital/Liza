@@ -152,7 +152,7 @@ class _ImportantUpdateBanner extends StatelessWidget {
       key: const Key('update_banner_important'),
       color: AppConfig.primaryColor,
       child: InkWell(
-        onTap: () => openUpdateUrl(policy.updateUrl),
+        onTap: () => openUpdateTarget(policy),
         child: SafeArea(
           bottom: false,
           child: Padding(

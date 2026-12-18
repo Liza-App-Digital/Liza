@@ -156,6 +156,13 @@ Future<void> pushHelper(
       Logs().e('Push Helper has crashed! Writing into temporary file', e, s);
     }
 
+    // На iOS/macOS баннер уже нарисовала система из APNs — общий был бы вторым.
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.macOS) {
+      if (!transient) rethrow;
+      return;
+    }
+
     l10n ??= await lookupL10n(PlatformDispatcher.instance.locale);
     flutterLocalNotificationsPlugin.show(
       notification.roomId?.hashCode ?? 0,
@@ -381,11 +388,12 @@ Future<void> _tryPushHelper(
                 ))) {
           continue;
         }
-        // Тот же инвариант видимости, что у бейджа (countsTowardAppBadge =
-        // !isHiddenChat && isUnreadOrInvited): нотификацию скрытой комнаты
-        // (stories/обсуждение канала) тоже гасим — её нельзя открыть и
-        // «прочитать», иначе баннер завис бы неснимаемым, как фантомный бейдж.
-        if (room == null || !room.countsTowardAppBadge) {
+        // Нотификацию скрытой комнаты (stories/обсуждение канала) и уже
+        // прочитанной гасим — скрытую нельзя открыть и «прочитать», иначе
+        // баннер завис бы неснимаемым, как фантомный бейдж. Граница баннеров
+        // (`unreadForBanner`) шире числа на иконке: компании и каналы чужой
+        // роли не гасим (LABA-3009 меняет значок, а не уведомления).
+        if (room == null || !room.unreadForBanner) {
           flutterLocalNotificationsPlugin.cancel(
             notificationId,
             tag: activeNotification.tag,

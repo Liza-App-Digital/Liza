@@ -34,6 +34,7 @@ class InviteContact {
 /// на каждую комнату). Порядок: сначала люди — по числу сообщений за окно
 /// ([activity], убывание) → свежесть DM → имя → userId; затем [lizaMxid] →
 /// прочие ИИ → боты, внутри группы по имени → userId.
+/// [hiddenUserIds] — чужие личные боты (LABA-3229): строки нет, чат остаётся в списке чатов.
 /// ledger:RL-invite-contacts-dedup-dm
 List<InviteContact> inviteContactPeers(
   Iterable<Room> rooms, {
@@ -41,12 +42,14 @@ List<InviteContact> inviteContactPeers(
   required bool Function(String userId) isAi,
   required bool Function(String userId) isBotOrAi,
   Map<String, int> activity = const {},
+  Set<String> hiddenUserIds = const {},
 }) {
   final latest = <String, Room>{};
   for (final room in rooms) {
     if (room.membership != Membership.join || room.isSpace) continue;
     final peer = room.directChatMatrixID;
     if (peer == null || peer == room.client.userID) continue;
+    if (hiddenUserIds.contains(peer)) continue;
     if (room.lizaChatType != null || room.isHiddenChat) continue;
     final peerMembership = room
         .getState(EventTypes.RoomMember, peer)

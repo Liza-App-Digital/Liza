@@ -50,6 +50,7 @@ from ._guard import (
     is_space_chunk,
     matches_query,
     may_create_in_company,
+    pick_space_sender,
     root_response,
 )
 
@@ -249,12 +250,68 @@ class SingleSpaceGuardModule:
         }
 
     async def _main_space_creator(self, main_id: str) -> Optional[str]:
-        """user_id создателя главного пространства (sender m.room.create)."""
-        return await self._api.run_db_interaction(
+        """user_id, от имени которого пишется m.space.child в главное пространство.
+
+        Обычно создатель главного (sender m.room.create). Если он деактивирован
+        или вышел — PUT от его имени даёт 403 «not in room», и автопривязка
+        молча мертва (Laba с 22.01.2026: создатель @roman заменён аккаунтом
+        roman.mamutkin, чаты новых сотрудников 10 месяцев не вкладывались).
+        Тогда — участник с наибольшим уровнем (`pick_space_sender`).
+        """
+        creator = await self._api.run_db_interaction(
             "single_space_guard_main_creator",
             self._room_creator_txn,
             main_id,
         )
+        joined = await self._api.run_db_interaction(
+            "single_space_guard_main_joined",
+            self._joined_local_members_txn,
+            main_id,
+        )
+        try:
+            state = await self._api.get_room_state(
+                main_id, [("m.room.power_levels", ""), ("m.room.create", "")]
+            )
+        except Exception as e:  # noqa: BLE001 — без PL отправителя не выбрать
+            logger.warning(
+                "single_space_guard: no sender for %s: power_levels unreadable: %s",
+                main_id,
+                e,
+            )
+            return None
+        # v12+: создатель с бесконечным уровнем, в users его нет — не сверяем с PL.
+        if creator in joined and creator in _room_creators(
+            state.get(("m.room.create", ""))
+        ):
+            return creator
+        pl_event = state.get(("m.room.power_levels", ""))
+        sender = pick_space_sender(
+            pl_event.content if pl_event is not None else {}, joined, prefer=creator
+        )
+        if sender != creator:
+            logger.info(
+                "single_space_guard: создатель главного %s (%s) не может писать "
+                "m.space.child — отправитель %s",
+                main_id,
+                creator,
+                sender,
+            )
+        return sender
+
+    @staticmethod
+    def _joined_local_members_txn(txn, room_id: str) -> list[str]:
+        """Активные локальные участники комнаты (не деактивированные)."""
+        txn.execute(
+            """
+            SELECT lcm.user_id
+            FROM local_current_membership AS lcm
+            JOIN users AS u ON u.name = lcm.user_id
+            WHERE lcm.room_id = ? AND lcm.membership = 'join'
+              AND u.deactivated = 0
+            """,
+            (room_id,),
+        )
+        return [row[0] for row in txn.fetchall()]
 
     @staticmethod
     def _room_creator_txn(txn, room_id: str) -> Optional[str]:
@@ -340,7 +397,8 @@ class SingleSpaceGuardModule:
 
         Без права комната создаётся, но в компанию не попадает — остаётся «для
         себя», как на общем сервере (LABA-2539). m.space.child уходит от имени
-        sender (создатель главного), поэтому право решает только наш порог.
+        sender (создатель главного либо запасной участник, `_main_space_creator`),
+        поэтому право создателя комнаты решает только наш порог.
         """
         if not await self._room_sender_may_create(room_id, main_id, room_sender, kind):
             return

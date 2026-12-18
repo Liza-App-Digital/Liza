@@ -13,6 +13,7 @@ Future<Client> prepareTestClient({
   String clientName = 'Liza Widget Tests',
   FakeMatrixApi? httpClient,
   String userId = '@alice:example.invalid',
+  Duration? sendTimelineEventTimeout,
 }) async {
   homeserver ??= Uri.parse('https://fakeserver.notexisting');
   final api = httpClient ?? FakeMatrixApi();
@@ -49,6 +50,8 @@ Future<Client> prepareTestClient({
       AuthenticationTypes.password,
       AuthenticationTypes.sso,
     },
+    sendTimelineEventTimeout:
+        sendTimelineEventTimeout ?? const Duration(minutes: 1),
   );
   await client.checkHomeserver(homeserver);
   if (loggedIn) {

@@ -44,6 +44,7 @@ from synapse.api.errors import (
 from synapse.api.ratelimiting import Ratelimiter
 from synapse.config.ratelimiting import RatelimitSettings
 from synapse.events import EventBase
+from synapse.handlers.liza_history_access import is_protected_history_room
 from synapse.types import JsonDict, Requester, StrCollection
 from synapse.types.state import StateFilter
 from synapse.util.caches.response_cache import ResponseCache
@@ -507,6 +508,9 @@ class RoomSummaryHandler:
         Returns:
             A room entry if the room should be returned. None, otherwise.
         """
+        if origin is not None and await is_protected_history_room(self._store, room_id):
+            return None
+
         if (
             not admin_skip_room_visibility_check
             and not await self._is_local_room_accessible(room_id, requester, origin)

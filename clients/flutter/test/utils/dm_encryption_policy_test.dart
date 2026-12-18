@@ -13,7 +13,6 @@
 //   RP-1: вернуть в воронке `enableEncryption: false` → AC-1 «человек» красный.
 //   RP-6: считать роль «неизвестна» человеком (убрать `roleKnown`) → AC-6 красный.
 //   RP-2: игнорировать `enabled` → AC-2 красный.
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 

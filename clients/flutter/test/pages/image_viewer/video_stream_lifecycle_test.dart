@@ -968,6 +968,29 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('отказ сервера на запасном скачивании не открывается как видео', (
+    tester,
+  ) async {
+    downloadResponse = (_) async => http.Response(
+      '{"errcode":"M_NOT_FOUND"}',
+      404,
+      headers: {'content-type': 'application/json'},
+    );
+    await mount(tester, video(encrypted: false));
+    backends.first.fail();
+    for (var i = 0; i < 20 && error.evaluate().isEmpty; i++) {
+      await flush(tester);
+    }
+    expect(downloads, 1, reason: '404 не докачивается повторно');
+    expect(error, findsOneWidget);
+    expect(
+      backends.skip(1).map((b) => b.opens),
+      everyElement(0),
+      reason: 'тело ошибки не ушло в запасной плеер',
+    );
+    await unmount(tester);
+  });
+
   for (final active in [true, false]) {
     testWidgets(
       'story EOF playing=false перед completed=true, active=$active',

@@ -13,6 +13,7 @@ import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/liza_new_request.dart';
 import 'package:liza/pages/chat_list/client_chooser_button.dart';
 import 'package:liza/utils/liza_share.dart';
+import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/sync_status_localization.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../../widgets/matrix.dart';
@@ -49,6 +50,8 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
               client.onSync.value != null &&
               status.status != SyncStatus.error &&
               client.prevBatch != null;
+          final connecting =
+              status.status == SyncStatus.error && isSyncNetworkError(status);
           return Row(
             children: [
               Expanded(
@@ -68,7 +71,22 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
                       borderRadius: BorderRadius.circular(99),
                     ),
                     contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-                    hintText: hide
+                    hint: connecting
+                        ? FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(
+                              L10n.of(context).chatListConnecting,
+                              style: theme.textTheme.bodyLarge?.copyWith(
+                                color: Colors.orange,
+                                fontWeight: FontWeight.normal,
+                              ),
+                            ),
+                          )
+                        : null,
+                    hintText: connecting
+                        ? null
+                        : hide
                         ? L10n.of(context).search
                         : status.calcLocalizedString(context),
                     hintStyle: TextStyle(
@@ -158,9 +176,7 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
                                 value: action,
                                 child: CreateMenuItemLabel(
                                   label: _createMenuLabel(context, action),
-                                  highlighted: highlightedActions.contains(
-                                    action,
-                                  ),
+                                  action: action,
                                   developerMark: developerOnlyActions.contains(
                                     action,
                                   ),

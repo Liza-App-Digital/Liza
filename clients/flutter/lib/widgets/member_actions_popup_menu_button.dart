@@ -110,34 +110,36 @@ void showMemberActionsPopupMenu({
                       ),
                     ),
             ),
-            Column(
-              mainAxisSize: .min,
-              crossAxisAlignment: .start,
-              children: [
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 128),
-                  child: Text(
-                    displayname,
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.labelLarge,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 128),
-                  child: Text(
-                    userIdentifier(
-                      user.id,
-                      handles: Matrix.of(context).userHandleService,
+            Flexible(
+              child: Column(
+                mainAxisSize: .min,
+                crossAxisAlignment: .start,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 128),
+                    child: Text(
+                      displayname,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelLarge,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 10),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-              ],
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 128),
+                    child: Text(
+                      userIdentifier(
+                        user.id,
+                        handles: Matrix.of(context).userHandleService,
+                      ),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 10),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -150,7 +152,7 @@ void showMemberActionsPopupMenu({
             children: [
               const Icon(Icons.alternate_email_outlined),
               const SizedBox(width: 18),
-              Text(L10n.of(context).mention),
+              Flexible(child: Text(L10n.of(context).mention)),
             ],
           ),
         ),
@@ -161,7 +163,7 @@ void showMemberActionsPopupMenu({
             children: [
               const Icon(Icons.how_to_reg_outlined),
               const SizedBox(width: 18),
-              Text(L10n.of(context).approve),
+              Flexible(child: Text(L10n.of(context).approve)),
             ],
           ),
         ),
@@ -177,31 +179,33 @@ void showMemberActionsPopupMenu({
           children: [
             const Icon(Icons.admin_panel_settings_outlined),
             const SizedBox(width: 18),
-            Column(
-              mainAxisSize: .min,
-              crossAxisAlignment: .start,
-              children: [
-                Text(
-                  scoped(
-                    L10n.of(context).chatPermissions,
-                    L10n.of(context).channelPermissions,
-                    L10n.of(context).companyPermissions,
-                    L10n.of(context).spacePermissions,
+            Flexible(
+              child: Column(
+                mainAxisSize: .min,
+                crossAxisAlignment: .start,
+                children: [
+                  Text(
+                    scoped(
+                      L10n.of(context).chatPermissions,
+                      L10n.of(context).channelPermissions,
+                      L10n.of(context).companyPermissions,
+                      L10n.of(context).spacePermissions,
+                    ),
                   ),
-                ),
-                Text(
-                  // Численный уровень пользователю ничего не говорит —
-                  // оставляем только роль (спек 2026-07-30 §1.4).
-                  user.powerLevel.level < moderatorPowerLevel
-                      ? L10n.of(context).userLevel
-                      : user.powerLevel.level < adminPowerLevel
-                      ? L10n.of(context).moderatorLevel
-                      : isOwnerLevel(user.powerLevel.level)
-                      ? L10n.of(context).roomOwner
-                      : L10n.of(context).adminLevel,
-                  style: const TextStyle(fontSize: 10),
-                ),
-              ],
+                  Text(
+                    // Численный уровень пользователю ничего не говорит —
+                    // оставляем только роль (спек 2026-07-30 §1.4).
+                    user.powerLevel.level < moderatorPowerLevel
+                        ? L10n.of(context).userLevel
+                        : user.powerLevel.level < adminPowerLevel
+                        ? L10n.of(context).moderatorLevel
+                        : isOwnerLevel(user.powerLevel.level)
+                        ? L10n.of(context).roomOwner
+                        : L10n.of(context).adminLevel,
+                    style: const TextStyle(fontSize: 10),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -213,7 +217,7 @@ void showMemberActionsPopupMenu({
             children: [
               const Icon(Icons.workspace_premium_outlined),
               const SizedBox(width: 18),
-              Text(L10n.of(context).transferOwnership),
+              Flexible(child: Text(L10n.of(context).transferOwnership)),
             ],
           ),
         ),
@@ -224,17 +228,19 @@ void showMemberActionsPopupMenu({
             children: [
               Icon(
                 Icons.person_remove_outlined,
-                color: theme.colorScheme.onErrorContainer,
+                color: theme.colorScheme.error,
               ),
               const SizedBox(width: 18),
-              Text(
-                scoped(
-                  L10n.of(context).kickFromChat,
-                  L10n.of(context).kickFromChannel,
-                  L10n.of(context).kickFromCompany,
-                  L10n.of(context).kickFromSpace,
+              Flexible(
+                child: Text(
+                  scoped(
+                    L10n.of(context).kickFromChat,
+                    L10n.of(context).kickFromChannel,
+                    L10n.of(context).kickFromCompany,
+                    L10n.of(context).kickFromSpace,
+                  ),
+                  style: TextStyle(color: theme.colorScheme.error),
                 ),
-                style: TextStyle(color: theme.colorScheme.onErrorContainer),
               ),
             ],
           ),
@@ -244,19 +250,18 @@ void showMemberActionsPopupMenu({
           value: _MemberActions.ban,
           child: Row(
             children: [
-              Icon(
-                Icons.block_outlined,
-                color: theme.colorScheme.onErrorContainer,
-              ),
+              Icon(Icons.block_outlined, color: theme.colorScheme.error),
               const SizedBox(width: 18),
-              Text(
-                scoped(
-                  L10n.of(context).banFromChat,
-                  L10n.of(context).banFromChannel,
-                  L10n.of(context).banFromCompany,
-                  L10n.of(context).banFromSpace,
+              Flexible(
+                child: Text(
+                  scoped(
+                    L10n.of(context).banFromChat,
+                    L10n.of(context).banFromChannel,
+                    L10n.of(context).banFromCompany,
+                    L10n.of(context).banFromSpace,
+                  ),
+                  style: TextStyle(color: theme.colorScheme.error),
                 ),
-                style: TextStyle(color: theme.colorScheme.onErrorContainer),
               ),
             ],
           ),
@@ -268,12 +273,14 @@ void showMemberActionsPopupMenu({
             children: [
               const Icon(Icons.warning),
               const SizedBox(width: 18),
-              Text(
-                scoped(
-                  L10n.of(context).unbanFromChat,
-                  L10n.of(context).unbanFromChannel,
-                  L10n.of(context).unbanFromCompany,
-                  L10n.of(context).unbanFromSpace,
+              Flexible(
+                child: Text(
+                  scoped(
+                    L10n.of(context).unbanFromChat,
+                    L10n.of(context).unbanFromChannel,
+                    L10n.of(context).unbanFromCompany,
+                    L10n.of(context).unbanFromSpace,
+                  ),
                 ),
               ),
             ],
@@ -284,16 +291,15 @@ void showMemberActionsPopupMenu({
           value: _MemberActions.removeFromStore,
           child: Row(
             children: [
-              Icon(
-                Icons.no_accounts_outlined,
-                color: theme.colorScheme.onErrorContainer,
-              ),
+              Icon(Icons.no_accounts_outlined, color: theme.colorScheme.error),
               const SizedBox(width: 18),
-              Text(
-                isPendingInvite
-                    ? L10n.of(context).revokeInvitation
-                    : L10n.of(context).removeFromStore,
-                style: TextStyle(color: theme.colorScheme.onErrorContainer),
+              Flexible(
+                child: Text(
+                  isPendingInvite
+                      ? L10n.of(context).revokeInvitation
+                      : L10n.of(context).removeFromStore,
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
               ),
             ],
           ),
@@ -309,10 +315,12 @@ void showMemberActionsPopupMenu({
                     : Icons.visibility_off_outlined,
               ),
               const SizedBox(width: 18),
-              Text(
-                isHidden
-                    ? L10n.of(context).returnToMemberList
-                    : L10n.of(context).hideFromMemberList,
+              Flexible(
+                child: Text(
+                  isHidden
+                      ? L10n.of(context).returnToMemberList
+                      : L10n.of(context).hideFromMemberList,
+                ),
               ),
             ],
           ),
@@ -322,14 +330,13 @@ void showMemberActionsPopupMenu({
           value: _MemberActions.report,
           child: Row(
             children: [
-              Icon(
-                Icons.gavel_outlined,
-                color: theme.colorScheme.onErrorContainer,
-              ),
+              Icon(Icons.gavel_outlined, color: theme.colorScheme.error),
               const SizedBox(width: 18),
-              Text(
-                L10n.of(context).reportUser,
-                style: TextStyle(color: theme.colorScheme.onErrorContainer),
+              Flexible(
+                child: Text(
+                  L10n.of(context).reportUser,
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
               ),
             ],
           ),
@@ -347,32 +354,41 @@ void showMemberActionsPopupMenu({
       onMention?.call();
       return;
     case _MemberActions.setRole:
-      final power = await showPermissionChooser(
+      final room = user.room;
+      final permissions = room.getState(EventTypes.RoomPowerLevels);
+      final current = user.powerLevel.level;
+      final l10n = L10n.of(context);
+      await showPermissionChooser(
         context,
-        currentLevel: user.powerLevel.level,
-        // Админа назначает только владелец, админ — не выше модератора.
-        maxLevel: assignableRoleMaxLevel(user.room.ownPowerLevel.level),
-        isChannel: user.room.isChannel,
-      );
-      if (power == null) return;
-      if (!context.mounted) return;
-      if (power >= adminPowerLevel) {
-        final consent = await showOkCancelAlertDialog(
-          context: context,
-          title: L10n.of(context).areYouSure,
-          message: L10n.of(context).makeAdminDescription,
-        );
-        if (consent != OkCancelResult.ok) return;
-        if (!context.mounted) return;
-        await showFutureLoadingDialog(
-          context: context,
-          future: () => promoteMemberToAdmin(user.room, user.id),
-        );
-        return;
-      }
-      await showFutureLoadingDialog(
-        context: context,
-        future: () => user.setPower(power),
+        currentLevel: current,
+        maxLevel: assignableRoleMaxLevel(room.ownPowerLevel.level),
+        isChannel: room.isChannel,
+        isSpace: room.isSpace,
+        encrypted: room.encrypted,
+        powerLevels: permissions?.content,
+        onSave: (power) async {
+          // Пока диалог открыт, могла смениться роль участника или пороги чата.
+          if (permissions == null ||
+              !identical(
+                permissions,
+                room.getState(EventTypes.RoomPowerLevels),
+              ) ||
+              user.powerLevel.level != current ||
+              power > assignableRoleMaxLevel(room.ownPowerLevel.level) ||
+              !canChangeMemberPowerLevel(
+                callerId: room.client.userID ?? '',
+                targetId: user.id,
+                sdkAllows:
+                    room.canChangePowerLevel && user.canChangeUserPowerLevel,
+              )) {
+            return Future<void>.error(l10n.roleChangedWhileEditing);
+          }
+          if (power == adminPowerLevel) {
+            await promoteMemberToAdmin(room, user.id);
+          } else {
+            await user.setPower(power);
+          }
+        },
       );
       return;
     case _MemberActions.transferOwnership:
@@ -506,6 +522,7 @@ void showMemberActionsPopupMenu({
     case _MemberActions.info:
       await UserDialog.show(
         context: context,
+        room: user.room,
         profile: Profile(
           userId: user.id,
           displayName: user.displayName,

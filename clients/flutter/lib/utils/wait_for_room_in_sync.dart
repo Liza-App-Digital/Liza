@@ -31,12 +31,32 @@ Future<bool> waitForRoomInSync(
   }
 
   if (ready(client.getRoomById(roomId))) return true;
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await client.oneShotSync();
-    if (ready(client.getRoomById(roomId))) return true;
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+  if (timeout <= Duration.zero) return false;
+
+  var waiting = true;
+  Future<bool> poll() async {
+    while (waiting) {
+      await client.oneShotSync();
+      if (!waiting) return false;
+      if (ready(client.getRoomById(roomId))) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    return false;
   }
-  Logs().w('[waitForRoomInSync] room $roomId did not appear within $timeout');
-  return false;
+
+  try {
+    return await poll().timeout(
+      timeout,
+      onTimeout: () {
+        if (ready(client.getRoomById(roomId))) return true;
+        Logs().w(
+          '[waitForRoomInSync] room $roomId did not appear within $timeout',
+        );
+        return false;
+      },
+    );
+  } finally {
+    // SDK продолжает общий sync. После дедлайна этот вызов больше не опрашивает его.
+    waiting = false;
+  }
 }

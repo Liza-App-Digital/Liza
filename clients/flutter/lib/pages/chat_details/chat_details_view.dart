@@ -23,6 +23,7 @@ import 'package:liza/utils/stories/open_user_stories.dart';
 import 'package:liza/utils/stories/stories_seen_store.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
+import 'package:liza/widgets/compact_profile_header.dart';
 import 'package:liza/widgets/layouts/max_width_body.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/url_launcher.dart';
@@ -31,8 +32,136 @@ import '../../widgets/qr_code_viewer.dart';
 
 class ChatDetailsView extends StatelessWidget {
   final ChatDetailsController controller;
+  final ChatCapsulesLoader capsulesLoader;
 
-  const ChatDetailsView(this.controller, {super.key});
+  const ChatDetailsView(
+    this.controller, {
+    super.key,
+    this.capsulesLoader = loadChatCapsules,
+  });
+
+  Widget _buildHeader(
+    BuildContext context,
+    Room room, {
+    required int actualMembersCount,
+    required bool canSeeMembers,
+    required bool isAiDm,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final l10n = L10n.of(context);
+    final matrix = Matrix.of(context);
+    final displayname = room.getLocalizedDisplayname(MatrixLocals(l10n));
+    final roomAvatar = room.avatar;
+    final directChatMatrixID = room.directChatMatrixID;
+    final direct = room.isDirectChat;
+    final canEditName =
+        !direct && room.canChangeStateEvent(EventTypes.RoomName);
+    final canEditAvatar =
+        !direct && room.canChangeStateEvent(EventTypes.RoomAvatar);
+
+    return CompactProfileHeader(
+      avatarBuilder: (size) => Hero(
+        tag: controller.widget.embeddedCloseButton != null
+            ? 'embedded_content_banner'
+            : 'content_banner',
+        child: Avatar(
+          mxContent: roomAvatar,
+          name: displayname,
+          size: size,
+          onTap: roomAvatar == null
+              ? null
+              : () => showDialog(
+                  context: context,
+                  builder: (_) => MxcImageViewer(roomAvatar),
+                ),
+          isHexagonal: isAiDm,
+          storyRing: directChatMatrixID != null && !isAiDm
+              ? ActiveStoriesProvider.instance.ringForUser(
+                  directChatMatrixID,
+                  matrix.client,
+                  StoriesSeenStore(matrix.store, scope: matrix.client.userID),
+                )
+              : null,
+          onStoryTap: directChatMatrixID == null
+              ? null
+              : () => openUserStories(context, directChatMatrixID),
+        ),
+      ),
+      avatarTooltip: room.isChannel
+          ? l10n.editChannelAvatar
+          : l10n.editRoomAvatar,
+      onEditAvatar: canEditAvatar ? controller.setAvatarAction : null,
+      title: Semantics(
+        hint: direct
+            ? null
+            : canEditName
+            ? l10n.edit
+            : l10n.copyToClipboard,
+        child: TextButton(
+          onPressed: direct
+              ? null
+              : canEditName
+              ? controller.setDisplaynameAction
+              : () => LizaShare.share(displayname, context, copyOnly: true),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, 44),
+            padding: const EdgeInsetsDirectional.fromSTEB(6, 8, 12, 0),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  direct ? l10n.directChat : displayname,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    height: 1.25,
+                    letterSpacing: 0,
+                    color: colors.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                direct
+                    ? Icons.chat_bubble_outline
+                    : canEditName
+                    ? Icons.edit_outlined
+                    : Icons.copy_outlined,
+                size: 18,
+                color: colors.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+      subtitle: TextButton.icon(
+        // Число подписчиков видно всем, поимённый список — по правам.
+        onPressed: canSeeMembers && !direct
+            ? () => context.push('/rooms/${controller.roomId}/details/members')
+            : null,
+        icon: const Icon(Icons.group_outlined, size: 16),
+        style: TextButton.styleFrom(
+          minimumSize: const Size(0, 44),
+          padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 12, 8),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: colors.onSurfaceVariant,
+          disabledForegroundColor: colors.onSurfaceVariant,
+          textStyle: theme.textTheme.bodyMedium?.copyWith(letterSpacing: 0),
+        ),
+        label: Text(
+          room.isChannel
+              ? L10n.of(context).channelSubscribersCount(actualMembersCount)
+              : L10n.of(context).countParticipants(actualMembersCount),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -53,7 +182,6 @@ class ChatDetailsView extends StatelessWidget {
     final isAiDm =
         directChatMatrixID != null &&
         Matrix.of(context).isAiUser(directChatMatrixID);
-    final roomAvatar = room.avatar;
 
     return StreamBuilder(
       stream: room.client.onRoomState.stream.where(
@@ -87,9 +215,6 @@ class ChatDetailsView extends StatelessWidget {
         final canRequestMoreMembers = members.length < actualMembersCount;
         final canSeeMembers = room.canSeeSpaceMembers;
         final iconColor = theme.textTheme.bodyLarge!.color;
-        final displayname = room.getLocalizedDisplayname(
-          MatrixLocals(L10n.of(context)),
-        );
         final powerLevelsContent = room
             .getState(EventTypes.RoomPowerLevels)
             ?.content;
@@ -112,6 +237,9 @@ class ChatDetailsView extends StatelessWidget {
             room.ownPowerLevel.level >= banThreshold;
         // Гости канала (без PL владельца) не должны видеть настройки, которые
         // им всё равно не дадут применить. Обычных чатов гейт не касается.
+        final hasTopic = room.topic.trim().isNotEmpty;
+        final canEditTopic =
+            !isAiDm && room.canChangeStateEvent(EventTypes.RoomTopic);
         final canEditChannelSettings =
             !room.isChannel || room.ownPowerLevel.level >= adminPowerLevel;
         return Scaffold(
@@ -120,6 +248,7 @@ class ChatDetailsView extends StatelessWidget {
                 controller.widget.embeddedCloseButton ??
                 const Center(child: BackButton()),
             elevation: theme.appBarTheme.elevation,
+            actionsPadding: const EdgeInsetsDirectional.only(end: 8),
             actions: <Widget>[
               // У канала QR показываем ТОЛЬКО с коротким ником me.liza.ru:
               // matrix.to-ссылка подписчику бесполезна (решение пользователя —
@@ -160,8 +289,13 @@ class ChatDetailsView extends StatelessWidget {
                     showQrCodeViewer(context, targetId, inviteLink: url);
                   },
                 ),
-              if (controller.widget.embeddedCloseButton == null)
-                ChatSettingsPopupMenu(room, false),
+              ChatSettingsPopupMenu(
+                room,
+                false,
+                onEditDescription: canEditTopic
+                    ? controller.setTopicAction
+                    : null,
+              ),
             ],
             title: Text(
               room.isChannel
@@ -181,161 +315,14 @@ class ChatDetailsView extends StatelessWidget {
                   ? Column(
                       crossAxisAlignment: .stretch,
                       children: <Widget>[
-                        Row(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.all(32.0),
-                              child: Stack(
-                                children: [
-                                  Hero(
-                                    tag:
-                                        controller.widget.embeddedCloseButton !=
-                                            null
-                                        ? 'embedded_content_banner'
-                                        : 'content_banner',
-                                    child: Avatar(
-                                      mxContent: room.avatar,
-                                      name: displayname,
-                                      size: Avatar.defaultSize * 2.5,
-                                      onTap: roomAvatar != null
-                                          ? () => showDialog(
-                                              context: context,
-                                              builder: (_) =>
-                                                  MxcImageViewer(roomAvatar),
-                                            )
-                                          : null,
-                                      isHexagonal:
-                                          room.directChatMatrixID != null &&
-                                          Matrix.of(
-                                            context,
-                                          ).isAiUser(room.directChatMatrixID!),
-                                      storyRing:
-                                          directChatMatrixID != null &&
-                                              !Matrix.of(
-                                                context,
-                                              ).isAiUser(directChatMatrixID)
-                                          ? ActiveStoriesProvider.instance
-                                                .ringForUser(
-                                                  directChatMatrixID,
-                                                  Matrix.of(context).client,
-                                                  StoriesSeenStore(
-                                                    Matrix.of(context).store,
-                                                    scope: Matrix.of(
-                                                      context,
-                                                    ).client.userID,
-                                                  ),
-                                                )
-                                          : null,
-                                      onStoryTap: directChatMatrixID != null
-                                          ? () => openUserStories(
-                                              context,
-                                              directChatMatrixID,
-                                            )
-                                          : null,
-                                    ),
-                                  ),
-                                  if (!room.isDirectChat &&
-                                      room.canChangeStateEvent(
-                                        EventTypes.RoomAvatar,
-                                      ))
-                                    Positioned(
-                                      bottom: 0,
-                                      right: 0,
-                                      child: FloatingActionButton.small(
-                                        onPressed: controller.setAvatarAction,
-                                        heroTag: null,
-                                        child: const Icon(
-                                          Icons.camera_alt_outlined,
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            Expanded(
-                              child: Column(
-                                mainAxisAlignment: .center,
-                                crossAxisAlignment: .start,
-                                children: [
-                                  TextButton.icon(
-                                    onPressed: () => room.isDirectChat
-                                        ? null
-                                        : room.canChangeStateEvent(
-                                            EventTypes.RoomName,
-                                          )
-                                        ? controller.setDisplaynameAction()
-                                        : LizaShare.share(
-                                            displayname,
-                                            context,
-                                            copyOnly: true,
-                                          ),
-                                    icon: Icon(
-                                      room.isDirectChat
-                                          ? Icons.chat_bubble_outline
-                                          : room.canChangeStateEvent(
-                                              EventTypes.RoomName,
-                                            )
-                                          ? Icons.edit_outlined
-                                          : Icons.copy_outlined,
-                                      size: 16,
-                                    ),
-                                    style: TextButton.styleFrom(
-                                      foregroundColor:
-                                          theme.colorScheme.onSurface,
-                                      iconColor: theme.colorScheme.onSurface,
-                                    ),
-                                    label: Text(
-                                      room.isDirectChat
-                                          ? L10n.of(context).directChat
-                                          : displayname,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 18),
-                                    ),
-                                  ),
-                                  TextButton.icon(
-                                    // Число подписчиков видно всем (публичная
-                                    // метрика), а кнопка становится неактивной
-                                    // (переход к поимённому списку закрыт) для
-                                    // тех, кому не разрешает canSeeMembers
-                                    // (см. chat_topology.dart).
-                                    onPressed:
-                                        canSeeMembers && !room.isDirectChat
-                                        ? () => context.push(
-                                            '/rooms/${controller.roomId}/details/members',
-                                          )
-                                        : null,
-                                    icon: const Icon(
-                                      Icons.group_outlined,
-                                      size: 14,
-                                    ),
-                                    style: TextButton.styleFrom(
-                                      foregroundColor:
-                                          theme.colorScheme.secondary,
-                                      iconColor: theme.colorScheme.secondary,
-                                    ),
-                                    label: Text(
-                                      room.isChannel
-                                          ? L10n.of(
-                                              context,
-                                            ).channelSubscribersCount(
-                                              actualMembersCount,
-                                            )
-                                          : L10n.of(context).countParticipants(
-                                              actualMembersCount,
-                                            ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      //    style: const TextStyle(fontSize: 12),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
+                        _buildHeader(
+                          context,
+                          room,
+                          actualMembersCount: actualMembersCount,
+                          canSeeMembers: canSeeMembers,
+                          isAiDm: isAiDm,
                         ),
-                        if (room.canChangeStateEvent(EventTypes.RoomTopic) ||
-                            room.topic.isNotEmpty) ...[
+                        if (hasTopic) ...[
                           Divider(color: theme.dividerColor),
                           ListTile(
                             title: Text(
@@ -349,11 +336,7 @@ class ChatDetailsView extends StatelessWidget {
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
-                            trailing:
-                                (!isAiDm &&
-                                    room.canChangeStateEvent(
-                                      EventTypes.RoomTopic,
-                                    ))
+                            trailing: canEditTopic
                                 ? IconButton(
                                     onPressed: controller.setTopicAction,
                                     tooltip: room.isChannel
@@ -368,13 +351,7 @@ class ChatDetailsView extends StatelessWidget {
                               horizontal: 16.0,
                             ),
                             child: SelectableLinkify(
-                              text: room.topic.isEmpty
-                                  ? room.isChannel
-                                        ? L10n.of(
-                                            context,
-                                          ).noChannelDescriptionYet
-                                        : L10n.of(context).noChatDescriptionYet
-                                  : room.topic,
+                              text: room.topic,
                               textScaleFactor: MediaQuery.textScalerOf(
                                 context,
                               ).scale(1),
@@ -385,9 +362,6 @@ class ChatDetailsView extends StatelessWidget {
                               ),
                               style: TextStyle(
                                 fontSize: 14,
-                                fontStyle: room.topic.isEmpty
-                                    ? FontStyle.italic
-                                    : FontStyle.normal,
                                 color: theme.textTheme.bodyMedium!.color,
                                 decorationColor:
                                     theme.textTheme.bodyMedium!.color,
@@ -431,7 +405,10 @@ class ChatDetailsView extends StatelessWidget {
                             controller: controller,
                           ),
                         if (!room.isChannel && !isAiDm)
-                          ChatCapsulesSection(room: room),
+                          ChatCapsulesSection(
+                            room: room,
+                            loader: capsulesLoader,
+                          ),
                         if (!room.isDirectChat && !detailsOnly) ...[
                           Divider(color: theme.dividerColor),
                           if (canEditChannelSettings) ...[
@@ -733,20 +710,11 @@ class _CallLinkSection extends StatelessWidget {
                 )
               : null,
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0),
-          child: hasCallLink
-              ? CallLinkRow(url: callUrl)
-              : Text(
-                  L10n.of(context).noCallLinkYet,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontStyle: FontStyle.italic,
-                    color: Theme.of(context).textTheme.bodyMedium!.color,
-                  ),
-                ),
-        ),
-        const SizedBox(height: 16),
+        if (hasCallLink)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: CallLinkRow(url: callUrl),
+          ),
       ],
     );
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 
 /// Журнал попыток «Эталона» (спека 2026-11-26-etalon-golden-standards-monitoring-design):
@@ -45,6 +46,10 @@ abstract final class Journey {
       'suppressed_muted',
       'dropped', //
       'late',
+      'double_banner',
+      'system_unconfirmed',
+      'wait_timeout',
+      'retract_missed',
     },
     'avatar': {'photo', 'letter_stuck', 'letter_expected', 'abandoned_unknown'},
     'room_open': {'shown', 'empty', 'failed', 'abandoned_unknown'},
@@ -58,7 +63,54 @@ abstract final class Journey {
       'abandoned_unknown',
     },
     'unread_jump': {'on_screen', 'off_screen', 'missing', 'no_unread'},
-    'unread_dot': {'stale', 'cleared', 'ambiguous'},
+    'unread_dot': {
+      'read_cleared',
+      'read_stuck',
+      'read_counter_stuck',
+      'read_receipt_missing',
+      'read_blocked',
+      'read_superseded',
+      'read_server_unread',
+      'read_offline',
+      'read_expired',
+      'ambiguous',
+    },
+    'unread_badge': {'ok', 'icon_mismatch', 'platform_limit'},
+    'read_receipt': {
+      'confirmed',
+      'confirmed_resent',
+      'failed_permanent',
+      'dropped_budget',
+      'dropped_ttl',
+    },
+    'bot_wait': {
+      'replied',
+      'late',
+      'no_reply',
+      'request_no_join',
+      'page_stuck',
+    },
+    'media_download': {'ok', 'failed', 'canceled', 'abandoned_unknown'},
+    'app_exit': {
+      'clean',
+      'startup_failure',
+      'crash_confirmed',
+      'unknown_fg',
+      'unknown_bg',
+    },
+    'stories_feed_open': {
+      'clean',
+      'join_failed',
+      'load_failed',
+      'content_mismatch',
+      'avatar_broken',
+      'presence_mismatch',
+      'unverified',
+      'no_data',
+    },
+    'stories_room_fail': {'join', 'load', 'history', 'reactions'},
+    'story_receipt': {'ok', 'retried', 'failed'},
+    'stories_feed_ux': {'reorder_burst', 'resurrected'},
     'census': {'ok'},
   };
 
@@ -79,6 +131,14 @@ abstract final class Journey {
     'audio_play': 300,
     'push_ack': 300,
     'unread_dot': 100,
+    'unread_badge': 50,
+    'read_receipt': 150,
+    'bot_wait': 200,
+    'media_download': 200,
+    'stories_feed_open': 8,
+    'stories_room_fail': 20,
+    'story_receipt': 50,
+    'stories_feed_ux': 4,
   };
 
   static final _counts = <String, int>{};
@@ -97,12 +157,17 @@ abstract final class Journey {
   /// Начать попытку. Итог — [JourneyAttempt.finish] ровно один раз. Для
   /// record-only типов и сверх потолка возвращается инертная попытка: её
   /// стадии и итог ничего не пишут.
-  static JourneyAttempt start(String kind, {String stage = 'start'}) {
+  /// [base] — поля, известные до операции: они уходят и в `abandoned_unknown`.
+  static JourneyAttempt start(
+    String kind, {
+    String stage = 'start',
+    Map<String, Object> base = const {},
+  }) {
     final live =
         outcomes[kind]?.contains('abandoned_unknown') == true &&
         sink != null &&
         _admit(kind);
-    return JourneyAttempt._(kind, stage, live: live);
+    return JourneyAttempt._(kind, stage, live: live, base: base);
   }
 
   /// Мгновенный итог без стадий (перепись, синхронные исходы).
@@ -136,18 +201,31 @@ abstract final class Journey {
 }
 
 class JourneyAttempt {
-  JourneyAttempt._(this.kind, this._stage, {required bool live})
-    : attemptId = MediaQoe.newAttemptId(),
-      _started = Journey.clock(),
-      _live = live {
+  JourneyAttempt._(
+    this.kind,
+    this._stage, {
+    required bool live,
+    Map<String, Object> base = const {},
+  }) : _base = base,
+       attemptId = MediaQoe.newAttemptId(),
+       _started = Journey.clock(),
+       _clockMark = AppForegroundClock.mark(),
+       _netStart = MediaQoe.net,
+       _live = live {
     if (_live) {
       Journey._deliver((s) => s.opened(_event('abandoned_unknown', const {})));
     }
   }
 
   final String kind;
+  final Map<String, Object> _base;
   final String attemptId;
   final int _started;
+
+  /// Фон за попытку (`bg_ms`, `bg_during`) — общий для всех типов: уход в фон
+  /// посреди операции раньше был виден только в момент итога.
+  final AppClockMark _clockMark;
+  final String _netStart;
   final bool _live;
   String _stage;
   bool _done = false;
@@ -158,6 +236,9 @@ class JourneyAttempt {
   bool get live => _live;
 
   int get elapsedMs => (Journey.clock() - _started).clamp(0, 86400000);
+
+  /// Уходило ли приложение в фон с начала попытки.
+  bool get bgDuring => _clockMark.bgDuring;
 
   /// Стадия попадает в `last_stage`, если итога так и не будет.
   void stage(String value) {
@@ -189,8 +270,12 @@ class JourneyAttempt {
     'outcome': outcome,
     'ts_ms': _started,
     'net': MediaQoe.net,
+    'net_start': _netStart,
     'last_stage': _stage,
     'duration_ms': (Journey.clock() - _started).clamp(0, 86400000),
+    'bg_ms': _clockMark.bgMs.clamp(0, 86400000),
+    'bg_during': _clockMark.bgDuring,
+    ..._base,
     ...fields,
   };
 }
@@ -246,6 +331,13 @@ class JourneyPending<T> {
     _JourneySweeper._timer?.cancel();
     _JourneySweeper._timer = null;
     _JourneySweeper._watched.clear();
+  }
+
+  /// Обойти открытые записи (без итогов и без продления дедлайна).
+  void forEachEntry(void Function(String key, T value) action) {
+    for (final e in _items.entries) {
+      action(e.key, e.value.$1);
+    }
   }
 
   /// Снять ключи без итогов (выход из аккаунта: недосланное — не отказ).

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,8 +13,16 @@ void main() {
   final bytes = Uint8List(0);
 
   // Реальные magic-байты форматов для проверки сниффинга по содержимому.
-  final pngBytes =
-      Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+  final pngBytes = Uint8List.fromList([
+    0x89,
+    0x50,
+    0x4E,
+    0x47,
+    0x0D,
+    0x0A,
+    0x1A,
+    0x0A,
+  ]);
   final jpegBytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
   // BMP: сигнатура «BM». package:mime её НЕ знает по содержимому — ловим сами.
   final bmpBytes = Uint8List.fromList([0x42, 0x4D, 0xCE, 0x47, 0x14, 0x00]);
@@ -21,14 +30,20 @@ void main() {
   // ledger:RL-save-filename-fallback
   group('safeSaveFileName', () {
     test('пустое имя изображения → image_<ts> с расширением из mime', () {
-      final file =
-          MatrixImageFile(bytes: bytes, name: '', mimeType: 'image/jpeg');
+      final file = MatrixImageFile(
+        bytes: bytes,
+        name: '',
+        mimeType: 'image/jpeg',
+      );
       expect(safeSaveFileName(file, now: now), 'image_20260710_153000.jpg');
     });
 
     test('имя «.jpg» (пустой base) → генерируем полное имя', () {
-      final file =
-          MatrixFile(bytes: bytes, name: '.jpg', mimeType: 'image/jpeg');
+      final file = MatrixFile(
+        bytes: bytes,
+        name: '.jpg',
+        mimeType: 'image/jpeg',
+      );
       expect(safeSaveFileName(file, now: now), 'image_20260710_153000.jpg');
     });
 
@@ -42,20 +57,29 @@ void main() {
     });
 
     test('корректное имя с кириллицей остаётся как есть', () {
-      final file =
-          MatrixImageFile(bytes: bytes, name: 'Отчёт.png', mimeType: 'image/png');
+      final file = MatrixImageFile(
+        bytes: bytes,
+        name: 'Отчёт.png',
+        mimeType: 'image/png',
+      );
       expect(safeSaveFileName(file, now: now), 'Отчёт.png');
     });
 
     test('пустое имя видео → video_<ts>.mp4', () {
-      final file =
-          MatrixVideoFile(bytes: bytes, name: '', mimeType: 'video/mp4');
+      final file = MatrixVideoFile(
+        bytes: bytes,
+        name: '',
+        mimeType: 'video/mp4',
+      );
       expect(safeSaveFileName(file, now: now), 'video_20260710_153000.mp4');
     });
 
     test('пустое имя аудио → audio_<ts>.<ext>', () {
-      final file =
-          MatrixAudioFile(bytes: bytes, name: '', mimeType: 'audio/mp4');
+      final file = MatrixAudioFile(
+        bytes: bytes,
+        name: '',
+        mimeType: 'audio/mp4',
+      );
       expect(safeSaveFileName(file, now: now), 'audio_20260710_153000.m4a');
     });
 
@@ -90,14 +114,17 @@ void main() {
 
     // Корень бага «file_<ts>»: отправитель (мост/бот) явно проставил
     // octet-stream, SDK не сниффил байты. Пересниффиваем сами по содержимому.
-    test('octet-stream + png-байты → image_<ts>.png (снифф по содержимому)', () {
-      final file = MatrixFile(
-        bytes: pngBytes,
-        name: '',
-        mimeType: 'application/octet-stream',
-      );
-      expect(safeSaveFileName(file, now: now), 'image_20260710_153000.png');
-    });
+    test(
+      'octet-stream + png-байты → image_<ts>.png (снифф по содержимому)',
+      () {
+        final file = MatrixFile(
+          bytes: pngBytes,
+          name: '',
+          mimeType: 'application/octet-stream',
+        );
+        expect(safeSaveFileName(file, now: now), 'image_20260710_153000.png');
+      },
+    );
 
     test('пустой mime + jpeg-байты → image_<ts>.jpg', () {
       final file = MatrixFile(bytes: jpegBytes, name: '', mimeType: '');
@@ -115,14 +142,16 @@ void main() {
 
     test('валидный image/jpeg НЕ перетирается сниффом png-байтов', () {
       // Явный mime из события приоритетнее содержимого — снифф не вызывается.
-      final file =
-          MatrixFile(bytes: pngBytes, name: '', mimeType: 'image/jpeg');
+      final file = MatrixFile(
+        bytes: pngBytes,
+        name: '',
+        mimeType: 'image/jpeg',
+      );
       expect(safeSaveFileName(file, now: now), 'image_20260710_153000.jpg');
     });
 
     test('имя с хвостовой точкой не даёт двойного расширения', () {
-      final file =
-          MatrixFile(bytes: pngBytes, name: 'report.', mimeType: '');
+      final file = MatrixFile(bytes: pngBytes, name: 'report.', mimeType: '');
       expect(safeSaveFileName(file, now: now), 'report.png');
     });
 
@@ -184,6 +213,13 @@ void main() {
         expect(p.windows.basename(result), result);
       });
     }
+  });
 
+  test('длинное кириллическое имя влезает в файловую систему по байтам', () {
+    final file = MatrixFile(bytes: Uint8List(4), name: '${'ж' * 200}.pdf');
+    final result = safeSaveFileName(file, now: now);
+    expect(utf8.encode(result).length, lessThanOrEqualTo(200));
+    expect(result, endsWith('.pdf'));
+    expect(result, startsWith('жжж'));
   });
 }

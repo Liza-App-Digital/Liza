@@ -323,6 +323,41 @@ void main() {
     await pumpEventQueue();
 
     expect(notifications.shown, [l10n.newMessageInLiza]);
+
+    // AC:RL-macos-push-wait-system-banner/15 — на Apple баннер уже нарисовала
+    // система (APNs/NSE), аварийный был бы вторым.
+    for (final platform in [TargetPlatform.iOS, TargetPlatform.macOS]) {
+      final plugin = _CountingPlugin();
+      debugDefaultTargetPlatformOverride = platform;
+      await pushHelper(
+        PushNotification(
+          devices: const [],
+          eventId: r'$apple',
+          roomId: '!room:example.invalid',
+        ),
+        client: client,
+        l10n: l10n,
+        flutterLocalNotificationsPlugin: plugin,
+      );
+      await pumpEventQueue();
+      expect(plugin.shows, 0, reason: '$platform');
+    }
+    debugDefaultTargetPlatformOverride = null;
     await client.dispose(closeDatabase: true);
   });
+}
+
+/// Считает `show` на самом плагине: под iOS/macOS-override он не доходит до
+/// записывающей платформенной заглушки.
+class _CountingPlugin extends Fake implements FlutterLocalNotificationsPlugin {
+  int shows = 0;
+
+  @override
+  Future<void> show(
+    int id,
+    String? title,
+    String? body,
+    NotificationDetails? notificationDetails, {
+    String? payload,
+  }) async => shows++;
 }

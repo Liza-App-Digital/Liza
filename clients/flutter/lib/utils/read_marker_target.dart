@@ -10,14 +10,64 @@ class ReadMarkerTarget {
   final String cursorId;
   final String? displayedFingerprint;
 
+  /// Cursor — невидимый хвост над дочитанной строкой (реакция, правка,
+  /// redaction, импорт). Показанная версия строки здесь не доказательство.
+  final bool tail;
+
   const ReadMarkerTarget({
     required this.visibleRowId,
     required this.displayedVersionId,
     required this.cursorId,
     this.displayedFingerprint,
+    this.tail = false,
   });
 
-  bool get isEdit => cursorId != visibleRowId;
+  bool get isEdit => !tail && cursorId != visibleRowId;
+}
+
+/// Новейшее synced-событие главной ленты, если всё новее строки [rowId]
+/// невидимо в ней и не из треда. Иначе null: квитанция остаётся на строке.
+///
+/// Без этого квитанция стояла на строке, а `lastEvent` был правкой после
+/// чужой реакции или импортом — точка в списке не гасла (Эталон UNREAD-DOT).
+String? invisibleTailCursor({
+  required List<Event> events,
+  required String rowId,
+  required Set<String> visibleIds,
+}) {
+  final rowIndex = events.indexWhere((e) => e.eventId == rowId);
+  if (rowIndex <= 0) return null;
+  String? cursor;
+  for (final event in events.take(rowIndex)) {
+    if (visibleIds.contains(event.eventId) ||
+        event.relationshipType == RelationshipTypes.thread) {
+      return null;
+    }
+    if (event.status.isSynced) cursor ??= event.eventId;
+  }
+  return cursor;
+}
+
+/// Хвост всё ещё чистый: cursor лежит над строкой и новее строки нет ни
+/// видимых событий, ни событий треда. Пришедшее во время запроса сообщение
+/// отменяет подтверждение прочтения.
+bool invisibleTailClean({
+  required List<Event> events,
+  required ReadMarkerTarget target,
+  required Set<String> visibleIds,
+}) {
+  final rowIndex = events.indexWhere((e) => e.eventId == target.visibleRowId);
+  final cursorIndex = events.indexWhere((e) => e.eventId == target.cursorId);
+  if (rowIndex <= 0 || cursorIndex < 0 || cursorIndex >= rowIndex) {
+    return false;
+  }
+  return !events
+      .take(rowIndex)
+      .any(
+        (e) =>
+            visibleIds.contains(e.eventId) ||
+            e.relationshipType == RelationshipTypes.thread,
+      );
 }
 
 /// Снимок содержимого, а не ссылка на изменяемый SDK Event. Смена расшифровки
@@ -75,7 +125,6 @@ ReadMarkerTarget? editedReadMarkerTarget({
   String? retryCursorId,
 }) {
   if (!timeline.allowNewEvent ||
-      timeline.isFragmentedTimeline ||
       timeline.isRequestingFuture ||
       timeline.isRequestingHistory ||
       !identical(timeline.room, original.room) ||

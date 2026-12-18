@@ -6,9 +6,12 @@
 // РЕАЛЬНЫЙ InvitationSelection на реальных Room; каталог ролей подменён.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/pages/invitation_selection/invitation_selection.dart';
+import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -247,6 +250,53 @@ void main() {
   );
 
   testWidgets(
+    // AC:RL-invite-contacts-dedup-dm/12
+    'чужой личный бот скрыт, свой и открытый остаются, чат с чужим не тронут',
+    (tester) async {
+      final original = BotInteractiveApi.transportFactory;
+      addTearDown(() => BotInteractiveApi.transportFactory = original);
+      BotInteractiveApi.transportFactory = () => MockClient(
+        (request) async {
+          expect(request.url.path, '/liza/bots/foreign-private');
+          return http.Response(
+            '{"hidden":["@foreign:bots.liza.ru"]}',
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        },
+      );
+      addDm('!foreign:example.com', '@foreign:bots.liza.ru', 'Чужой бот');
+      addDm('!own:example.com', '@own:bots.liza.ru', 'Свой бот');
+      addDm('!human:example.com', '@yana:example.com', 'Яна');
+      await open(tester);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+
+      expect(find.text('Чужой бот'), findsNothing);
+      expect(find.text('Свой бот'), findsOneWidget);
+      expect(find.text('Яна'), findsOneWidget);
+      expect(client.getRoomById('!foreign:example.com'), isNotNull);
+    },
+  );
+
+  testWidgets(
+    // AC:RL-invite-contacts-dedup-dm/12
+    'сеть недоступна — бот не пропадает',
+    (tester) async {
+      final original = BotInteractiveApi.transportFactory;
+      addTearDown(() => BotInteractiveApi.transportFactory = original);
+      BotInteractiveApi.transportFactory = () =>
+          MockClient((request) async => throw const SocketLikeError());
+      addDm('!own:example.com', '@own:bots.liza.ru', 'Свой бот');
+      await open(tester);
+
+      expect(find.text('Свой бот'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     // AC:RL-invite-contacts-dedup-dm/7
     'invite-комната, сторис-комната и комната-канал строк не дают',
     (tester) async {
@@ -269,4 +319,8 @@ void main() {
       expect(find.text('Нормальный'), findsOneWidget);
     },
   );
+}
+
+class SocketLikeError implements Exception {
+  const SocketLikeError();
 }

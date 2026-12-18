@@ -12,9 +12,9 @@ import 'package:matrix/matrix.dart';
 import 'package:opus_caf_converter_dart/opus_caf_converter_dart.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/pages/chat/events/audio_play_journey.dart';
-import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/network_recovery_trigger.dart';
@@ -263,18 +263,21 @@ Future<MatrixFile> _downloadAudioAttachment(
   Event event,
   int? fileSize,
   void Function(double progress)? onProgress,
+  AudioPrepareStats? stats,
 ) {
-  return withForegroundDeadline(
-    (onBytes) => event.downloadAndDecryptAttachmentHealed(
+  stats?.fileBytes = fileSize;
+  return withForegroundDeadline((onBytes) {
+    stats?.startAttempt();
+    return event.downloadAndDecryptAttachmentHealed(
       onDownloadProgress: (received) {
         onBytes();
+        stats?.onReceived(received);
         if (fileSize != null && fileSize > 0) {
           onProgress?.call(received / fileSize);
         }
       },
-    ),
-    kAudioPrepareNetworkTimeout,
-  );
+    );
+  }, kAudioPrepareNetworkTimeout);
 }
 
 /// Скачивает+расшифровывает аудио-вложение [event] и готовит локальный файл к
@@ -289,6 +292,7 @@ Future<MatrixFile> _downloadAudioAttachment(
 Future<({File? file, MatrixFile matrixFile})> prepareAudioPlaybackFile(
   Event event, {
   void Function(double progress)? onProgress,
+  AudioPrepareStats? stats,
 }) async {
   final fileSize = event.content
       .tryGetMap<String, dynamic>('info')
@@ -297,16 +301,15 @@ Future<({File? file, MatrixFile matrixFile})> prepareAudioPlaybackFile(
     event,
     fileSize,
     onProgress,
+    stats,
   );
 
   if (kIsWeb) return (file: null, matrixFile: matrixFile);
 
   final tempDir = await getTemporaryDirectory();
-  final fileName = Uri.encodeComponent(
-    event.attachmentOrThumbnailMxcUrl()!.pathSegments.last,
-  );
+  final fileName = Uri.encodeComponent(audioTempFileKey(event));
   var file = File('${tempDir.path}/${fileName}_${matrixFile.name}');
-  await file.writeAsBytes(matrixFile.bytes);
+  await writeFileAtomically(file, matrixFile.bytes);
 
   // На darwin just_audio играет через AVFoundation, который НЕ декодирует
   // ogg/opus. Переупаковываем opus в CAF-контейнер (входящие голосовые с
@@ -323,6 +326,16 @@ Future<({File? file, MatrixFile matrixFile})> prepareAudioPlaybackFile(
 
   return (file: file, matrixFile: matrixFile);
 }
+
+/// Ключ временного файла аудио. У неотправленного голосового `url` ещё нет,
+/// а байты уже есть (`pendingSendFile`): прежний `mxc!` падал `_TypeError` на
+/// play до отправки (GlitchTip #2371, LABA-3012). txid стабилен между повторами
+/// отправки — CAF не пересобирается.
+@visibleForTesting
+String audioTempFileKey(Event event) =>
+    event.attachmentOrThumbnailMxcUrl()?.pathSegments.last ??
+    event.transactionId ??
+    event.eventId;
 
 /// To use a MatrixFile as an AudioSource for the just_audio package.
 class MatrixFileAudioSource extends StreamAudioSource {
@@ -650,9 +663,11 @@ class AudioAutoPlayService {
       _matrix.preparingAudio.value = (eventId: event.eventId, progress: null);
 
       final ({File? file, MatrixFile matrixFile}) prepared;
+      final stats = AudioPrepareStats();
       try {
         prepared = await prepareAudioPlaybackFile(
           event,
+          stats: stats,
           onProgress: (progress) {
             if (gen != _advanceGeneration) return;
             _matrix.preparingAudio.value = (
@@ -663,7 +678,7 @@ class AudioAutoPlayService {
         );
       } catch (e, s) {
         if (gen == _advanceGeneration && e is! AudioPrepareSuspendedException) {
-          journey.fail(audioPlayErrorKind(e));
+          journey.fail(audioFailKind(event, e), error: e, stats: stats);
         }
         // Ошибка скачивания следующего (404/битое тело/декрипт/таймаут)
         // ОСТАНАВЛИВАЕТ цепочку — без retry-шторма и без перехода «через одно»
@@ -679,7 +694,7 @@ class AudioAutoPlayService {
         }
         Logs().w('[AudioAutoPlay] prepare next failed', e, s);
         // Незалитая копия без байтов — не сбой (#2080), см. audio_player.
-        if (!event.isPendingMediaWithoutBytes) {
+        if (!isPendingMediaFailure(event, e)) {
           Monitoring.reportAudioIssue(
             prefix: Monitoring.audioFailurePrefix,
             reason: e is TimeoutException
@@ -693,7 +708,7 @@ class AudioAutoPlayService {
         return;
       }
       if (gen != _advanceGeneration) return; // отменили за время подготовки
-      journey.prepared(prepareWatch.elapsedMilliseconds);
+      journey.prepared(prepareWatch.elapsedMilliseconds, stats: stats);
 
       // Критическая секция: гасим прежний плеер и заводим новый. НОВЫЙ eventId
       // выставим ПОСЛЕ создания плеера — иначе ValueListenableBuilder перерисует
@@ -720,6 +735,7 @@ class AudioAutoPlayService {
             MatrixFileAudioSource(prepared.matrixFile),
           );
         }
+        journey.sourceReady();
       } catch (e, s) {
         Logs().w('[AudioAutoPlay] setSource next failed', e, s);
         journey.fail('source_error');

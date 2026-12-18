@@ -32,6 +32,7 @@ import 'cute_events.dart';
 import 'fluid_page_card.dart';
 import 'gallery.dart';
 import 'html_message.dart';
+import 'linkified_span.dart';
 import 'xl_buttons_content.dart';
 import 'image_bubble.dart';
 import 'map_bubble.dart';
@@ -524,29 +525,32 @@ class MessageContent extends StatelessWidget {
             return _withCornerTime(
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
-                child: HtmlMessage(
-                  html: html,
-                  textColor: textColor,
-                  room: event.room,
-                  trailingSpan: null,
-                  fontSize:
-                      AppSettings.fontSizeFactor.value *
-                      AppConfig.messageFontSize *
-                      (bigEmotes ? 5 : 1),
-                  limitHeight: !selected,
-                  linkStyle: TextStyle(
-                    color: linkColor,
+                child: SelectableMessageText.body(
+                  context,
+                  HtmlMessage(
+                    html: html,
+                    textColor: textColor,
+                    room: event.room,
+                    trailingSpan: null,
                     fontSize:
                         AppSettings.fontSizeFactor.value *
-                        AppConfig.messageFontSize,
-                    decoration: TextDecoration.underline,
-                    decorationColor: linkColor,
-                  ),
-                  onOpen: (url) => UrlLauncher(context, url.url).launchUrl(),
-                  eventId: event.eventId,
-                  checkboxCheckedEvents: event.aggregatedEvents(
-                    timeline,
-                    EventCheckboxRoomExtension.relationshipType,
+                        AppConfig.messageFontSize *
+                        (bigEmotes ? 5 : 1),
+                    limitHeight: !selected,
+                    linkStyle: TextStyle(
+                      color: linkColor,
+                      fontSize:
+                          AppSettings.fontSizeFactor.value *
+                          AppConfig.messageFontSize,
+                      decoration: TextDecoration.underline,
+                      decorationColor: linkColor,
+                    ),
+                    onOpen: (url) => UrlLauncher(context, url.url).launchUrl(),
+                    eventId: event.eventId,
+                    checkboxCheckedEvents: event.aggregatedEvents(
+                      timeline,
+                      EventCheckboxRoomExtension.relationshipType,
+                    ),
                   ),
                 ),
               ),

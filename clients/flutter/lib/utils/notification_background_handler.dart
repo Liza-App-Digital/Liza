@@ -20,6 +20,7 @@ import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_client_resolver.dart';
 import 'package:liza/utils/push_helper.dart';
 import 'package:liza/utils/push_tap_navigation.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/reply_draft_store.dart';
 import 'package:liza/utils/update_policy.dart';
 import '../config/app_config.dart';
@@ -188,10 +189,10 @@ Future<void> notificationTap(
       }
       switch (actionType) {
         case LizaNotificationActions.markAsRead:
-          await room.setReadMarker(
+          await sendReadMarkerViaOutbox(
+            room,
             payload.eventId ?? room.lastEvent!.eventId,
-            mRead: payload.eventId ?? room.lastEvent!.eventId,
-            public: AppSettings.sendPublicReadReceipts.value,
+            writer: ReadReceiptWriter.notifAction,
           );
         case LizaNotificationActions.reply:
           // Пробелы по краям обрезаем, пробельный ответ не шлём (LABA-2623).

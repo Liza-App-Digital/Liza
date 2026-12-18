@@ -3,9 +3,51 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:collection/collection.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
+
+/// Строка ленты, под которой рисуется отсечка для [markerId]. `m.fully_read`
+/// бывает на событии, у которого строки нет: правка (Лиза сама ставит курсор
+/// на правку, LABA-3010), реакция или удаление с другого клиента. Тогда отсечка
+/// не рисовалась вовсе (Эталон UNREAD-DIVIDER, 07.12: 77 из 1647 маркеров
+/// прода). Граница непрочитанного та же — под ближайшей СТАРШЕЙ видимой
+/// строкой. [allEvents] и [visibleEvents] — от новых к старым. Возвращает
+/// [markerId], если он сам видим или в ленте его нет; `null` — маркер скрыт,
+/// а старше него видимых строк в загруженной ленте нет.
+String? dividerRowId(
+  List<Event> allEvents,
+  List<Event> visibleEvents,
+  String markerId,
+) {
+  if (markerId.isEmpty) return markerId;
+  final visibleIds = {for (final e in visibleEvents) e.eventId};
+  if (visibleIds.contains(markerId)) return markerId;
+  final at = allEvents.indexWhere((e) => e.eventId == markerId);
+  if (at == -1) return markerId;
+  for (var i = at + 1; i < allEvents.length; i++) {
+    if (visibleIds.contains(allEvents[i].eventId)) return allEvents[i].eventId;
+  }
+  return null;
+}
+
+/// Сколько видимых чужих сообщений лежит под отсечкой (новее [markerId]).
+/// `-1` — маркера в ленте нет. Знаменатель «Эталона» UNREAD-DIVIDER: серверный
+/// счётчик в заглушённых чатах равен 0 при видимой отсечке.
+int unreadBelowDivider(
+  List<Event> visibleEvents,
+  String markerId,
+  String? myUserId,
+) {
+  final at = visibleEvents.indexWhere((e) => e.eventId == markerId);
+  if (at == -1) return -1;
+  return visibleEvents
+      .take(at)
+      .where((e) => e.senderId != myUserId && !e.isState)
+      .length;
+}
 
 /// Чистая логика продвижения сепаратора «Непрочитанное» за собственные
 /// сообщения (п.2.3). Сервер не шлёт m.read автору на его же событие, поэтому
@@ -110,14 +152,104 @@ typedef OpenChatReadMarkerPlan = ({
 OpenChatReadMarkerPlan openChatReadMarkerPlan({
   required int readMarkerEventIndex,
   required bool canMarkLastEvent,
+  bool inReadFragment = false,
 }) {
-  final scrollToDivider = readMarkerEventIndex > 1;
+  // Край куска — не низ живой ленты: и у самого края встаём на отсечку.
+  final scrollToDivider = inReadFragment || readMarkerEventIndex > 1;
   return (
     scrollToDivider: scrollToDivider,
     markLastEvent: canMarkLastEvent && !scrollToDivider,
     markVisibleAfterPosition: scrollToDivider,
     preserveDivider: scrollToDivider,
   );
+}
+
+/// Откуда открывать чат с непрочитанным — по загруженной ленте и месту чтения.
+@immutable
+sealed class OpenReadPosition {
+  const OpenReadPosition();
+}
+
+/// Непрочитанного нет.
+class ReadPositionNone extends OpenReadPosition {
+  const ReadPositionNone();
+  @override
+  bool operator ==(Object other) => other is ReadPositionNone;
+  @override
+  int get hashCode => 0;
+}
+
+/// Место чтения в загруженной ленте, [index] — его строка среди видимых.
+class ReadPositionInWindow extends OpenReadPosition {
+  const ReadPositionInWindow(this.index);
+  final int index;
+  @override
+  bool operator ==(Object other) =>
+      other is ReadPositionInWindow && other.index == index;
+  @override
+  int get hashCode => index;
+  @override
+  String toString() => 'ReadPositionInWindow($index)';
+}
+
+/// Место чтения скрыто под импортом истории, [firstUnreadId] — первое
+/// непрочитанное живое сообщение над ним.
+class ReadPositionImportBoundary extends OpenReadPosition {
+  const ReadPositionImportBoundary(this.firstUnreadId);
+  final String firstUnreadId;
+  @override
+  bool operator ==(Object other) =>
+      other is ReadPositionImportBoundary &&
+      other.firstUnreadId == firstUnreadId;
+  @override
+  int get hashCode => firstUnreadId.hashCode;
+  @override
+  String toString() => 'ReadPositionImportBoundary($firstUnreadId)';
+}
+
+/// Место чтения дальше загруженной ленты — нужен кусок вокруг него.
+class ReadPositionFragment extends OpenReadPosition {
+  const ReadPositionFragment();
+  @override
+  bool operator ==(Object other) => other is ReadPositionFragment;
+  @override
+  int get hashCode => 1;
+}
+
+/// [events] — вся загруженная лента от новых к старым в серверном порядке.
+///
+/// Импорт записан в конец ленты, уведомлений не создаёт и непрочитанным не
+/// считается. Если под живыми сообщениями он тянется до края окна, а места
+/// чтения в окне нет, оно не новее импорта — значит, вся живая часть над ним не
+/// прочитана. Живое сообщение внутри импорта это рассуждение ломает.
+OpenReadPosition openReadPosition({
+  required List<Event> events,
+  required String markerId,
+  required String? myUserId,
+  String? threadId,
+}) {
+  if (markerId.isEmpty || events.isEmpty) return const ReadPositionNone();
+  if (events.any((e) => e.eventId == markerId)) {
+    return ReadPositionInWindow(
+      events
+          .filterByVisibleInGui(exceptionEventId: markerId, threadId: threadId)
+          .indexWhere((e) => e.eventId == markerId),
+    );
+  }
+  final importStart = events.indexWhere((e) => e.historyImport != null);
+  if (importStart == -1) return const ReadPositionFragment();
+  final importReachesEdge = events
+      .skip(importStart)
+      .every((e) => e.historyImport != null || e.isState || !e.isVisibleInGui);
+  if (!importReachesEdge) return const ReadPositionFragment();
+  final firstUnread = events
+      .take(importStart)
+      .toList()
+      .filterByVisibleInGui(threadId: threadId)
+      .lastWhereOrNull((e) => e.senderId != myUserId && !e.isState);
+  return firstUnread == null
+      ? const ReadPositionNone()
+      : ReadPositionImportBoundary(firstUnread.eventId);
 }
 
 /// Тег ленты для геометрии «видимости»: [index] — индекс в списке видимых
@@ -284,9 +416,11 @@ ScrollUpdateAction scrollControllerUpdateAction({
   if (maxScrollExtent <= 0 && allowNewEvent) {
     return ScrollUpdateAction.markAtBottom;
   }
-  if (!allowNewEvent || (pixels > 2.0 && !scrolledUp)) {
+  // В куске ленты флаг уже стоит — не перерисовываем на каждый пиксель.
+  if (!scrolledUp && (!allowNewEvent || pixels > 2.0)) {
     return ScrollUpdateAction.setScrolledUpTrue;
   }
+  if (!allowNewEvent) return ScrollUpdateAction.none;
   if (pixels < 1.0 && scrolledUp) {
     return ScrollUpdateAction.setScrolledUpFalseAndMark;
   }

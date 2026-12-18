@@ -155,7 +155,11 @@ class NotificationService: UNNotificationServiceExtension {
             let badgeDefaults = UserDefaults(suiteName: appGroup())
             let clientName = bestAttemptContent.userInfo["client_name"] as? String
             bestAttemptContent.badge = PrimaryBadgeSnapshot.forAlert(
-                owner: clientName, defaults: badgeDefaults
+                owner: clientName,
+                roomId: bestAttemptContent.userInfo["room_id"] as? String,
+                eventId: bestAttemptContent.userInfo["event_id"] as? String,
+                counts: bestAttemptContent.userInfo["counts"],
+                defaults: badgeDefaults
             )
 
             // Р2 L1: параллельно с аватаром снимаем баннеры событий, прочитанных
