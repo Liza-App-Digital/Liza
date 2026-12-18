@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ValueNotifier, kIsWeb, visibleForTesting;
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 
 import 'package:http/http.dart' as http show ClientException;
@@ -147,6 +148,7 @@ abstract final class Monitoring {
   }) {
     if (!_active) return;
     if (_isNetworkError(error)) return;
+    if (isWebIndexedDbLifecycleNoise(error, stack: stack)) return;
     _rememberThrowable(error);
     Sentry.captureException(
       error,
@@ -168,6 +170,7 @@ abstract final class Monitoring {
   static void captureSdkError(Object? error, StackTrace? stack, String title) {
     if (!_active || error == null) return;
     if (_isNetworkError(error)) return;
+    if (isWebIndexedDbLifecycleNoise(error, stack: stack)) return;
     // Таймаут /sync — симптом среды (заморозка процесса iOS, сеть, медленный
     // сервер), а не баг клиента: копим в агрегат вместо потока error-событий.
     if (error is TimeoutException && title == _sdkSyncErrorTitle) {
@@ -1482,7 +1485,47 @@ abstract final class Monitoring {
 
     if (_isFileCacheNoise(throwable, event)) return null;
 
+    if (isWebIndexedDbLifecycleNoise(throwable, event: event)) return null;
+
     return event;
+  }
+
+  /// Web-артефакты IndexedDB при сворачивании/закрытии вкладки браузера
+  /// (#2401, #2402, #2403): Chrome обрывает активные IDBTransaction и закрывает
+  /// IDBDatabase, из-за чего `IndexedDBBox` внутри `package:matrix` бросает
+  /// `AbortError`, `InvalidStateError (... connection is closing)` и двойной
+  /// колбэк `IDBTransaction` → `Bad state: Future already completed`.
+  /// Настоящие `Future already completed` вне `IDBTransaction` не подавляются.
+  @visibleForTesting
+  static bool isWebIndexedDbLifecycleNoise(
+    Object throwable, {
+    SentryEvent? event,
+    StackTrace? stack,
+    bool isWeb = kIsWeb,
+  }) {
+    if (!isWeb) return false;
+    final msg = throwable.toString();
+    if (msg.contains('[IndexedDBBox]') && msg.contains('AbortError')) {
+      return true;
+    }
+    if (msg.contains('InvalidStateError') &&
+        msg.contains('IDBDatabase') &&
+        msg.contains('closing')) {
+      return true;
+    }
+    if (msg.contains('Future already completed')) {
+      if (stack != null && stack.toString().contains('IDBTransaction')) {
+        return true;
+      }
+      final frames = event?.exceptions?.expand(
+        (e) => e.stackTrace?.frames ?? <SentryStackFrame>[],
+      );
+      if (frames != null &&
+          frames.any((f) => f.function?.contains('IDBTransaction') ?? false)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// [PathNotFoundException] (iOS чистит Library/Caches/ между dir.list() и
