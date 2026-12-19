@@ -64,6 +64,21 @@ List<Map<String, String?>> botCommandSuggestions(
   ];
 }
 
+/// True для чатов с ботами, ИИ-ассистентом, BotFather и поддержкой:
+/// в них по «/» показывается меню команд бота, а не действия обычного чата.
+bool isBotSlashMenuRoom(BuildContext context, Room room) {
+  final partner = room.directChatMatrixID;
+  return isBotFatherRoom(room) ||
+      isSupportBotDm(room) ||
+      isSupportHubRoom(room) ||
+      (partner != null &&
+          (partner.domain == botsHomeserver ||
+              Matrix.of(context).isBotOrAiUser(partner) ||
+              BotCommandsRegistry.instance
+                  .commandsFor(room.client, partner)
+                  .isNotEmpty));
+}
+
 class InputBar extends StatefulWidget {
   /// Позиция каретки, пригодная для `substring`. `-1` (каретки нет вовсе) —
   /// НЕ исключительная ситуация: `Autocomplete` зовёт `displayStringForOption`
@@ -95,6 +110,7 @@ class InputBar extends StatefulWidget {
   final bool? autofocus;
   final bool readOnly;
   final List<Emoji> suggestionEmojis;
+  final VoidCallback? onCreateCapsule;
 
   const InputBar({
     required this.room,
@@ -111,6 +127,7 @@ class InputBar extends StatefulWidget {
     this.textInputAction,
     this.readOnly = false,
     required this.suggestionEmojis,
+    this.onCreateCapsule,
     super.key,
   });
 
@@ -137,7 +154,8 @@ class _InputBarState extends State<InputBar> {
       room.partial && room.getState(EventTypes.RoomPowerLevels) == null;
 
   bool _submitChatAction() {
-    if (controller?.text != '/') return false;
+    final input = controller;
+    if (input == null || !_hasCommandPrefix(input.value)) return false;
     final selected = _highlightedAction.currentWidget as ListTile?;
     if (selected == null) return false;
     selected.onTap?.call();
@@ -146,7 +164,7 @@ class _InputBarState extends State<InputBar> {
 
   void _openChatAction(String name) {
     final input = controller;
-    if (input == null || input.text != '/') return;
+    if (input == null || !RegExp(r'^/\w*\s*$').hasMatch(input.text)) return;
     final target = room;
     // При выборе текстовой подсказки Autocomplete запоминает её и пропускает
     // пересчёт вариантов. Очищаем «/» как обычный ввод, чтобы при возврате
@@ -157,8 +175,13 @@ class _InputBarState extends State<InputBar> {
       if (!mounted || !identical(room, target)) return;
       if (name == 'avatar') {
         unawaited(showChatAvatarDialog(context, target));
-      } else if (name == 'upload') {
-        unawaited(openChatCapsuleUpload(context, target));
+      } else if (name == 'capsule') {
+        final onCreateCapsule = widget.onCreateCapsule;
+        if (onCreateCapsule != null) {
+          onCreateCapsule();
+        } else {
+          unawaited(openChatCapsuleUpload(context, target));
+        }
       }
     });
   }
@@ -206,7 +229,9 @@ class _InputBarState extends State<InputBar> {
     final partner = target.directChatMatrixID;
     if (partner != null && _hasCommandPrefix(text)) {
       await BotCommandsRegistry.instance.ensureLoaded(target.client, partner);
-    } else if (text.text == '/' && partner == null && _avatarRightsPending) {
+    } else if (_hasCommandPrefix(text) &&
+        partner == null &&
+        _avatarRightsPending) {
       // Черновик «/» может восстановиться раньше прав из локальной БД.
       // До их загрузки SDK считает смену аватарки доступной всем.
       try {
@@ -267,26 +292,16 @@ class _InputBarState extends State<InputBar> {
     final commandMatch = RegExp(r'^/(\w*)$').firstMatch(searchText);
     if (commandMatch != null) {
       final commandSearch = commandMatch[1]!.toLowerCase();
-      final partner = room.directChatMatrixID;
-      final botChat =
-          isBotFatherRoom(room) ||
-          isSupportBotDm(room) ||
-          isSupportHubRoom(room) ||
-          (partner != null &&
-              (partner.domain == botsHomeserver ||
-                  Matrix.of(context).isBotOrAiUser(partner) ||
-                  BotCommandsRegistry.instance
-                      .commandsFor(room.client, partner)
-                      .isNotEmpty));
-      if (!botChat) {
-        if (text.text != '/') return const [];
-        // Отбираем до построения меню, чтобы стрелки и Enter работали
-        // с теми же командами, которые видит пользователь.
+      if (!isBotSlashMenuRoom(context, room)) {
+        // Обычный чат: только две команды в прежнем простом текстовом списке,
+        // с фильтрацией по префиксу.
         return [
-          if (!_avatarRightsPending &&
+          if ('avatar'.startsWith(commandSearch) &&
+              !_avatarRightsPending &&
               avatarRestriction(room, L10n.of(context)) == null)
             const {'type': 'chatAction', 'name': 'avatar'},
-          const {'type': 'chatAction', 'name': 'upload'},
+          if ('capsule'.startsWith(commandSearch))
+            const {'type': 'chatAction', 'name': 'capsule'},
         ];
       }
       // BotFather: команда /menu возвращает стартовое меню (LABA-2201). Даём её
@@ -475,41 +490,29 @@ class _InputBarState extends State<InputBar> {
     final theme = Theme.of(context);
     const size = 30.0;
     if (suggestion['type'] == 'chatAction') {
-      final avatar = suggestion['name'] == 'avatar';
+      final command = suggestion['name']!;
       final l10n = L10n.of(context);
-      final colors = theme.colorScheme;
-      return ListTile(
-        key: highlighted ? _highlightedAction : null,
-        selected: highlighted && !PlatformInfos.isMobile,
-        selectedTileColor: colors.primary.withValues(alpha: 0.06),
-        selectedColor: colors.onSurface,
-        horizontalTitleGap: 12,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-        onTap: () => _openChatAction(suggestion['name']!),
-        leading: DecoratedBox(
-          decoration: BoxDecoration(
-            color: avatar ? colors.primaryContainer : colors.tertiaryContainer,
-            borderRadius: BorderRadius.circular(12),
+      final hint = command == 'avatar'
+          ? l10n.generateChatAvatar
+          : l10n.createCapsule;
+      return Tooltip(
+        message: hint,
+        waitDuration: const Duration(days: 1),
+        child: ListTile(
+          key: highlighted ? _highlightedAction : null,
+          selected: highlighted && !PlatformInfos.isMobile,
+          onTap: () => _openChatAction(command),
+          title: Text(
+            '/$command',
+            style: const TextStyle(fontFamily: 'RobotoMono'),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(9),
-            child: Icon(
-              avatar ? Icons.image_outlined : Icons.upload_file_outlined,
-              size: 21,
-              color: avatar
-                  ? colors.onPrimaryContainer
-                  : colors.onTertiaryContainer,
-            ),
+          subtitle: Text(
+            hint,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall,
           ),
         ),
-        title: Text(
-          avatar ? l10n.generateChatAvatar : l10n.createCapsule,
-          style: const TextStyle(fontWeight: FontWeight.w600),
-        ),
-        subtitle: Text(
-          avatar ? l10n.generateChatAvatarHint : l10n.createCapsuleHint,
-        ),
-        trailing: const Icon(Icons.chevron_right),
       );
     }
     if (suggestion['type'] == 'botcommand') {
@@ -818,8 +821,6 @@ class _InputBarState extends State<InputBar> {
       ),
       optionsViewBuilder: (c, onSelected, s) {
         final suggestions = s.toList();
-        final chatActions =
-            suggestions.isNotEmpty && suggestions.first['type'] == 'chatAction';
         final selected = AutocompleteHighlightedOption.of(c);
         // Ограничиваем высоту попровера ~5 элементами; внутри уже есть скролл
         // через ListView. Иначе при @ без фильтра список разворачивается на
@@ -833,10 +834,7 @@ class _InputBarState extends State<InputBar> {
             clipBehavior: Clip.hardEdge,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 280),
-              child: ListView.separated(
-                separatorBuilder: (_, _) => chatActions
-                    ? const Divider(height: 1)
-                    : const SizedBox.shrink(),
+              child: ListView.builder(
                 shrinkWrap: true,
                 padding: EdgeInsets.zero,
                 itemCount: suggestions.length,

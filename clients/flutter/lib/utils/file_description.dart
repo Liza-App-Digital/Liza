@@ -1,6 +1,7 @@
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/forced_list_artifact.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
 extension FileDescriptionExtension on Event {
@@ -38,7 +39,9 @@ extension FileDescriptionExtension on Event {
   bool get isUnresendableMissingMedia =>
       status.isError &&
       _fileRetryTypes.contains(messageType) &&
-      room.pendingSendFiles[eventId] == null;
+      room.pendingSendFiles[eventId] == null &&
+      // После перезапуска байты в кэше SDK: досыл поднимет их сам.
+      !PendingMediaLedger.instance.isRestorable(eventId);
 
   /// Отправляемая копия медиа, у которой ещё НЕТ ничего для воспроизведения:
   /// файл не залит (`url` нет) и байтов у SDK тоже нет. Так живёт пузырь

@@ -15,6 +15,7 @@ from synapse.storage.databases.main.liza_scheduled_messages import TXN_PREFIX
 from synapse.types import JsonDict, UserID, create_requester
 from synapse.util.clock import Clock
 
+from tests.replication._base import BaseMultiWorkerStreamTestCase
 from tests.test_utils.event_injection import inject_member_event
 from tests.unittest import HomeserverTestCase
 
@@ -564,3 +565,113 @@ class ScheduledMessagesTestCase(HomeserverTestCase):
             )
         )
         self.assertEqual(self.put(send_at=None, online_user_id=self.other).code, 403)
+
+
+# AC:RL-scheduled-message-delivery/7
+class ScheduledMessagesBackgroundWorkerTestCase(BaseMultiWorkerStreamTestCase):
+    """Прод-раскладка: запись создаёт main, очередь разбирает background_worker.
+
+    Инцидент 18.12: на проде run_background_tasks_on=background_worker, а в
+    GenericWorkerStore не было хранилища очереди — dispatch падал каждую
+    секунду с AttributeError, ни одно отложенное сообщение не уходило.
+    """
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+        liza_scheduled_messages.register_servlets,
+    ]
+
+    def default_config(self) -> JsonDict:
+        config = super().default_config()
+        config["run_background_tasks_on"] = "background_worker1"
+        config["rc_message"] = {"per_second": 10000, "burst_count": 10000}
+        return config
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self.owner = self.register_user("owner", "pass")
+        self.token = self.login("owner", "pass")
+        self.other = self.register_user("other", "pass")
+        self.other_token = self.login("other", "pass")
+        self.room_id = self.helper.create_room_as(self.owner, tok=self.token)
+        self.helper.join(self.room_id, self.other, tok=self.other_token)
+        self.base = (
+            f"/_matrix/client/unstable/ru.liza.scheduled/rooms/{self.room_id}/messages"
+        )
+        self.store = hs.get_datastores().main
+        # main очередь не разбирает — иначе тест прошёл бы мимо воркера.
+        self.assertFalse(hs.config.worker.run_background_tasks)
+
+    def background_worker(self) -> LizaScheduledMessagesHandler:
+        worker = self.make_worker_hs(
+            "synapse.app.generic_worker",
+            extra_config={"worker_name": "background_worker1"},
+        )
+        self.assertTrue(worker.config.worker.run_background_tasks)
+        return worker.get_liza_scheduled_messages_handler()
+
+    def delivered(self) -> list:
+        return self.get_success(
+            self.store.db_pool.execute(
+                "scheduled_worker_events",
+                "SELECT event_id FROM events WHERE room_id = ? AND type = 'm.room.message'",
+                self.room_id,
+            )
+        )
+
+    def test_background_worker_dispatches_due_message(self) -> None:
+        channel = self.make_request(
+            "PUT",
+            self.base + "/job",
+            {
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", "body": "по таймингу"},
+                "send_at": self.clock.time_msec() + 5000,
+            },
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        handler = self.background_worker()
+        self.get_success(handler.dispatch())
+        self.assertEqual(self.delivered(), [])
+        self.reactor.advance(6)
+        # Публикация уходит с воркера в main по HTTP-репликации — качаем реактор.
+        self.get_success(handler.dispatch(), by=0.1)
+        row = self.get_success(
+            self.store.get_scheduled_message(self.owner, self.room_id, "job")
+        )
+        self.assertEqual(len(self.delivered()), 1, row)
+        self.assertEqual(row["status"], "sent")
+
+    def test_background_worker_dispatches_online_trigger(self) -> None:
+        # На воркере WorkerPresenceHandler.is_visible бросает NotImplementedError.
+        self.get_success(
+            self.store.add_account_data_for_user(
+                self.owner, "m.direct", {self.other: [self.room_id]}
+            )
+        )
+        self.get_success(
+            self.hs.get_presence_handler().set_state(
+                UserID.from_string(self.other), None, {"presence": PresenceState.ONLINE}
+            )
+        )
+        handler = self.background_worker()
+        channel = self.make_request(
+            "PUT",
+            self.base + "/job",
+            {
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", "body": "когда в сети"},
+                "online_user_id": self.other,
+            },
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        self.pump(0.1)
+        self.get_success(handler.dispatch(), by=0.1)
+        row = self.get_success(
+            self.store.get_scheduled_message(self.owner, self.room_id, "job")
+        )
+        self.assertEqual(len(self.delivered()), 1, row)

@@ -4319,6 +4319,10 @@
   "@transcriptionEmptyAudio": {
     "description": "transcribe вернул 422 audio_empty/bad_audio — файл голосового пустой или битый у отправителя"
   },
+  "transcriptionTooLong": "Voice message is too long to transcribe: recordings up to 5 minutes are supported.",
+  "@transcriptionTooLong": {
+    "description": "transcribe вернул 413 audio_too_long — голосовое длиннее лимита расшифровки"
+  },
   "transcriptionServiceBusy": "Couldn't recognize text: service is busy right now",
   "@transcriptionServiceBusy": {},
   "accountNotFound": "Account not found",
@@ -6063,7 +6067,6 @@
   "scheduledMessageAction": "Schedule message",
   "scheduledMessages": "Scheduled messages",
   "scheduledMessagesEmpty": "No scheduled messages",
-  "scheduledMessageSaved": "Message scheduled",
   "scheduledMessageError": "Could not save the change. Your draft is kept. Refresh and try again.",
   "scheduledMessageWhenOnline": "When the recipient is online",
   "scheduledMessageOnlineHint": "Sends immediately if the recipient is already visibly online.",
@@ -6118,5 +6121,92 @@
   "roomManualUnread": "Marked as unread manually",
   "roomUnreadAtLeastOne": "New messages",
   "chatDraftLabel": "Draft",
-  "manageSpaceChild": "Manage chat in company"
+  "manageSpaceChild": "Manage chat in company",
+  "capsuleWidgetBadge": "Capsule",
+  "capsuleWidgetSubtitle": "Upload a meeting recording or document.",
+  "capsuleWidgetDropPrompt": "Drop file here",
+  "capsuleWidgetDropRelease": "Release to upload file",
+  "capsuleWidgetFormatsHint": "Video, audio or text (TXT, DOCX, PDF)",
+  "capsuleWidgetPickFile": "Choose file",
+  "capsuleWidgetUploading": "Uploading file…",
+  "capsuleWidgetCompleting": "Starting capsule processing…",
+  "capsuleWidgetDoneBadge": "Creating capsule",
+  "capsuleWidgetDoneHint": "Processing started and linked to this chat",
+  "capsuleWidgetOpenInCapsules": "Open capsule",
+  "capsuleWidgetUploadAnother": "Upload another",
+  "capsuleWidgetUploadAgain": "Upload anyway",
+  "capsuleWidgetOpenExisting": "Open existing",
+  "capsuleWidgetAnotherFile": "Another file",
+  "capsuleWidgetFallbackOpen": "Open upload in Capsules",
+  "capsuleWidgetUnsupportedServer": "Direct chat upload is not enabled on this server yet",
+  "capsuleWidgetUploadFailed": "Could not upload the file. Please try again",
+  "capsuleWidgetEmptyFile": "File is empty. Choose another file",
+  "capsuleWidgetDuplicate": "This recording is already in Capsules",
+  "capsuleWidgetStep1Badge": "Step 1 of 2",
+  "capsuleWidgetStep2Badge": "Step 2 of 2 · Optional",
+  "capsuleWidgetMultiBaseHint": "Upload one base file first. Attachments can be added in the next step.",
+  "capsuleWidgetUnsupportedFormat": "Unsupported format. Choose video, audio, TXT, DOCX or PDF.",
+  "capsuleWidgetLegacyDocError": "Legacy .doc (Word 97–2003) is not supported. Save the document as DOCX or PDF.",
+  "capsuleWidgetMediaTooLarge": "File exceeds 5 GB. Upload a smaller recording or compress it.",
+  "capsuleWidgetTxtTooLarge": "TXT file exceeds 2 MB.",
+  "capsuleWidgetDocumentTooLarge": "DOCX file exceeds 50 MB.",
+  "capsuleWidgetPdfTooLarge": "PDF file exceeds 100 MB.",
+  "capsuleWidgetAttachmentsTitle": "Add attachments?",
+  "capsuleWidgetAttachmentsSubtitle": "Your capsule is being created. Attach slides, documents or other files.",
+  "capsuleWidgetBaseReady": "Main file uploaded",
+  "capsuleWidgetAttachmentsDropPrompt": "Drop attachments here",
+  "capsuleWidgetAttachmentsAddMore": "Add more attachments",
+  "capsuleWidgetAttachmentsDropRelease": "Release to attach files",
+  "capsuleWidgetAttachmentsPick": "Choose attachments",
+  "capsuleWidgetSkip": "Skip",
+  "capsuleWidgetDoneButton": "Done",
+  "capsuleWidgetAttachmentPending": "Queued",
+  "capsuleWidgetAttachmentDone": "Done",
+  "capsuleWidgetTabFile": "File",
+  "capsuleWidgetTabLink": "Link",
+  "capsuleWidgetLinkSubtitle": "Paste a public Yandex Disk link to a recording file or folder.",
+  "capsuleWidgetLinkPlaceholder": "https://yadi.sk/d/…",
+  "capsuleWidgetLinkCheck": "Check",
+  "capsuleWidgetLinkChecking": "Checking…",
+  "capsuleWidgetLinkHint": "Share → Copy link. Links restricted to organization members also work.",
+  "capsuleWidgetLinkEmptyError": "Paste a recording link",
+  "capsuleWidgetLinkNotRecording": "This does not look like a meeting recording: a video file is required",
+  "capsuleWidgetLinkNeedVideo": "A video recording is required for link upload",
+  "capsuleWidgetLinkCheckFailed": "Could not check the link. Verify it and try again.",
+  "capsuleWidgetLinkCreateFailed": "Could not create capsule from link. Check your connection and try again.",
+  "capsuleWidgetLinkCreating": "Creating…",
+  "capsuleWidgetLinkNotVideoTag": "video required",
+  "capsuleWidgetLinkNotRecordingTag": "not a recording",
+  "capsuleWidgetLinkAudioOnlyTag": "audio only",
+  "capsuleWidgetLinkVideoTag": "video recording",
+  "capsuleNoticeBadge": "Call capsule",
+  "@capsuleNoticeBadge": {},
+  "capsuleNoticeBoundBadge": "Linked capsule",
+  "@capsuleNoticeBoundBadge": {},
+  "capsuleListBadge": "Capsules",
+  "@capsuleListBadge": {},
+  "capsuleNoticeParticipants": "{count} ppl",
+  "@capsuleNoticeParticipants": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeActionsHeader": "Tasks and timecodes",
+  "@capsuleNoticeActionsHeader": {},
+  "capsuleNoticeActionsButton": "Tasks ({count})",
+  "@capsuleNoticeActionsButton": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeActionsHide": "Hide tasks",
+  "@capsuleNoticeActionsHide": {},
+  "capsuleNoticeExpandTooltip": "Show tasks",
+  "@capsuleNoticeExpandTooltip": {},
+  "capsuleNoticeCollapseTooltip": "Collapse",
+  "@capsuleNoticeCollapseTooltip": {}
 }

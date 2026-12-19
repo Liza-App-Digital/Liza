@@ -11,6 +11,14 @@ import 'package:liza/widgets/matrix.dart';
 
 enum _CatalogState { loading, data, empty, error }
 
+/// Фильтрует реестр miniApp для показа в меню «Приложения».
+///
+/// Приложения с `inCatalog == false` (например, внутренние экраны, открываемые
+/// только по карточке из чата) остаются в [MiniAppRegistry] ради безопасной
+/// проверки launch-карточек, но не отображаются в каталоге.
+List<CatalogApp> visibleCatalogApps(List<CatalogApp> apps) =>
+    apps.where((app) => app.inCatalog).toList(growable: false);
+
 /// Каталог listed-приложений miniApp.
 ///
 /// Тап по карточке запускает app напрямую через [MiniAppWebView.open] —
@@ -43,7 +51,9 @@ class _MiniAppCatalogPageState extends State<MiniAppCatalogPage> {
       setState(() => _state = _CatalogState.loading);
     }
     try {
-      final apps = await MiniAppRegistry.instance.fetch(_client, force: force);
+      final apps = visibleCatalogApps(
+        await MiniAppRegistry.instance.fetch(_client, force: force),
+      );
       if (!mounted) return;
       setState(() {
         _apps = apps;

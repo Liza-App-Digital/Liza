@@ -14,6 +14,12 @@ class CatalogApp {
   final String type;
   final String? shortDescription;
 
+  /// Показывать ли приложение в меню «Приложения».
+  ///
+  /// `false` оставляет приложение в реестре для проверки launch-карточек в чатах
+  /// (`resolveLaunchTarget`), но скрывает его из экрана каталога.
+  final bool inCatalog;
+
   CatalogApp({
     required this.appId,
     required this.name,
@@ -21,7 +27,32 @@ class CatalogApp {
     required this.icon,
     required this.type,
     this.shortDescription,
+    this.inCatalog = true,
   });
+
+  /// Разбор ответа `GET /_synapse/client/miniapp/v1/apps`.
+  static List<CatalogApp> parseResponse(Map<String, dynamic> data) {
+    final apps = (data['apps'] as Map<String, dynamic>? ?? {});
+    final result = <CatalogApp>[];
+    apps.forEach((appId, raw) {
+      if (raw is! Map) return;
+      final name = raw['name'] as String?;
+      final appUrl = raw['url'] as String?;
+      if (name == null || appUrl == null) return;
+      result.add(
+        CatalogApp(
+          appId: appId,
+          name: name,
+          url: appUrl,
+          icon: raw['icon'] as String? ?? '',
+          type: raw['type'] as String? ?? 'third_party',
+          shortDescription: raw['short_description'] as String?,
+          inCatalog: raw['in_catalog'] as bool? ?? true,
+        ),
+      );
+    });
+    return result;
+  }
 }
 
 /// Глобальный кэш реестра listed-приложений.
@@ -66,23 +97,7 @@ class MiniAppRegistry {
     }
 
     final data = jsonDecode(response.body) as Map<String, dynamic>;
-    final apps = (data['apps'] as Map<String, dynamic>? ?? {});
-
-    final result = <CatalogApp>[];
-    apps.forEach((appId, raw) {
-      if (raw is! Map) return;
-      final name = raw['name'] as String?;
-      final appUrl = raw['url'] as String?;
-      if (name == null || appUrl == null) return;
-      result.add(CatalogApp(
-        appId: appId,
-        name: name,
-        url: appUrl,
-        icon: raw['icon'] as String? ?? '',
-        type: raw['type'] as String? ?? 'third_party',
-        shortDescription: raw['short_description'] as String?,
-      ));
-    });
+    final result = CatalogApp.parseResponse(data);
 
     _cache = result;
     _fetchedAt = DateTime.now();

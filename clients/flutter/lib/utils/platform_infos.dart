@@ -28,7 +28,11 @@ abstract class PlatformInfos {
 
   static bool get isCupertinoStyle => isIOS || isMacOS;
 
-  static bool get isMobile => isAndroid || isIOS;
+  /// Только для тестов: `Platform.isAndroid` на хосте не подменить.
+  @visibleForTesting
+  static bool? debugIsMobileOverride;
+
+  static bool get isMobile => debugIsMobileOverride ?? (isAndroid || isIOS);
 
   /// For desktops which don't support ChachedNetworkImage yet
   static bool get isBetaDesktop => isWindows || isLinux;

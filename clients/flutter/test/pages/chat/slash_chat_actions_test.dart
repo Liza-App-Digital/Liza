@@ -454,9 +454,20 @@ void main() {
         final titles = tester
             .widgetList<ListTile>(find.byType(ListTile))
             .map((tile) => (tile.title! as Text).data);
-        expect(titles, [avatar, upload]);
-        expect(find.text('Подобрать значок по теме чата'), findsOneWidget);
-        expect(find.text('Собрать Капсулу из файлов'), findsOneWidget);
+        final subtitles = tester
+            .widgetList<ListTile>(find.byType(ListTile))
+            .map((tile) => (tile.subtitle! as Text).data);
+        expect(titles, ['/avatar', '/capsule']);
+        expect(subtitles, [avatar, upload]);
+        // AC:RL-chat-audit-december/5e — простой список команд без карточек,
+        // иконок, стрелок и разделителей.
+        for (final tile in tester.widgetList<ListTile>(find.byType(ListTile))) {
+          expect(tile.leading, isNull);
+          expect(tile.trailing, isNull);
+          expect((tile.title! as Text).style?.fontFamily, 'RobotoMono');
+        }
+        expect(find.byType(Divider), findsNothing);
+        expect(find.byIcon(Icons.chevron_right), findsNothing);
         await tester.tap(find.text(avatar));
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsOneWidget);
@@ -466,6 +477,14 @@ void main() {
         await tester.tap(find.text('Отмена'));
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsNothing);
+        await tester.enterText(find.byType(TextField), '/cap');
+        await tester.pumpAndSettle();
+        expect(find.text('/capsule'), findsOneWidget);
+        expect(find.text('/avatar'), findsNothing);
+        await tester.enterText(find.byType(TextField), '/av');
+        await tester.pumpAndSettle();
+        expect(find.text('/avatar'), findsOneWidget);
+        expect(find.text('/capsule'), findsNothing);
         await tester.enterText(find.byType(TextField), '/send');
         await tester.pumpAndSettle();
         expect(find.byType(ListTile), findsNothing);
@@ -592,6 +611,49 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await tester.pumpAndSettle();
       expect(opened, ['?room=1&upload=1']);
+    },
+  );
+
+  testWidgets(
+    'Выбор /capsule вызывает встроенный виджет через onCreateCapsule',
+    (tester) async {
+      var openedCount = 0;
+      level(100);
+      await tester.pumpWidget(
+        _wrap(
+          InputBar(
+            room: room,
+            keyboardType: TextInputType.multiline,
+            autofocus: false,
+            focusNode: focus,
+            controller: input,
+            decoration: const InputDecoration(),
+            suggestionEmojis: const [],
+            onSubmitted: sent.add,
+            onChanged: (_) {},
+            onCreateCapsule: () => openedCount++,
+          ),
+          client,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '/cap');
+      await tester.pumpAndSettle();
+      expect(find.text('/capsule'), findsOneWidget);
+      await tester.tap(find.text('/capsule'));
+      await tester.pumpAndSettle();
+      expect(openedCount, 1);
+      expect(input.text, isEmpty);
+      expect(sent, isEmpty);
+
+      // Повторный вызов по Enter.
+      await tester.enterText(find.byType(TextField), '/cap');
+      await tester.pumpAndSettle();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(openedCount, 2);
+      expect(input.text, isEmpty);
+      expect(sent, isEmpty);
     },
   );
 }

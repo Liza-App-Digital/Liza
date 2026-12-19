@@ -111,6 +111,19 @@ abstract class AppConfig {
   static String authProxyHostForHomeserver(String? host) =>
       isLocalHost(host) ? 'liza.local' : authProxyBaseUrl;
 
+  /// Запасные адреса homeserver (первая ступень LABA-3214, источник —
+  /// `EndpointSource`; позже его заменит подписанный список из version-gate,
+  /// LABA-3213). Тот же прод-Synapse и тот же токен под другим именем: спасает,
+  /// когда до основного имени не удаётся даже соединиться (DNS/SNI/правило
+  /// VPN по имени — 17.12 у Новокшонова), но НЕ от блокировки по IP — edge
+  /// общий. Пустая таблица — поведение прежнее.
+  static const Map<String, String> homeserverAliases = {
+    'synapse.liza.laba.prodamus.tech': 'prod.hc.liza.ru',
+  };
+
+  /// Выключатель отката перехода на запасной адрес.
+  static const bool hostFailoverEnabled = true;
+
   /// База Liza Bot API (BotFather). Панель BotFather в композере ходит
   /// на `{base}/liza/mybots` (список ботов и mini App владельца). Эмулятор один
   /// (prod-хост); локально — проброшенный порт контейнера liza-bot-api-local.

@@ -59,6 +59,8 @@ class _FakeChatController extends Fake implements ChatController {
   List<Event> selectedEvents = [];
   @override
   final Set<String> expandedEventIds = {};
+  @override
+  bool showCapsuleUploadWidget = false;
 
   // Этот страж проверяет позиционирование обычных сообщений. Квитанции
   // редакций проверяет actual Controller в read_marker_ack_consistency_test.

@@ -21,6 +21,7 @@ import 'package:liza/widgets/matrix.dart';
 import 'test_client.dart';
 
 // Страж реестра регрессии: ledger:RL-voice-empty-recording-guard
+// Страж реестра регрессии: ledger:RL-transcribe-too-long-not-server-error
 void main() {
   late Client client;
 
@@ -68,6 +69,28 @@ void main() {
     expect(report(TranscriptionErrorKind.emptyAudio, 1000), isTrue);
     expect(report(TranscriptionErrorKind.emptyAudio, null), isTrue);
     expect(report(TranscriptionErrorKind.server, 100), isTrue);
+  });
+
+  test('#2413: 413 audio_too_long → tooLong, не server; в мониторинг не идёт '
+      '— AC:RL-transcribe-too-long-not-server-error/1', () {
+    for (final body in [
+      '{"error":"audio_too_long"}',
+      '{"error":"file_too_large"}',
+    ]) {
+      final e = TranscriptionService.rejectedInput(http.Response(body, 413));
+      expect(e?.kind, TranscriptionErrorKind.tooLong, reason: body);
+      expect(e?.statusCode, 413);
+    }
+    for (final ms in [null, 100, 299000, 300500]) {
+      expect(
+        AudioPlayerWidget.reportTranscriptionFailure(
+          TranscriptionErrorKind.tooLong.name,
+          ms,
+        ),
+        isFalse,
+        reason: '$ms',
+      );
+    }
   });
 
   testWidgets('тап «Тт» по пустому голосовому → текст «нет звука», а не '

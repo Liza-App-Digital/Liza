@@ -11,9 +11,11 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:matrix/matrix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/utils/failed_send_retry_service.dart';
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/pending_send_echo.dart';
@@ -51,6 +53,8 @@ void main() {
   late Room room;
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    PendingMediaLedger.instance.resetForTest();
     client = await prepareTestClient(loggedIn: true);
     room = Room(id: '!autoresend:example.invalid', client: client);
   });
@@ -157,22 +161,89 @@ void main() {
       },
     );
 
-    test('AC:RL-media-autoresend-on-reconnect/5 — кап 1 авто-ретрай/событие/'
-        'сессия: два возврата связи → один досыл', () {
+    test('AC:RL-media-autoresend-on-reconnect/5 — кап '
+        '${PendingMediaLedger.maxAutoAttempts} авто-досыла на событие за всё '
+        'время: лишние возвраты связи и перезапуск кап не сбрасывают', () {
       final e = _audioEvent(room, eventId: 't5');
       room.pendingSendFiles[e.eventId] = _audioFile();
+      const max = PendingMediaLedger.maxAutoAttempts;
       fakeAsync((async) {
         final resent = <String>[];
         final ctrl = StreamController<SyncStatusUpdate>.broadcast();
-        final svc = build(ctrl, () async => [e], resent)..start();
-        for (var i = 0; i < 2; i++) {
+        var svc = build(ctrl, () async => [e], resent)..start();
+        void reconnect() {
           ctrl.add(_connError());
           async.flushMicrotasks();
           ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
           async.elapse(const Duration(seconds: 4));
           async.flushMicrotasks();
         }
-        expect(resent, ['t5']); // не ['t5','t5']
+
+        for (var i = 0; i < max + 2; i++) {
+          reconnect();
+        }
+        expect(resent, List.filled(max, 't5'));
+        // «Перезапуск»: новый сервис, тот же журнал — кап держится.
+        svc.dispose();
+        svc = build(ctrl, () async => [e], resent)..start();
+        reconnect();
+        expect(resent, hasLength(max));
+        svc.dispose();
+        ctrl.close();
+      });
+    });
+
+    test('AC:RL-failed-media-resume-after-restart/3 — старше окна давности '
+        'сами не досылаем', () {
+      final e = Event.fromMatrixEvent(
+        MatrixEvent(
+          content: {'msgtype': MessageTypes.Audio, 'body': 'voice.ogg'},
+          type: EventTypes.Message,
+          eventId: 'old1',
+          senderId: '@alice:example.invalid',
+          originServerTs: DateTime.now().subtract(
+            PendingMediaLedger.autoWindow + const Duration(minutes: 1),
+          ),
+          unsigned: {'transaction_id': 'old1'},
+        ),
+        room,
+        status: EventStatus.error,
+      );
+      room.pendingSendFiles[e.eventId] = _audioFile();
+      fakeAsync((async) {
+        final resent = <String>[];
+        final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+        final svc = build(ctrl, () async => [e], resent)..start();
+        ctrl.add(_connError());
+        async.flushMicrotasks();
+        ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+        async.elapse(const Duration(seconds: 4));
+        async.flushMicrotasks();
+        expect(resent, isEmpty);
+        svc.dispose();
+        ctrl.close();
+      });
+    });
+
+    test('AC:RL-failed-media-resume-after-restart/3 — за проход не больше '
+        '${FailedSendRetryService.maxPerPass} событий', () {
+      final events = [
+        for (var i = 0; i < FailedSendRetryService.maxPerPass + 3; i++)
+          _audioEvent(room, eventId: 'p$i'),
+      ];
+      for (final e in events) {
+        room.pendingSendFiles[e.eventId] = _audioFile();
+      }
+      fakeAsync((async) {
+        final resent = <String>[];
+        final ctrl = StreamController<SyncStatusUpdate>.broadcast();
+        final svc = build(ctrl, () async => events, resent)..start();
+        ctrl.add(_connError());
+        async.flushMicrotasks();
+        ctrl.add(const SyncStatusUpdate(SyncStatus.finished));
+        async.elapse(const Duration(seconds: 4));
+        async.flushMicrotasks();
+        expect(resent, hasLength(FailedSendRetryService.maxPerPass));
         svc.dispose();
         ctrl.close();
       });
@@ -303,8 +374,8 @@ void main() {
       stallAborts: stalls.stream,
     );
 
-    test('AC:RL-upload-stall-guard/10 — обрыв сторожем → один авто-досыл без '
-        'возврата sync; второй обрыв того же txid — нет', () {
+    test('AC:RL-upload-stall-guard/10 — обрыв сторожем → авто-досыл без '
+        'возврата sync; сверх капа журнала — нет, ручной тап — да', () {
       final e = _audioEvent(room, eventId: 'st1');
       room.pendingSendFiles[e.eventId] = _audioFile();
       fakeAsync((async) {
@@ -316,13 +387,16 @@ void main() {
         expect(resent, isEmpty, reason: 'ждём 3 с: SDK отпускает txid');
         async.elapse(const Duration(seconds: 2));
         expect(resent, ['st1']);
-        stalls.add((txid: 'st1', manual: false));
-        async.elapse(const Duration(seconds: 10));
-        expect(resent, ['st1'], reason: 'один авто-повтор на txid');
+        const max = PendingMediaLedger.maxAutoAttempts;
+        for (var i = 1; i < max + 1; i++) {
+          stalls.add((txid: 'st1', manual: false));
+          async.elapse(const Duration(seconds: 10));
+        }
+        expect(resent, List.filled(max, 'st1'), reason: 'кап авто на txid');
         // Тап «начать заново» — явное действие, лимит не действует.
         stalls.add((txid: 'st1', manual: true));
         async.elapse(const Duration(seconds: 4));
-        expect(resent, ['st1', 'st1']);
+        expect(resent, List.filled(max + 1, 'st1'));
         svc.dispose();
         stalls.close();
       });

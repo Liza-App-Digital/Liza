@@ -52,6 +52,13 @@ class FailedMediaResender {
     return outcome;
   }
 
+  /// Ручной ↻: после перезапуска сначала поднять байты из кэша SDK — если их
+  /// нет, вызвавший сразу показывает «файл недоступен», а не молчаливый провал.
+  static Future<ResendOutcome> resendRestoring(Event event) async {
+    if (event.status.isError) await restorePendingBytes(event);
+    return resend(event);
+  }
+
   /// То же, что [resend], но дожидается окончания отправки (авто-досыл и
   /// последовательный повтор).
   static Future<ResendOutcome> resendAndWait(Event event) async {

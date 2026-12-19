@@ -14,6 +14,7 @@ Future<Client> prepareTestClient({
   FakeMatrixApi? httpClient,
   String userId = '@alice:example.invalid',
   Duration? sendTimelineEventTimeout,
+  Uri? fileStorageLocation,
 }) async {
   homeserver ??= Uri.parse('https://fakeserver.notexisting');
   final api = httpClient ?? FakeMatrixApi();
@@ -45,6 +46,7 @@ Future<Client> prepareTestClient({
         options: OpenDatabaseOptions(singleInstance: false),
       ),
       sqfliteFactory: databaseFactoryFfi,
+      fileStorageLocation: fileStorageLocation,
     ),
     supportedLoginTypes: {
       AuthenticationTypes.password,

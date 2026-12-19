@@ -7,6 +7,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/miniapp_start_path.dart';
 import 'package:liza/widgets/mxc_image.dart';
+import 'package:liza/pages/chat/events/capsule_notice_card.dart';
 import 'package:liza/pages/chat/mini_app_registry.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 
@@ -54,10 +55,12 @@ LaunchTarget? resolveLaunchTarget({
 class MiniAppLaunchContent extends StatefulWidget {
   final Event event;
   final Color textColor;
+  final Widget? trailingTime;
 
   const MiniAppLaunchContent({
     required this.event,
     required this.textColor,
+    this.trailingTime,
     super.key,
   });
 
@@ -188,6 +191,24 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
       );
     }
 
+    if (isCapsuleStudioCardEvent(widget.event)) {
+      return CapsuleNoticeCard(
+        event: widget.event,
+        appName: _appName,
+        buttonText: _buttonText,
+        loading: _loading,
+        onOpen: _isValidUrl ? _openMiniApp : null,
+        trailingTime: widget.trailingTime,
+      );
+    }
+
+    final cleanSubtitle = cleanLaunchSubtitle(
+      body: widget.event.body,
+      title: _appName,
+      appUrl: _appUrl,
+      description: widget.event.content.tryGet<String>('description'),
+    );
+
     return Semantics(
       label: L10n.of(context).miniAppLaunchSemantics(_appName, _buttonText),
       child: Padding(
@@ -256,10 +277,9 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            if (widget.event.body.isNotEmpty &&
-                                widget.event.body != _appName)
+                            if (cleanSubtitle.isNotEmpty)
                               Text(
-                                widget.event.body,
+                                cleanSubtitle,
                                 style: TextStyle(
                                   fontSize: 13,
                                   color: widget.textColor.withAlpha(178),

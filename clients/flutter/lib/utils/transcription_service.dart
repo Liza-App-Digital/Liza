@@ -26,6 +26,9 @@ enum TranscriptionErrorKind {
   // 422 audio_empty/bad_audio: файл пустой или битый ещё у отправителя
   // (RL-voice-empty-recording-guard). Повтор бесполезен — это не «ошибка сервера».
   emptyAudio,
+  // 413 audio_too_long/file_too_large: запись длиннее лимита сервера (300 с).
+  // Ожидаемый отказ по входу, не сбой сервиса — в мониторинг не идёт.
+  tooLong,
 }
 
 class TranscriptionException implements Exception {
@@ -127,16 +130,23 @@ class TranscriptionService {
   };
 
   /// 422 `audio_empty`/`bad_audio` от transcribe — брак самого файла, не сбой
-  /// сервера (RL-voice-empty-recording-guard).
+  /// сервера (RL-voice-empty-recording-guard); 413 — запись длиннее лимита
+  /// (RL-transcribe-too-long-not-server-error).
   @visibleForTesting
   static TranscriptionException? rejectedInput(http.Response response) =>
-      response.statusCode == 422
-      ? TranscriptionException(
+      switch (response.statusCode) {
+        422 => const TranscriptionException(
           TranscriptionErrorKind.emptyAudio,
           'Аудио пустое или повреждено',
           statusCode: 422,
-        )
-      : null;
+        ),
+        413 => const TranscriptionException(
+          TranscriptionErrorKind.tooLong,
+          'Голосовое длиннее лимита расшифровки',
+          statusCode: 413,
+        ),
+        _ => null,
+      };
 
   static String _keyOf(Event event) => '${event.room.id}:${event.eventId}';
 
@@ -286,6 +296,7 @@ class TranscriptionService {
     final kind = switch (error.kind) {
       _ when status == 429 => 'rate_limited',
       TranscriptionErrorKind.emptyAudio => 'empty_audio',
+      TranscriptionErrorKind.tooLong => 'too_long',
       TranscriptionErrorKind.serviceBusy => 'service_busy',
       final k => k.name,
     };

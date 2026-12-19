@@ -38,8 +38,12 @@ const _allowed = <String, (int, String)>{
     'скачивание видео со своим idle-таймаутом 60 с и swap; клиент подменяем в тестах',
   ),
   'lib/utils/reach_probe.dart': (
+    2,
+    'пробы доступности и фазы соединения: свой connect-таймаут, закрываются сразу',
+  ),
+  'lib/utils/failover_routing_http_client.dart': (
     1,
-    'проба доступности: свой HttpClient политики, connect и весь запрос 5 с, закрывается сразу',
+    'проба возврата на основной хост: GET /versions с connect 5 с, закрывается сразу',
   ),
   'lib/utils/phone_country_resolver.dart': (
     1,

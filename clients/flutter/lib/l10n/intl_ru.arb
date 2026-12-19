@@ -4265,6 +4265,10 @@
   "@transcriptionEmptyAudio": {
     "description": "transcribe вернул 422 audio_empty/bad_audio — файл голосового пустой или битый у отправителя"
   },
+  "transcriptionTooLong": "Голосовое слишком длинное для расшифровки: поддерживаются записи до 5 минут.",
+  "@transcriptionTooLong": {
+    "description": "transcribe вернул 413 audio_too_long — голосовое длиннее лимита расшифровки"
+  },
   "transcriptionServiceBusy": "Не удалось распознать текст: сервис занят",
   "@transcriptionServiceBusy": {},
   "videoDownloadingEncrypted": "Загрузка защищённого видео…\nНе сворачивайте приложение",
@@ -6022,7 +6026,6 @@
   "scheduledMessageAction": "Отложить сообщение",
   "scheduledMessages": "Отложенные сообщения",
   "scheduledMessagesEmpty": "Нет отложенных сообщений",
-  "scheduledMessageSaved": "Сообщение запланировано",
   "scheduledMessageError": "Не удалось сохранить изменение. Черновик сохранён. Обновите очередь и повторите попытку.",
   "scheduledMessageWhenOnline": "Когда адресат будет в сети",
   "scheduledMessageOnlineHint": "Отправится сразу, если адресат уже в сети и его статус виден.",
@@ -6076,5 +6079,92 @@
   "roomManualUnread": "Отмечено вручную как непрочитанное",
   "roomUnreadAtLeastOne": "Есть новые сообщения",
   "chatDraftLabel": "Черновик",
-  "manageSpaceChild": "Управление чатом в компании"
+  "manageSpaceChild": "Управление чатом в компании",
+  "capsuleWidgetBadge": "Капсула",
+  "capsuleWidgetSubtitle": "Загрузите запись созвона или документ.",
+  "capsuleWidgetDropPrompt": "Перетащите файл сюда",
+  "capsuleWidgetDropRelease": "Отпустите файл для загрузки",
+  "capsuleWidgetFormatsHint": "Видео, аудио или текст (TXT, DOCX, PDF)",
+  "capsuleWidgetPickFile": "Выбрать файл",
+  "capsuleWidgetUploading": "Загружаем файл…",
+  "capsuleWidgetCompleting": "Запускаем сборку капсулы…",
+  "capsuleWidgetDoneBadge": "Капсула создаётся",
+  "capsuleWidgetDoneHint": "Обработка запущена и привязана к этому чату",
+  "capsuleWidgetOpenInCapsules": "Открыть капсулу",
+  "capsuleWidgetUploadAnother": "Загрузить ещё",
+  "capsuleWidgetUploadAgain": "Загрузить заново",
+  "capsuleWidgetOpenExisting": "Открыть существующую",
+  "capsuleWidgetAnotherFile": "Другой файл",
+  "capsuleWidgetFallbackOpen": "Открыть загрузку в Капсулах",
+  "capsuleWidgetUnsupportedServer": "Прямая загрузка из чата ещё не включена на сервере",
+  "capsuleWidgetUploadFailed": "Не удалось загрузить файл. Попробуйте ещё раз",
+  "capsuleWidgetEmptyFile": "Файл пустой. Выберите другой файл",
+  "capsuleWidgetDuplicate": "Эта запись уже есть в Капсулах",
+  "capsuleWidgetStep1Badge": "Шаг 1 из 2",
+  "capsuleWidgetStep2Badge": "Шаг 2 из 2 · Можно пропустить",
+  "capsuleWidgetMultiBaseHint": "Сначала загрузите один файл-основу. Вложения можно будет добавить на следующем шаге.",
+  "capsuleWidgetUnsupportedFormat": "Этот файл не подходит. Выберите видео, аудио, TXT, DOCX или PDF.",
+  "capsuleWidgetLegacyDocError": "Формат .doc (Word 97–2003) не поддерживается. Сохраните документ как DOCX или PDF.",
+  "capsuleWidgetMediaTooLarge": "Файл больше 5 ГБ. Загрузите запись поменьше или сожмите её.",
+  "capsuleWidgetTxtTooLarge": "TXT-файл больше 2 МБ.",
+  "capsuleWidgetDocumentTooLarge": "DOCX-файл больше 50 МБ.",
+  "capsuleWidgetPdfTooLarge": "PDF-файл больше 100 МБ.",
+  "capsuleWidgetAttachmentsTitle": "Добавить вложения?",
+  "capsuleWidgetAttachmentsSubtitle": "Капсула уже собирается. Прикрепите к ней презентации, документы или другие файлы.",
+  "capsuleWidgetBaseReady": "Основной файл загружен",
+  "capsuleWidgetAttachmentsDropPrompt": "Перетащите вложения сюда",
+  "capsuleWidgetAttachmentsAddMore": "Добавить ещё вложения",
+  "capsuleWidgetAttachmentsDropRelease": "Отпустите файлы, чтобы приложить их",
+  "capsuleWidgetAttachmentsPick": "Выбрать вложения",
+  "capsuleWidgetSkip": "Пропустить",
+  "capsuleWidgetDoneButton": "Готово",
+  "capsuleWidgetAttachmentPending": "В очереди",
+  "capsuleWidgetAttachmentDone": "Готово",
+  "capsuleWidgetTabFile": "Файл",
+  "capsuleWidgetTabLink": "Ссылка",
+  "capsuleWidgetLinkSubtitle": "Вставьте публичную ссылку на запись с Яндекс.Диска — файл или папку.",
+  "capsuleWidgetLinkPlaceholder": "https://yadi.sk/d/…",
+  "capsuleWidgetLinkCheck": "Проверить",
+  "capsuleWidgetLinkChecking": "Проверяем…",
+  "capsuleWidgetLinkHint": "«Поделиться» → «Скопировать ссылку». Ссылки для сотрудников организации тоже работают.",
+  "capsuleWidgetLinkEmptyError": "Вставьте ссылку на запись",
+  "capsuleWidgetLinkNotRecording": "Это не похоже на запись созвона: нужен видеофайл",
+  "capsuleWidgetLinkNeedVideo": "По ссылке нужна видеозапись",
+  "capsuleWidgetLinkCheckFailed": "Не удалось проверить ссылку. Проверьте её и попробуйте ещё раз.",
+  "capsuleWidgetLinkCreateFailed": "Не удалось создать капсулу из ссылки. Проверьте интернет и попробуйте ещё раз.",
+  "capsuleWidgetLinkCreating": "Создаём…",
+  "capsuleWidgetLinkNotVideoTag": "нужна видеозапись",
+  "capsuleWidgetLinkNotRecordingTag": "не запись",
+  "capsuleWidgetLinkAudioOnlyTag": "только звук",
+  "capsuleWidgetLinkVideoTag": "видеозапись",
+  "capsuleNoticeBadge": "Капсула созвона",
+  "@capsuleNoticeBadge": {},
+  "capsuleNoticeBoundBadge": "Капсула в чате",
+  "@capsuleNoticeBoundBadge": {},
+  "capsuleListBadge": "Капсулы",
+  "@capsuleListBadge": {},
+  "capsuleNoticeParticipants": "{count} уч.",
+  "@capsuleNoticeParticipants": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeActionsHeader": "Задачи и таймкоды",
+  "@capsuleNoticeActionsHeader": {},
+  "capsuleNoticeActionsButton": "Задачи ({count})",
+  "@capsuleNoticeActionsButton": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeActionsHide": "Свернуть",
+  "@capsuleNoticeActionsHide": {},
+  "capsuleNoticeExpandTooltip": "Показать задачи",
+  "@capsuleNoticeExpandTooltip": {},
+  "capsuleNoticeCollapseTooltip": "Свернуть",
+  "@capsuleNoticeCollapseTooltip": {}
 }

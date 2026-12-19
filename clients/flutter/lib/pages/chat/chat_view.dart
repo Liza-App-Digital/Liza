@@ -554,7 +554,8 @@ class ChatView extends StatelessWidget {
                           ],
                         ),
                       ),
-                      if (controller.dragging)
+                      if (controller.dragging &&
+                          !controller.capsuleUploadAcceptsDrop)
                         Container(
                           color: theme.scaffoldBackgroundColor.withAlpha(230),
                           alignment: Alignment.center,

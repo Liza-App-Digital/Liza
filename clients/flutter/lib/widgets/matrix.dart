@@ -42,6 +42,7 @@ import 'package:liza/utils/device_capability_service.dart';
 import 'package:liza/utils/dm_encryption_policy.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/init_with_restore.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
@@ -237,8 +238,16 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       orElse: () => null,
     );
     if (first != null) return first;
-    return widget.clients.first;
+    // Выход из последнего аккаунта: `clients` уже пуст, а экран чата ещё
+    // пересобирается до ухода роутера на /home — без запасного клиента
+    // `.first` валил build (GlitchTip #2415).
+    return widget.clients.firstOrNull ??
+        _lastRemovedClient ??
+        widget.clients.first;
   }
+
+  /// Последний вышедший клиент: отдаётся геттером [client], пока список пуст.
+  Client? _lastRemovedClient;
 
   /// Звонилка. Тип — лёгкий [VoipHandle], а не `VoipPlugin`: реализация
   /// живёт за deferred-границей вместе с `flutter_webrtc` (см.
@@ -713,6 +722,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         MiniAppManager.instance.closeForClient(c);
         _cancelSubs(c.clientName);
         _pushContract?.detach(c, logout: true);
+        _lastRemovedClient = c;
         widget.clients.remove(c);
         _pushContract?.viewChanged();
         for (final remaining in widget.clients) {
@@ -1200,6 +1210,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     // на переходе sync error→finished досылает то, что упало по сети, минуя
     // ручной «отправить повторно». Живёт здесь (не в ChatController), чтобы
     // пережить уход пользователя из чата.
+    // Журнал незавершённых отправок: досыл переживает перезапуск приложения.
+    unawaited(PendingMediaLedger.instance.load());
     _failedSendRetryService = FailedSendRetryService(
       syncStatus: client.onSyncStatus.stream,
       failedMediaEvents: () =>

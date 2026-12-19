@@ -517,8 +517,6 @@ class SendFileDialogState extends State<SendFileDialog> {
     if (_busy) return;
     setState(() => _sending = true);
     final room = widget.room;
-    final messenger = ScaffoldMessenger.of(widget.outerContext);
-    final l10n = L10n.of(context);
     try {
       final trigger = await showScheduleMessagePicker(context, room);
       if (trigger == null || !mounted) return;
@@ -656,9 +654,6 @@ class SendFileDialogState extends State<SendFileDialog> {
       if (!mounted) return;
       Navigator.of(context, rootNavigator: false).pop();
       if (saved) {
-        messenger.showSnackBar(
-          SnackBar(content: Text(l10n.scheduledMessageSaved)),
-        );
         unawaited(openScheduledMessagesForRoom(widget.outerContext, room));
       }
     } finally {

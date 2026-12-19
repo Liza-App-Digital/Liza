@@ -244,8 +244,9 @@ class UploadRetryOverlay extends StatelessWidget {
     super.key,
   });
 
-  void _retry(BuildContext context) {
-    final outcome = FailedMediaResender.resend(event);
+  Future<void> _retry(BuildContext context) async {
+    final outcome = await FailedMediaResender.resendRestoring(event);
+    if (!context.mounted) return;
     if (outcome == ResendOutcome.missingMedia) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(L10n.of(context).fileNoLongerAvailableToResend)),

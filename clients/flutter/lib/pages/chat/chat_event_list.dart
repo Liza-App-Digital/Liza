@@ -5,6 +5,7 @@ import 'package:scroll_to_index/scroll_to_index.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/chat/capsule_upload_widget.dart';
 import 'package:liza/pages/chat/chat.dart';
 import 'package:liza/pages/chat/events/gallery.dart';
 import 'package:liza/pages/chat/events/message.dart';
@@ -136,8 +137,22 @@ class ChatEventList extends StatelessWidget {
             }
             // Общий футер «прочитали» убран: аватарки теперь стоят на
             // конкретных сообщениях (seenByPerMessage), а в футере остаётся
-            // только индикатор набора текста.
-            return TypingIndicators(controller);
+            // только индикатор набора текста и активный виджет создания капсулы.
+            if (!controller.showCapsuleUploadWidget) {
+              return TypingIndicators(controller);
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CapsuleUploadWidget(
+                  key: controller.capsuleUploadWidgetKey,
+                  room: controller.room,
+                  isDragging: controller.dragging,
+                  onClose: controller.closeCapsuleUploadWidget,
+                ),
+                TypingIndicators(controller),
+              ],
+            );
           }
 
           // Request history button or progress indicator:

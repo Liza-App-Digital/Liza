@@ -80,6 +80,9 @@ from synapse.storage.databases.main.experimental_features import (
 )
 from synapse.storage.databases.main.filtering import FilteringWorkerStore
 from synapse.storage.databases.main.keys import KeyStore
+from synapse.storage.databases.main.liza_scheduled_messages import (
+    LizaScheduledMessagesStore,
+)
 from synapse.storage.databases.main.lock import LockStore
 from synapse.storage.databases.main.media_repository import MediaRepositoryStore
 from synapse.storage.databases.main.metrics import ServerMetricsStore
@@ -169,6 +172,8 @@ class GenericWorkerStore(
     ExperimentalFeaturesStore,
     SlidingSyncStore,
     DelayedEventsStore,
+    # Очередь отложенных разбирает background_worker (run_background_tasks_on).
+    LizaScheduledMessagesStore,
 ):
     # Properties that multiple storage classes define. Tell mypy what the
     # expected type is.

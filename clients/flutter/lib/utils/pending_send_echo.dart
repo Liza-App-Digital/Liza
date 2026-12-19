@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/upload_stall_guard.dart';
 
 /// Пре-эмит pending-события вложения в ленту — ДО тяжёлой подготовки файла.
@@ -200,6 +201,7 @@ Future<MatrixImageFile?> pendingSendThumbnail(Event event) async {
 /// Освободить байты отправки [txid]: память и файловый кэш SDK (после отмены
 /// они висели бы до перезапуска, а на диске — до 30 дней).
 Future<void> dropPendingSendBytes(Room room, String txid) async {
+  PendingMediaLedger.instance.forget(txid);
   room.pendingSendFiles.remove(txid);
   room.pendingSendThumbnails.remove(txid);
   final db = room.client.database;
@@ -230,6 +232,7 @@ Future<String?> sendFileEventWithPendingBytes(
 }) async {
   room.pendingSendFiles[txid] = file;
   if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  PendingMediaLedger.instance.track(room.id, txid);
   final String? eventId;
   try {
     eventId = await withSendingTxidHeld(
@@ -265,6 +268,7 @@ Future<String?> sendFileEventWithPendingBytes(
     if (delivered.length >= 200) delivered.remove(delivered.first);
     delivered.add(txid);
   }
+  PendingMediaLedger.instance.forget(txid);
   room.pendingSendFiles.remove(txid);
   room.pendingSendThumbnails.remove(txid);
   return eventId;
@@ -380,6 +384,26 @@ Future<T> withSendingTxidHeld<T>(
   }
 }
 
+/// Вернуть в память байты упавшей отправки после перезапуска: журнал знает
+/// txid, байты — в кэше SDK. false — байтов нет (кэш почищен ОС, Web): запись
+/// журнала снимается, и событие становится честным «файл недоступен» вместо
+/// вечной очереди. Байты грузятся только здесь, в момент повтора.
+Future<bool> restorePendingBytes(Event event) async {
+  final room = event.room;
+  final txid = event.eventId;
+  if (room.pendingSendFiles[txid] != null) return true;
+  if (!PendingMediaLedger.instance.isRestorable(txid)) return false;
+  final file = await pendingSendFile(event);
+  if (file == null) {
+    PendingMediaLedger.instance.forget(txid);
+    return false;
+  }
+  room.pendingSendFiles[txid] = file;
+  final thumbnail = await pendingSendThumbnail(event);
+  if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  return true;
+}
+
 /// Повтор упавшей отправки [event]. Файл — из [PendingSendBytes] через
 /// [sendFileEventWithPendingBytes] (зеркало `Event.sendAgain` SDK, но без
 /// чтения файлового кэша: на Web его нет, а без байтов `sendAgain` удаляет
@@ -387,6 +411,12 @@ Future<T> withSendingTxidHeld<T>(
 /// `sendAgain` (вызывающий обязан заранее отсечь [isUnresendableMissingMedia]).
 Future<String?> resendPendingFile(Event event) async {
   final room = event.room;
+  if (event.status.isError &&
+      room.pendingSendFiles[event.eventId] == null &&
+      PendingMediaLedger.instance.isRestorable(event.eventId) &&
+      !await restorePendingBytes(event)) {
+    throw const PendingMediaBytesMissingException();
+  }
   final file = room.pendingSendFiles[event.eventId];
   if (file == null || !event.status.isError) {
     // Файл из кэша SDK заливается тем же `sendFileEvent` — удержание нужно и тут.

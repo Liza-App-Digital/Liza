@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/net_error_class.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
@@ -44,14 +45,21 @@ class FailedSendRetryService {
        _debounce = debounce;
 
   /// Production-обёртка: собрать упавшее медиа со всех комнат по ключам
-  /// `pendingSendFiles` (= txid'ы медиа с ЖИВЫМИ байтами; по построению
-  /// `!isUnresendableMissingMedia`). Переживает закрытие чата — данные на `Room`.
+  /// `pendingSendFiles` (= txid'ы медиа с ЖИВЫМИ байтами) и по журналу
+  /// [PendingMediaLedger] (байты в кэше SDK после перезапуска — 17.12 голосовое
+  /// пропало, потому что после перезапуска сюда не попадало). Переживает
+  /// закрытие чата — данные на `Room`.
   static Future<List<Event>> collectFailedMediaEvents(
     List<Room> Function() rooms,
   ) async {
+    await PendingMediaLedger.instance.load();
     final events = <Event>[];
     for (final room in rooms()) {
-      for (final txid in room.pendingSendFiles.keys.toList()) {
+      final txids = {
+        ...room.pendingSendFiles.keys,
+        ...PendingMediaLedger.instance.txidsForRoom(room.id),
+      };
+      for (final txid in txids) {
         // getEventById при отсутствии события в БД уходит в СЕТЬ
         // (client.getOneRoomEvent) — а мы зовём его сразу на возврате связи,
         // когда сеть ещё нестабильна. Необработанное исключение прервало бы
@@ -93,11 +101,22 @@ class FailedSendRetryService {
   /// иначе шторм в штатном sync-цикле).
   bool _hadConnectionError = false;
 
-  /// txid'ы, уже досланные авто-ретраем в этой сессии. Кап «1 авто-ретрай на
-  /// событие»: дальше — только ручной тап. Ограничивает и дубли при флапе
-  /// («PUT дошёл, ответ потерян»), и orphaned MXC-объекты (каждый `sendAgain`
-  /// медиа = новый upload в хранилище).
-  final Set<String> _autoRetriedTxids = {};
+  /// Кап авто-досыла — в [PendingMediaLedger]: не больше
+  /// [PendingMediaLedger.maxAutoAttempts] на событие за всё время (перезапуск
+  /// его не обнуляет) и не старше [PendingMediaLedger.autoWindow]. Дальше —
+  /// только ручной тап. Ограничивает и дубли при флапе («PUT дошёл, ответ
+  /// потерян»), и orphaned MXC-объекты (каждый досыл = новый upload).
+  static bool autoBudgetLeft(Event event) => PendingMediaLedger.instance
+      .autoBudgetLeft(event.eventId, event.originServerTs);
+
+  /// Не больше стольких событий за один проход: после долгого простоя очередь
+  /// упавших не должна разом заливать всё.
+  static const maxPerPass = 5;
+
+  /// Первый успешный sync после старта досылает то, что журнал пережил с
+  /// прошлого запуска (сеть могла вернуться ещё до перезапуска — перехода
+  /// error→finished тогда не будет).
+  bool _restartPassPending = true;
 
   /// txid'ы с in-flight авто-`sendAgain` (add перед вызовом, remove в
   /// `whenComplete`) — против повторного входа на дребезге сети.
@@ -134,7 +153,6 @@ class FailedSendRetryService {
   Future<_StallRetry> _retryTxid(String txid, {required bool manual}) async {
     final isForeground = _isForeground;
     if (isForeground != null && !isForeground()) return _StallRetry.done;
-    if (!manual && _autoRetriedTxids.contains(txid)) return _StallRetry.done;
     if (_retrying.contains(txid)) return _StallRetry.done;
     Event? event;
     for (final e in await _failedMediaEvents()) {
@@ -147,7 +165,8 @@ class FailedSendRetryService {
       return _StallRetry.wait;
     }
     if (!canAutoResend(event)) return _StallRetry.done;
-    _autoRetriedTxids.add(txid);
+    if (!manual && !autoBudgetLeft(event)) return _StallRetry.done;
+    if (!manual) PendingMediaLedger.instance.countAutoAttempt(txid);
     _retrying.add(txid);
     unawaited(_resend(event).whenComplete(() => _retrying.remove(txid)));
     return _StallRetry.done;
@@ -159,7 +178,10 @@ class FailedSendRetryService {
       return;
     }
     if (update.status != SyncStatus.finished) return;
-    if (!_hadConnectionError) return;
+    final restartPass =
+        _restartPassPending && PendingMediaLedger.instance.hadEntriesAtLoad;
+    _restartPassPending = false;
+    if (!_hadConnectionError && !restartPass) return;
     _hadConnectionError = false;
     _debounceTimer?.cancel();
     _debounceTimer = Timer(_debounce, _retryNow);
@@ -170,14 +192,23 @@ class FailedSendRetryService {
     // Не досылаем в фоне/на нестабильном cold-sync после возврата из
     // background — только при resumed (mobile) / resumed|inactive (desktop),
     // как lifecycle-гейт `_sendReadMarkerNow`.
-    if (isForeground != null && !isForeground()) return;
+    if (isForeground != null && !isForeground()) {
+      // Проход «должен» (после обрыва или перезапуска), но в фоне не идём —
+      // оставляем долг на следующий завершённый sync, иначе пуш/cold start в
+      // фоне теряет досыл насовсем.
+      _hadConnectionError = true;
+      return;
+    }
+    var started = 0;
     for (final event in await _failedMediaEvents()) {
+      if (started >= maxPerPass) break;
       final txid = event.eventId;
-      if (_autoRetriedTxids.contains(txid)) continue;
       if (_retrying.contains(txid)) continue;
       // Синхронная проверка НЕПОСРЕДСТВЕННО перед sendAgain (не по кэшу).
       if (!canAutoResend(event)) continue;
-      _autoRetriedTxids.add(txid);
+      if (!autoBudgetLeft(event)) continue;
+      PendingMediaLedger.instance.countAutoAttempt(txid);
+      started++;
       _retrying.add(txid);
       unawaited(_resend(event).whenComplete(() => _retrying.remove(txid)));
     }

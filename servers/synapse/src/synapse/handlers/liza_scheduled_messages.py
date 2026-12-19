@@ -160,9 +160,7 @@ class LizaScheduledMessagesHandler:
             await self._require_human(online)
             if (
                 not self.hs.config.server.presence_enabled
-                or not await self.hs.get_presence_handler().is_visible(
-                    UserID.from_string(online), UserID.from_string(user_id)
-                )
+                or not await self._presence_visible(online, user_id)
             ):
                 raise problem("presence_not_visible", 403)
         if not encryption:
@@ -398,6 +396,18 @@ class LizaScheduledMessagesHandler:
             assert row is not None
         return public_message(row)
 
+    async def _presence_visible(self, observed: str, observer: str) -> bool:
+        try:
+            return await self.hs.get_presence_handler().is_visible(
+                UserID.from_string(observed), UserID.from_string(observer)
+            )
+        except NotImplementedError:
+            # Очередь разбирает background_worker, а is_visible есть только у
+            # writer'а присутствия. Правило PresenceHandler — общая комната.
+            observer_rooms = await self.store.get_rooms_for_user(observer)
+            observed_rooms = await self.store.get_rooms_for_user(observed)
+            return bool(observer_rooms & observed_rooms)
+
     @wrap_as_background_process("liza_scheduled_dispatch")
     async def dispatch(self) -> None:
         if self._running:
@@ -436,9 +446,8 @@ class LizaScheduledMessagesHandler:
                 if data.get("online_user_id") and row["status"] == "queued":
                     if (
                         not self.hs.config.server.presence_enabled
-                        or not await self.hs.get_presence_handler().is_visible(
-                            UserID.from_string(data["online_user_id"]),
-                            UserID.from_string(user_id),
+                        or not await self._presence_visible(
+                            data["online_user_id"], user_id
                         )
                     ):
                         raise problem("presence_not_visible", 403)

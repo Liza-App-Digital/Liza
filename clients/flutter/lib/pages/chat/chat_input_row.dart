@@ -258,7 +258,12 @@ class ChatInputRow extends StatelessWidget {
                       AnimatedContainer(
                         duration: LizaThemes.animationDuration,
                         curve: LizaThemes.animationCurve,
-                        width: controller.sendController.text.isNotEmpty
+                        // Телефон: «+» остаётся при наборе, как эмодзи на ПК —
+                        // слева от текста всегда колонка 48 (спека
+                        // 2026-12-18-composer-text-padding).
+                        width:
+                            controller.sendController.text.isNotEmpty &&
+                                !PlatformInfos.isMobile
                             ? 0
                             : height,
                         height: height,
@@ -413,14 +418,15 @@ class ChatInputRow extends StatelessWidget {
                             textInputAction: null,
                             onSubmitted: controller.onInputBarSubmitted,
                             onSubmitImage: () => controller.handleImagePaste(),
+                            onCreateCapsule: controller.openCapsuleUploadWidget,
                             focusNode: controller.inputFocus,
                             controller: controller.sendController,
                             decoration: InputDecoration(
-                              contentPadding: const EdgeInsets.only(
-                                left: 6.0,
-                                right: 6.0,
-                                bottom: 6.0,
-                                top: 3.0,
+                              // Строка 24 (bodyLarge 16×1.5) + 2×12 = 48 — высота
+                              // боковых кнопок; воздух сверху и снизу равный.
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 6.0,
+                                vertical: 12.0,
                               ),
                               counter: const SizedBox.shrink(),
                               // В канале пишут посты, а не сообщения: подсказка

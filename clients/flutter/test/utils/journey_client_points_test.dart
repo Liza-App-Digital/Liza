@@ -12,6 +12,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/journey_points.dart';
 import 'package:liza/utils/pending_send_echo.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/reach_probe.dart';
 import 'package:liza/utils/upload_stall_guard.dart';
 
@@ -602,6 +603,74 @@ void main() {
         });
       },
     );
+
+    test('AC:RL-etalon-client-points/12 — обрыв до сервера: msg_send несёт '
+        'conn_phase/connect_ms/edge_ip/alias_probe/alias_ms и via_alias, '
+        'значения — из перечислений сервера', () {
+      fakeAsync((fa) {
+        Journey.clock = () => fa.elapsed.inMilliseconds;
+        final host = room.client.homeserver!.host;
+        EndpointSource.override = {host: 'alias.example'};
+        ReachProbe.webOverride = false;
+        ConnProbe.webOverride = false;
+        ReachProbe.clientFactory = () => MockClient(
+          (_) async => throw http.ClientException('Connection refused'),
+        );
+        ConnProbe.probeOverride = (h, alias) async => const ConnDiagnosis(
+          connPhase: 'tcp',
+          connectMs: 15000,
+          edgeIp: 'known',
+          aliasProbe: 'ok',
+          aliasMs: 320,
+        );
+        FailoverState.stick(host);
+        feed(voice('d8', EventStatus.sending));
+        UploadStallGuard.statsOrCreate('d8')
+          ..errClass = 'timeout'
+          ..phase = 'upload_body';
+        feed(voice('d8', EventStatus.error));
+        fa.elapse(const Duration(seconds: 120));
+        final e = sink.finishes.single;
+        expect(e['conn_phase'], 'tcp');
+        expect(e['connect_ms'], 15000);
+        expect(e['edge_ip'], 'known');
+        expect(e['alias_probe'], 'ok');
+        expect(e['alias_ms'], 320);
+        expect(e['via_alias'], true);
+        expect(_serverFields('msg_send'), containsAll(e.keys));
+        final server = _serverFields('msg_send');
+        for (final v in [e['edge_ip'], e['alias_probe']]) {
+          expect(server, contains(v), reason: 'значение $v есть у сервера');
+        }
+        final protocol = File(
+          '../../servers/liza-bot-api/adapter/etalon_protocol.py',
+        ).readAsStringSync();
+        final phases = RegExp(
+          r'CONN_PHASE = frozenset\(\{([^}]*)\}',
+        ).firstMatch(protocol)!.group(1)!;
+        for (final phase in ['dns', 'tcp', 'tls', 'http', 'none']) {
+          expect(phases, contains('"$phase"'));
+        }
+        EndpointSource.override = null;
+        FailoverState.resetForTest();
+        ConnProbe.resetForTest();
+      });
+    });
+
+    test('ConnProbe.connPhaseOf: dns/tls/tcp по исключению', () {
+      expect(
+        ConnProbe.connPhaseOf(const SocketException('Failed host lookup: x')),
+        'dns',
+      );
+      expect(
+        ConnProbe.connPhaseOf(const HandshakeException('terminated')),
+        'tls',
+      );
+      expect(
+        ConnProbe.connPhaseOf(const HttpException('connection timed out')),
+        'tcp',
+      );
+    });
 
     test(
       'медиа без единой заливки (провал до upload) → fail_phase=prepare',

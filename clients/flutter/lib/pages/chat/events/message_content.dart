@@ -268,7 +268,11 @@ class MessageContent extends StatelessWidget {
               BotInvoiceContent(event: event, textColor: textColor),
             );
           case MiniAppLaunchContent.msgType:
-            return MiniAppLaunchContent(event: event, textColor: textColor);
+            return MiniAppLaunchContent(
+              event: event,
+              textColor: textColor,
+              trailingTime: trailingTime,
+            );
           case MiniAppChoiceContent.msgType:
             return MiniAppChoiceContent(
               event: event,

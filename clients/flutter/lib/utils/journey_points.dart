@@ -7,6 +7,7 @@ import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/journey_bot_wait.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
@@ -498,8 +499,15 @@ class _Send {
   int retries = 0;
   Future<String>? _reach;
   String? _reachValue;
+  ConnDiagnosis? _diagnosis;
 
   SendNetStats? get stats => UploadStallGuard.statsFor(txid);
+
+  /// Запросы к homeserver сейчас идут через запасной адрес.
+  bool get _viaAlias {
+    final host = room.client.homeserver?.host;
+    return host != null && FailoverState.onAlias(host);
+  }
 
   /// Проба доступности сразу при сетевом провале — пока сеть в том же
   /// состоянии; итог failed придёт позже, по дедлайну.
@@ -514,6 +522,10 @@ class _Send {
     }
     _reach = ReachProbe.check(homeserver)
       ..then<void>((v) => _reachValue = v, onError: (_) {});
+    // Разбор обрыва по фазе соединения и запасному адресу (спека
+    // 2026-12-18-voice-send-resilience): итог failed приходит по дедлайну,
+    // к нему проба (≤ 30 с) успевает.
+    unawaited(ConnProbe.check(homeserver).then((d) => _diagnosis = d));
   }
 
   Map<String, Object> netFields() {
@@ -530,6 +542,8 @@ class _Send {
       'slow': slow,
       if (reach != null) 'reach': reach,
       if (reach != null) 'all_down': reach == 'all_down',
+      ...?_diagnosis?.toFields(),
+      if (_viaAlias) 'via_alias': true,
     };
   }
 

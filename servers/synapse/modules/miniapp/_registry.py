@@ -45,6 +45,8 @@ def map_portal_apps(body: Any) -> dict[str, dict]:
             "scopes": it.get("scopes", []),
             "status": "listed" if it.get("state") == "listed" else it.get("state", "listed"),
             "type": "first_party" if it.get("type") == "first_party" else "third_party",
+            "system": bool(it.get("system", False)),
+            "in_catalog": bool(it.get("in_catalog", True)),
         }
     return result
 

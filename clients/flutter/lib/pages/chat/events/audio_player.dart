@@ -66,9 +66,10 @@ class AudioPlayerWidget extends StatefulWidget {
   /// или декодер.
   @visibleForTesting
   static bool reportTranscriptionFailure(String kind, int? declaredMs) =>
-      kind != TranscriptionErrorKind.emptyAudio.name ||
-      declaredMs == null ||
-      declaredMs >= 1000;
+      kind != TranscriptionErrorKind.tooLong.name &&
+      (kind != TranscriptionErrorKind.emptyAudio.name ||
+          declaredMs == null ||
+          declaredMs >= 1000);
 
   @override
   AudioPlayerState createState() => AudioPlayerState();
@@ -494,6 +495,8 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
             // Битый файл — сбой записи у отправителя; его сигналит клиент
             // отправителя ([media-voice-record-broken]), а не каждый читатель.
             TranscriptionErrorKind.emptyAudio,
+            // Запись длиннее лимита сервера — отказ по входу, не сбой.
+            TranscriptionErrorKind.tooLong,
           }.contains(e.kind) &&
           e.statusCode != 429) {
         Monitoring.reportAudioIssue(
@@ -559,6 +562,8 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
               message = l10n.transcriptionDecryptFailed;
             case TranscriptionErrorKind.emptyAudio:
               message = l10n.transcriptionEmptyAudio;
+            case TranscriptionErrorKind.tooLong:
+              message = l10n.transcriptionTooLong;
             case TranscriptionErrorKind.server:
             case TranscriptionErrorKind.parse:
               message = l10n.transcriptionServerError;

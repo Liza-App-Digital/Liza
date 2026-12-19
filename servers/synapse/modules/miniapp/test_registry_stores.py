@@ -132,14 +132,35 @@ if __name__ == "__main__":
 def test_portal_type_first_party_only_when_explicit():
     apps = map_portal_apps([
         {"app_id": "capsules", "base_url": "https://c/", "state": "listed", "type": "first_party"},
+        {
+            "app_id": "mobio-shell",
+            "base_url": "https://m/",
+            "state": "listed",
+            "type": "first_party",
+            "in_catalog": False,
+        },
+        {
+            "app_id": "liza-builder",
+            "base_url": "https://b/",
+            "state": "listed",
+            "system": True,
+            "in_catalog": False,
+        },
         {"app_id": "ext", "base_url": "https://e/", "state": "listed"},
         {"app_id": "junk", "base_url": "https://j/", "state": "listed", "type": "FIRST_PARTY"},
         {"slug": "noid", "state": "suspended"},
         "garbage",
     ])
     assert apps["capsules"]["type"] == "first_party"
+    assert apps["capsules"]["system"] is False
+    assert apps["capsules"]["in_catalog"] is True
+    assert apps["mobio-shell"]["type"] == "first_party"
+    assert apps["mobio-shell"]["in_catalog"] is False
+    assert apps["mobio-shell"]["system"] is False
+    assert apps["liza-builder"]["system"] is True
+    assert apps["liza-builder"]["in_catalog"] is False
     assert apps["ext"]["type"] == "third_party"
     assert apps["junk"]["type"] == "third_party"
     assert apps["noid"]["status"] == "suspended"
-    assert set(apps) == {"capsules", "ext", "junk", "noid"}
+    assert set(apps) == {"capsules", "mobio-shell", "liza-builder", "ext", "junk", "noid"}
     assert map_portal_apps({"apps": [{"app_id": "w"}]})["w"]["type"] == "third_party"

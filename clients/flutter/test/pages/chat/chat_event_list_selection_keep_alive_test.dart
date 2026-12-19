@@ -54,6 +54,8 @@ class _FakeChatController extends Fake implements ChatController {
   List<Event> selectedEvents = [];
   @override
   final Set<String> expandedEventIds = {};
+  @override
+  bool showCapsuleUploadWidget = false;
 
   // Здесь проверяется lifetime SelectionArea, не квитанция редакции.
   @override

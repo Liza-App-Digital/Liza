@@ -106,6 +106,8 @@ import '../../utils/room_status_extension.dart';
 import '../../utils/screen_lock_state.dart';
 import '../../utils/update_policy.dart';
 import '../../widgets/update_read_only_bar.dart';
+import 'capsule_upload_widget.dart';
+import 'chat_avatar_dialog.dart';
 import 'input_bar.dart';
 import 'send_file_dialog.dart';
 import 'send_location_dialog.dart';
@@ -231,6 +233,35 @@ class ChatController extends State<ChatPageWithRoom>
   Timer? typingTimeout;
   bool currentlyTyping = false;
   bool dragging = false;
+  bool showCapsuleUploadWidget = false;
+  final GlobalKey<CapsuleUploadWidgetState> capsuleUploadWidgetKey =
+      GlobalKey();
+
+  bool get capsuleUploadAcceptsDrop =>
+      showCapsuleUploadWidget &&
+      (capsuleUploadWidgetKey.currentState?.acceptingDrop ?? true);
+
+  void openCapsuleUploadWidget() {
+    if (!mounted) return;
+    setState(() => showCapsuleUploadWidget = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !scrollController.hasClients) return;
+      if (scrollController.offset > 0) {
+        unawaited(
+          scrollController.animateTo(
+            0,
+            duration: LizaThemes.animationDuration,
+            curve: LizaThemes.animationCurve,
+          ),
+        );
+      }
+    });
+  }
+
+  void closeCapsuleUploadWidget() {
+    if (!mounted || !showCapsuleUploadWidget) return;
+    setState(() => showCapsuleUploadWidget = false);
+  }
 
   void onDragEntered(dynamic _) => setState(() => dragging = true);
 
@@ -242,6 +273,12 @@ class ChatController extends State<ChatPageWithRoom>
     if (details.files.isEmpty) return;
 
     if (!mounted) return;
+    if (capsuleUploadAcceptsDrop) {
+      unawaited(
+        capsuleUploadWidgetKey.currentState?.handleDroppedFiles(details.files),
+      );
+      return;
+    }
     final outerContext = context;
     await showAdaptiveDialog(
       context: context,
@@ -2892,9 +2929,6 @@ class ChatController extends State<ChatPageWithRoom>
           });
         }
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).scheduledMessageSaved)),
-      );
       if (clearedScheduledDraft && room.id == scheduledRoomId) {
         unawaited(openScheduledMessagesForRoom(context, scheduledRoom));
       }
@@ -2948,6 +2982,22 @@ class ChatController extends State<ChatPageWithRoom>
       r'^/[a-zA-Z0-9_]+@[a-zA-Z0-9_.=-]+(?:\s|$)',
     ).hasMatch(rawText);
     if (addressedBotCommand) parseCommands = false;
+    if (commandMatch != null &&
+        !addressedBotCommand &&
+        !startsWithWhitespace &&
+        !isBotSlashMenuRoom(context, room)) {
+      final trimmed = rawText.trim().toLowerCase();
+      if (trimmed == '/avatar' || trimmed == '/capsule') {
+        sendController.clear();
+        onInputBarChanged('');
+        if (trimmed == '/avatar') {
+          unawaited(showChatAvatarDialog(context, room));
+        } else {
+          openCapsuleUploadWidget();
+        }
+        return;
+      }
+    }
     if (commandMatch != null && !addressedBotCommand) {
       final dmPartner = room.directChatMatrixID;
       final route = routeComposerCommand(
@@ -3406,9 +3456,6 @@ class ChatController extends State<ChatPageWithRoom>
             setState(() => replyEvent = null);
             _persistReplyDraft();
           }
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(L10n.of(context).scheduledMessageSaved)),
-          );
           unawaited(openScheduledMessagesForRoom(context, queue.room));
         }
       });
@@ -3804,10 +3851,13 @@ class ChatController extends State<ChatPageWithRoom>
     return true;
   }
 
-  void sendAgainAction() {
+  Future<void> sendAgainAction() async {
     if (_blockedByUpdate()) return;
     final event = selectedEvents.first;
     if (event.status.isError) {
+      // После перезапуска байты в кэше SDK: поднять до проверки «недоступен».
+      await restorePendingBytes(event);
+      if (!mounted) return;
       if (_warnIfUnresendableMissingMedia(event)) {
         setState(() => selectedEvents.clear());
         return;
@@ -4297,8 +4347,10 @@ class ChatController extends State<ChatPageWithRoom>
   // паузы сети, и удалённое сообщение воскреснет (LABA-2622).
   void deleteLocalEvent(Event event) => cancelPendingSend(event);
 
-  void resendEvent(Event event) {
+  Future<void> resendEvent(Event event) async {
     if (_blockedByUpdate()) return;
+    if (event.status.isError) await restorePendingBytes(event);
+    if (!mounted) return;
     if (_warnIfUnresendableMissingMedia(event)) return;
     if (event.status.isError) FailedMediaResender.resend(event);
     final timeline = this.timeline;

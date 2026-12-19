@@ -24,7 +24,9 @@ import 'package:liza/widgets/search_people_bots_sections.dart';
 import '../../utils/search_sections_stubs.dart';
 import '../../utils/test_client.dart';
 
-const _roomId = '!726s6s6q:example.com';
+// Групповой чат: в личном экран приглашения закрыт (defa8482c), а комнаты
+// фейкового клиента — личные.
+const _roomId = '!invite-group:example.com';
 
 const _directory = {
   '@anna:example.com': 'Анна kot',
@@ -39,6 +41,7 @@ void main() {
 
   setUp(() async {
     client = await prepareTestClient(loggedIn: true);
+    client.rooms.add(Room(id: _roomId, client: client));
     stubUserDirectory(client, _directory);
   });
 
@@ -74,69 +77,71 @@ void main() {
   }
 
   double y(WidgetTester tester, String text) => topOfText(tester, text);
-  double header(WidgetTester tester, Key key) =>
-      topOf(tester, find.byKey(key));
+  double header(WidgetTester tester, Key key) => topOf(tester, find.byKey(key));
 
   testWidgets(
-      // AC:RL-search-people-vs-bots-sections/1
-      // AC:RL-search-people-vs-bots-sections/2
-      'приглашение: люди под «Люди», боты и ИИ под «Агенты»',
-      (tester) async {
-    final roles = StubRoleService(
-      client,
-      serverAi: {'@cup_bot:liza.cyber-agro.ru'},
-    );
-    await tester.runAsync(() => search(tester, roles, 'kot'));
+    // AC:RL-search-people-vs-bots-sections/1
+    // AC:RL-search-people-vs-bots-sections/2
+    'приглашение: люди под «Люди», боты и ИИ под «Агенты»',
+    (tester) async {
+      final roles = StubRoleService(
+        client,
+        serverAi: {'@cup_bot:liza.cyber-agro.ru'},
+      );
+      await tester.runAsync(() => search(tester, roles, 'kot'));
 
-    expect(find.text('Люди'), findsOneWidget);
-    expect(find.text('Агенты'), findsOneWidget);
-    final bots = header(tester, botsAndAiSectionKey);
-    final people = header(tester, peopleSectionKey);
-    for (final human in ['Анна kot', 'Иван kot']) {
-      expect(y(tester, human), inExclusiveRange(people, bots), reason: human);
-    }
-    for (final bot in ['Магазин kot', 'Кубок kot']) {
-      expect(y(tester, bot), greaterThan(bots), reason: bot);
-    }
-  });
-
-  testWidgets(
-      // AC:RL-search-people-vs-bots-sections/3
-      'приглашение: только люди → раздела «Агенты» нет',
-      (tester) async {
-    final roles = StubRoleService(client);
-    await tester.runAsync(() => search(tester, roles, 'zed'));
-
-    expect(find.text('Зед zed'), findsOneWidget);
-    expect(find.byKey(peopleSectionKey), findsOneWidget);
-    expect(find.byKey(botsAndAiSectionKey), findsNothing);
-  });
+      expect(find.text('Люди'), findsOneWidget);
+      expect(find.text('Агенты'), findsOneWidget);
+      final bots = header(tester, botsAndAiSectionKey);
+      final people = header(tester, peopleSectionKey);
+      for (final human in ['Анна kot', 'Иван kot']) {
+        expect(y(tester, human), inExclusiveRange(people, bots), reason: human);
+      }
+      for (final bot in ['Магазин kot', 'Кубок kot']) {
+        expect(y(tester, bot), greaterThan(bots), reason: bot);
+      }
+    },
+  );
 
   testWidgets(
-      // AC:RL-search-people-vs-bots-sections/4
-      'приглашение: роли пришли позже таймаута → бот переезжает к ботам',
-      (tester) async {
-    final roles = StubRoleService(
-      client,
-      serverAi: {'@cup_bot:liza.cyber-agro.ru'},
-    )..hold = true;
-    await tester.runAsync(() => search(tester, roles, 'kot', waitMs: 2400));
+    // AC:RL-search-people-vs-bots-sections/3
+    'приглашение: только люди → раздела «Агенты» нет',
+    (tester) async {
+      final roles = StubRoleService(client);
+      await tester.runAsync(() => search(tester, roles, 'zed'));
 
-    // Выдача показана по таймауту, роль ещё в пути — бот пока среди людей.
-    expect(
-      y(tester, 'Кубок kot'),
-      lessThan(header(tester, botsAndAiSectionKey)),
-    );
+      expect(find.text('Зед zed'), findsOneWidget);
+      expect(find.byKey(peopleSectionKey), findsOneWidget);
+      expect(find.byKey(botsAndAiSectionKey), findsNothing);
+    },
+  );
 
-    await tester.runAsync(() async {
-      roles.releaseAll();
-      await settle(tester, 100);
-    });
+  testWidgets(
+    // AC:RL-search-people-vs-bots-sections/4
+    'приглашение: роли пришли позже таймаута → бот переезжает к ботам',
+    (tester) async {
+      final roles = StubRoleService(
+        client,
+        serverAi: {'@cup_bot:liza.cyber-agro.ru'},
+      )..hold = true;
+      await tester.runAsync(() => search(tester, roles, 'kot', waitMs: 2400));
 
-    expect(
-      y(tester, 'Кубок kot'),
-      greaterThan(header(tester, botsAndAiSectionKey)),
-    );
-    expect(find.text('Кубок kot'), findsOneWidget);
-  });
+      // Выдача показана по таймауту, роль ещё в пути — бот пока среди людей.
+      expect(
+        y(tester, 'Кубок kot'),
+        lessThan(header(tester, botsAndAiSectionKey)),
+      );
+
+      await tester.runAsync(() async {
+        roles.releaseAll();
+        await settle(tester, 100);
+      });
+
+      expect(
+        y(tester, 'Кубок kot'),
+        greaterThan(header(tester, botsAndAiSectionKey)),
+      );
+      expect(find.text('Кубок kot'), findsOneWidget);
+    },
+  );
 }

@@ -1,0 +1,268 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+
+import 'package:liza/utils/custom_http_client.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
+
+/// ledger:RL-host-failover-connect-only
+///
+/// 17.12: 8 минут каждый запрос Новокшонова к synapse.liza.laba.prodamus.tech
+/// падал на соединении (15 с), прод при этом был здоров. Переход на запасной
+/// адрес повторяет ТОЛЬКО запрос, который заведомо не ушёл (транспорт не начал
+/// читать тело), и ничего не меняет, кроме хоста на проводе.
+
+/// Транспорт-заглушка: по хосту решает — отказать до чтения тела, после
+/// чтения или ответить.
+class _Fake extends http.BaseClient {
+  _Fake(this.behaviour);
+
+  final Future<http.StreamedResponse> Function(
+    http.BaseRequest request,
+    Stream<List<int>> body,
+  )
+  behaviour;
+  final hosts = <String>[];
+  final bodies = <String>[];
+  final auth = <String?>[];
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    hosts.add(request.url.host);
+    auth.add(request.headers['Authorization']);
+    return behaviour(request, request.finalize());
+  }
+}
+
+const _primary = 'synapse.example';
+const _alias = 'alias.example';
+
+http.StreamedResponse _ok([String text = 'ok']) =>
+    http.StreamedResponse(Stream.value(utf8.encode(text)), 200);
+
+http.Request _put([String body = 'voice-bytes']) =>
+    http.Request('PUT', Uri.https(_primary, '/_matrix/media/v3/upload'))
+      ..headers['Authorization'] = 'Bearer t'
+      ..body = body;
+
+void main() {
+  setUp(() {
+    FailoverState.resetForTest();
+    FailoverState.probePrimary = (_) async => false;
+    EndpointSource.override = {_primary: _alias};
+  });
+
+  tearDown(() {
+    FailoverState.resetForTest();
+    EndpointSource.override = null;
+  });
+
+  test(
+    'AC:RL-host-failover-connect-only/1 — отказ соединения до чтения тела '
+    '→ тот же запрос с тем же телом и токеном уходит на запасной адрес',
+    () async {
+      late _Fake fake;
+      fake = _Fake((request, body) async {
+        if (request.url.host == _primary) {
+          throw const SocketException('Connection timed out');
+        }
+        fake.bodies.add(await utf8.decodeStream(body));
+        return _ok();
+      });
+      final client = FailoverRoutingHttpClient(fake, enabled: true);
+      final response = await client.send(_put());
+      expect(response.statusCode, 200);
+      expect(fake.hosts, [_primary, _alias]);
+      expect(fake.bodies, ['voice-bytes']);
+      expect(fake.auth, ['Bearer t', 'Bearer t']);
+    },
+  );
+
+  for (final failure in <String, Object>{
+    'dns': const SocketException('Failed host lookup: synapse.example'),
+    'tls': const HandshakeException('Connection terminated during handshake'),
+    'connect-timeout': const HttpException(
+      'HTTP connection timed out after 0:00:15',
+    ),
+  }.entries) {
+    test('AC:RL-host-failover-connect-only/7 — фаза ${failure.key}: переход '
+        'есть', () async {
+      final fake = _Fake((request, body) async {
+        if (request.url.host == _primary) throw failure.value;
+        await body.drain<void>();
+        return _ok();
+      });
+      await FailoverRoutingHttpClient(fake, enabled: true).send(_put());
+      expect(fake.hosts, [_primary, _alias]);
+    });
+  }
+
+  test('AC:RL-host-failover-connect-only/7 — отказ ПОСЛЕ начала отдачи тела: '
+      'повтора нет (запрос мог дойти)', () async {
+    final fake = _Fake((request, body) async {
+      await body.first;
+      throw const SocketException('Connection reset by peer');
+    });
+    await expectLater(
+      FailoverRoutingHttpClient(fake, enabled: true).send(_put()),
+      throwsA(isA<SocketException>()),
+    );
+    expect(fake.hosts, [_primary]);
+    expect(FailoverState.onAlias(_primary), isFalse);
+  });
+
+  test('AC:RL-host-failover-connect-only/7 — ответ сервера (503) не повод для '
+      'перехода', () async {
+    final fake = _Fake((request, body) async {
+      await body.drain<void>();
+      return http.StreamedResponse(const Stream.empty(), 503);
+    });
+    final response = await FailoverRoutingHttpClient(
+      fake,
+      enabled: true,
+    ).send(_put());
+    expect(response.statusCode, 503);
+    expect(fake.hosts, [_primary]);
+  });
+
+  test(
+    'AC:RL-host-failover-connect-only/10 — липкость переживает новый '
+    'экземпляр клиента; успешная проба основного возвращает на него',
+    () async {
+      final fake = _Fake((request, body) async {
+        if (request.url.host == _primary) {
+          throw const SocketException('Connection timed out');
+        }
+        await body.drain<void>();
+        return _ok();
+      });
+      await FailoverRoutingHttpClient(fake, enabled: true).send(_put());
+      fake.hosts.clear();
+      // Пересоздание клиентов на смене сети: сразу на запасной, без 15 с.
+      await FailoverRoutingHttpClient(fake, enabled: true).send(_put());
+      expect(fake.hosts, [_alias]);
+
+      final probed = Completer<void>();
+      FailoverState.probePrimary = (_) async {
+        probed.complete();
+        return true;
+      };
+      var now = DateTime.now().millisecondsSinceEpoch;
+      FailoverState.clock = () => now;
+      now += FailoverState.probeEvery.inMilliseconds + 1;
+      await FailoverRoutingHttpClient(fake, enabled: true).send(_put());
+      await probed.future;
+      await Future<void>.delayed(Duration.zero);
+      expect(FailoverState.onAlias(_primary), isFalse);
+    },
+  );
+
+  test('AC:RL-host-failover-connect-only/10 — запасной тоже не соединяется → '
+      'возврат на основной тем же запросом', () async {
+    FailoverState.stick(_primary);
+    final fake = _Fake((request, body) async {
+      if (request.url.host == _alias) {
+        throw const SocketException('Connection refused');
+      }
+      await body.drain<void>();
+      return _ok();
+    });
+    await FailoverRoutingHttpClient(fake, enabled: true).send(_put());
+    expect(fake.hosts, [_alias, _primary]);
+    expect(FailoverState.onAlias(_primary), isFalse);
+  });
+
+  test('AC:RL-host-failover-connect-only/8 — без записи в таблице, выключено, '
+      'медиа-GET: поведение прежнее', () async {
+    Future<http.StreamedResponse> fail(
+      http.BaseRequest r,
+      Stream<List<int>> b,
+    ) => Future.error(const SocketException('Connection timed out'));
+
+    EndpointSource.override = {};
+    final noTable = _Fake(fail);
+    await expectLater(
+      FailoverRoutingHttpClient(noTable, enabled: true).send(_put()),
+      throwsA(isA<SocketException>()),
+    );
+    expect(noTable.hosts, [_primary]);
+
+    EndpointSource.override = {_primary: _alias};
+    final off = _Fake(fail);
+    await expectLater(
+      FailoverRoutingHttpClient(off, enabled: false).send(_put()),
+      throwsA(isA<SocketException>()),
+    );
+    expect(off.hosts, [_primary]);
+
+    final media = _Fake(fail);
+    await expectLater(
+      FailoverRoutingHttpClient(media, enabled: true).send(
+        http.Request(
+          'GET',
+          Uri.https(_primary, '/_matrix/client/v1/media/download/x/y'),
+        ),
+      ),
+      throwsA(isA<SocketException>()),
+    );
+    expect(media.hosts, [_primary]);
+  });
+
+  test('AC:RL-host-failover-connect-only/9 — боевая цепочка createHTTPClient и '
+      'настоящий сокет: основной не резолвится, заливка 1 МБ целиком приходит '
+      'на запасной, путь и порт прежние', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final received = <int>[];
+    String? path;
+    server.listen((request) async {
+      path = request.uri.path;
+      await request.forEach(received.addAll);
+      request.response
+        ..statusCode = 200
+        ..write('{}');
+      await request.response.close();
+    });
+    EndpointSource.override = {'liza-failover.invalid': '127.0.0.1'};
+    final client = CustomHttpClient.createHTTPClient();
+    final payload = List<int>.generate(1024 * 1024, (i) => i % 251);
+    final response = await client.post(
+      Uri.http(
+        'liza-failover.invalid:${server.port}',
+        '/_matrix/media/v3/upload',
+      ),
+      headers: {'Content-Type': 'audio/ogg'},
+      body: payload,
+    );
+    expect(response.statusCode, 200);
+    expect(path, '/_matrix/media/v3/upload');
+    expect(received.length, payload.length);
+    expect(received, payload);
+    expect(FailoverState.onAlias('liza-failover.invalid'), isTrue);
+    client.close();
+    await server.close(force: true);
+  });
+
+  test('isConnectFailure: отмена/ответ сервера — не отказ соединения', () {
+    expect(
+      FailoverRoutingHttpClient.isConnectFailure(StateError('x')),
+      isFalse,
+    );
+    // Отмена (тап по «Ждёт сети», сторож простоя) — не отказ соединения:
+    // иначе весь трафик на 10 минут уходит на запасной хост.
+    expect(
+      FailoverRoutingHttpClient.isConnectFailure(
+        http.RequestAbortedException(Uri.parse('https://x.invalid/')),
+      ),
+      isFalse,
+    );
+    expect(
+      FailoverRoutingHttpClient.isConnectFailure(
+        http.ClientException('connect failed'),
+      ),
+      isTrue,
+    );
+  });
+}

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'package:liza/utils/news_poll.dart';
+import 'package:liza/pages/chat/events/capsule_notice_card.dart';
 import 'package:liza/pages/chat/events/media_caption.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_bubble.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_model.dart';
@@ -265,18 +266,32 @@ class Message extends StatelessWidget {
         : MainAxisAlignment.start;
 
     final displayEvent = event.getDisplayEvent(timeline);
+    final nextDisplayEvent = nextEvent?.getDisplayEvent(timeline);
+    final previousDisplayEvent = previousEvent?.getDisplayEvent(timeline);
+    final isCapsuleCard = isCapsuleStudioCardEvent(displayEvent);
+    final nextIsCapsuleCard =
+        nextDisplayEvent != null && isCapsuleStudioCardEvent(nextDisplayEvent);
+    final previousIsCapsuleCard =
+        previousDisplayEvent != null &&
+        isCapsuleStudioCardEvent(previousDisplayEvent);
     // Виджет Telegram: код и подпись — из ИСХОДНОГО события, состояние — из
     // правок (их внутри разбирает сам пузырь), поэтому смотрим на `event`.
     final tgWidget = TgWidgetBlock.fromEvent(event);
     const hardCorner = Radius.circular(4);
     const roundedCorner = Radius.circular(AppConfig.borderRadius);
     final borderRadius = BorderRadius.only(
-      topLeft: !ownMessage && nextEventSameSender ? hardCorner : roundedCorner,
-      topRight: ownMessage && nextEventSameSender ? hardCorner : roundedCorner,
-      bottomLeft: !ownMessage && previousEventSameSender
+      topLeft: !ownMessage && nextEventSameSender && !nextIsCapsuleCard
           ? hardCorner
           : roundedCorner,
-      bottomRight: ownMessage && previousEventSameSender
+      topRight: ownMessage && nextEventSameSender && !nextIsCapsuleCard
+          ? hardCorner
+          : roundedCorner,
+      bottomLeft:
+          !ownMessage && previousEventSameSender && !previousIsCapsuleCard
+          ? hardCorner
+          : roundedCorner,
+      bottomRight:
+          ownMessage && previousEventSameSender && !previousIsCapsuleCard
           ? hardCorner
           : roundedCorner,
     );
@@ -304,10 +319,12 @@ class Message extends StatelessWidget {
         isFluidPageEvent(event) &&
         FluidPageV2Block.fromEvent(event)?.hasPreview == true &&
         !hasBubbleChrome;
+    final isFramelessCapsuleNotice = isCapsuleCard && !hasBubbleChrome;
     final noBubble =
         isMediaMessage ||
         isFramelessTgWidget ||
         isFramelessFluidPageV2 ||
+        isFramelessCapsuleNotice ||
         // Карточка-выбор и список mini App рисуют свой плоский Liza-стиль
         // (полупрозрачный пузырь/панель) — сплошной пузырь чата им не нужен,
         // иначе получается двойной непрозрачный блок.
@@ -400,6 +417,7 @@ class Message extends StatelessWidget {
         (mediaOverlayTime ||
             rendersAsText ||
             tgWidget != null ||
+            isFramelessCapsuleNotice ||
             (mediaCaption == null &&
                 (mt == MessageTypes.Audio || mt == MessageTypes.File)));
     // Гейт канала здесь ОБЯЗАТЕЛЕН и не следует из contentPlacesTime: тот для
@@ -430,7 +448,7 @@ class Message extends StatelessWidget {
       showStatus: ownMessage,
       isError: album != null
           ? album.state == GallerySendState.error
-          : event.status == EventStatus.error,
+          : event.status == EventStatus.error && !waiting,
       isSendingFile: album == null && event.fileSendingStatus != null,
       isSending: album != null
           ? album.state == GallerySendState.sending
@@ -443,7 +461,7 @@ class Message extends StatelessWidget {
     Widget messageFooter({required bool overlay}) =>
         SelectionContainer.disabled(
           child: albumId == null
-              ? ownMessage && event.status.isSending
+              ? ownMessage && (event.status.isSending || event.status.isError)
                     ? SendWaitingBuilder(
                         event: event,
                         builder: (context, waiting) =>
@@ -760,8 +778,12 @@ class Message extends StatelessWidget {
           padding: EdgeInsets.only(
             left: 8.0,
             right: 8.0,
-            top: nextEventSameSender ? 1.0 : 4.0,
-            bottom: previousEventSameSender ? 1.0 : 4.0,
+            top: (isCapsuleCard || nextIsCapsuleCard)
+                ? 5.0
+                : (nextEventSameSender ? 1.0 : 4.0),
+            bottom: (isCapsuleCard || previousIsCapsuleCard)
+                ? 5.0
+                : (previousEventSameSender ? 1.0 : 4.0),
           ),
           child: Column(
             mainAxisSize: .min,

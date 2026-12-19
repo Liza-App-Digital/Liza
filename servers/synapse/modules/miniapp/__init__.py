@@ -473,6 +473,7 @@ class AppsResource(_JsonResource):
                 "icon": rec.get("icon"),
                 "type": rec.get("type", "first_party"),
                 "short_description": rec.get("short_description"),
+                "in_catalog": bool(rec.get("in_catalog", True)),
             }
             for app_id, rec in apps.items()
             if not rec.get("system")
