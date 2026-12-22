@@ -17,6 +17,18 @@ import 'package:liza/widgets/user_role_badge.dart';
 /// [userId] задан только у людей: включает шестиугольный аватар ИИ и плашку
 /// роли.
 class SearchCarouselItem extends StatelessWidget {
+  static const _titleSize = 12.0;
+  static const _roleSize = 9.0;
+
+  /// Место под метку резервируем и до получения ролей, чтобы выдача не
+  /// прыгала. Две строки имени, одна строка роли и вертикальные отступы.
+  static double userTileHeight(TextScaler scaler) {
+    const padding = 8 + 4 + 4 + 16;
+    final title = 2 * scaler.scale(_titleSize);
+    final badge = scaler.scale(_roleSize + 2);
+    return Avatar.defaultSize + padding + (1.5 * (title + badge)).ceil();
+  }
+
   final String title;
   final String? avatarName;
   final Uri? avatar;
@@ -57,7 +69,7 @@ class SearchCarouselItem extends StatelessWidget {
                 padding: const EdgeInsets.only(top: 4),
                 child: UserRoleBadge(
                   userId: uid,
-                  fontSize: 9,
+                  fontSize: _roleSize,
                   hideRoleCodes: const {
                     UserRoleService.adminRole,
                     UserRoleService.moderatorRole,
@@ -71,7 +83,7 @@ class SearchCarouselItem extends StatelessWidget {
                 maxLines: 2,
                 textAlign: TextAlign.center,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12),
+                style: const TextStyle(fontSize: _titleSize),
               ),
             ),
           ],

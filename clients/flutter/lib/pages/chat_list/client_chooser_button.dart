@@ -29,8 +29,15 @@ class ClientChooserButton extends StatelessWidget {
 
   const ClientChooserButton(this.controller, {super.key});
 
+  static const double _leadingWidth = 32;
+  static const double _leadingGap = 12;
+
+  Widget _leadingIcon(Icon icon) =>
+      SizedBox(width: _leadingWidth, child: Center(child: icon));
+
   List<PopupMenuEntry<Object>> _bundleMenuItems(BuildContext context) {
     final matrix = Matrix.of(context);
+    final theme = Theme.of(context);
     final bundles = matrix.accountBundles.keys.toList()
       ..sort(
         (a, b) => a!.isValidMatrixIdStrict() == b!.isValidMatrixIdStrict()
@@ -42,6 +49,7 @@ class ClientChooserButton extends StatelessWidget {
     // В локальной сборке (APP_ENV=local) тоже показываем «Добавить аккаунт»:
     // нужно, чтобы залогиниться в локальный Synapse (testuser) рядом с dev-аккаунтом.
     final canAddAccount = matrix.isCurrentUserDeveloper || AppConfig.isLocal;
+    final showApps = matrix.isCurrentUserDeveloper;
     final block = accountMenuBlock(
       loggedInClients: matrix.widget.clients.where((c) => c.isLogged()).length,
       canAddAccount: canAddAccount,
@@ -51,9 +59,9 @@ class ClientChooserButton extends StatelessWidget {
         value: SettingsAction.settings,
         child: Row(
           children: [
-            const Icon(Icons.settings_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).settings),
+            _leadingIcon(const Icon(Icons.settings_outlined)),
+            const SizedBox(width: _leadingGap),
+            Flexible(child: Text(L10n.of(context).settings)),
           ],
         ),
       ),
@@ -62,9 +70,9 @@ class ClientChooserButton extends StatelessWidget {
         value: SettingsAction.invite,
         child: Row(
           children: [
-            Icon(Icons.adaptive.share_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).inviteContact),
+            _leadingIcon(Icon(Icons.adaptive.share_outlined)),
+            const SizedBox(width: _leadingGap),
+            Flexible(child: Text(L10n.of(context).inviteContact)),
           ],
         ),
       ),
@@ -75,9 +83,9 @@ class ClientChooserButton extends StatelessWidget {
         value: SettingsAction.contacts,
         child: Row(
           children: [
-            const Icon(Icons.contacts_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).contactsTitle),
+            _leadingIcon(const Icon(Icons.contacts_outlined)),
+            const SizedBox(width: _leadingGap),
+            Flexible(child: Text(L10n.of(context).contactsTitle)),
           ],
         ),
       ),
@@ -85,9 +93,9 @@ class ClientChooserButton extends StatelessWidget {
         value: SettingsAction.archive,
         child: Row(
           children: [
-            const Icon(Icons.archive_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).archive),
+            _leadingIcon(const Icon(Icons.archive_outlined)),
+            const SizedBox(width: _leadingGap),
+            Flexible(child: Text(L10n.of(context).archive)),
           ],
         ),
       ),
@@ -95,26 +103,28 @@ class ClientChooserButton extends StatelessWidget {
         value: SettingsAction.support,
         child: Row(
           children: [
-            const Icon(Icons.support_agent_outlined),
-            const SizedBox(width: 18),
-            Text(L10n.of(context).supportPage),
+            _leadingIcon(const Icon(Icons.support_agent_outlined)),
+            const SizedBox(width: _leadingGap),
+            Flexible(child: Text(L10n.of(context).supportPage)),
           ],
         ),
       ),
-      if (block.divider) const PopupMenuDivider(),
-      if (matrix.isCurrentUserDeveloper)
+      if (block.divider || showApps) const PopupMenuDivider(),
+      if (showApps)
         PopupMenuItem(
           value: SettingsAction.apps,
           child: Row(
             children: [
-              const Icon(Icons.apps_outlined),
-              const SizedBox(width: 18),
-              Text(L10n.of(context).miniAppCatalogTitle),
+              _leadingIcon(const Icon(Icons.apps_outlined)),
+              const SizedBox(width: _leadingGap),
+              Flexible(child: Text(L10n.of(context).miniAppCatalogTitle)),
               const SizedBox(width: 8),
               const DeveloperMark(),
             ],
           ),
         ),
+      if (showApps && (block.accounts || canAddAccount))
+        const PopupMenuDivider(),
       if (block.accounts)
         for (final bundle in bundles) ...[
           if (matrix.accountBundles[bundle]!.length != 1 ||
@@ -128,7 +138,7 @@ class ClientChooserButton extends StatelessWidget {
                   Text(
                     bundle!,
                     style: TextStyle(
-                      color: Theme.of(context).textTheme.titleMedium!.color,
+                      color: theme.textTheme.titleMedium!.color,
                       fontSize: 14,
                     ),
                   ),
@@ -139,8 +149,9 @@ class ClientChooserButton extends StatelessWidget {
           ...matrix.accountBundles[bundle]!
               .whereType<Client>()
               .where((client) => client.isLogged())
-              .map(
-                (client) => PopupMenuItem(
+              .map((client) {
+                final isActive = client == matrix.client;
+                return PopupMenuItem(
                   value: client,
                   child: FutureBuilder<Profile?>(
                     future: client.fetchOwnProfile(),
@@ -151,30 +162,48 @@ class ClientChooserButton extends StatelessWidget {
                           name:
                               snapshot.data?.displayName ??
                               client.userID!.localpart,
-                          size: 32,
+                          size: _leadingWidth,
                         ),
-                        const SizedBox(width: 12),
+                        const SizedBox(width: _leadingGap),
                         Expanded(
                           child: Text(
                             snapshot.data?.displayName ??
                                 client.userID!.localpart!,
                             overflow: TextOverflow.ellipsis,
+                            style: isActive
+                                ? TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.colorScheme.primary,
+                                  )
+                                : null,
                           ),
                         ),
+                        if (isActive) ...[
+                          const SizedBox(width: 8),
+                          Icon(
+                            Icons.check_rounded,
+                            key: ValueKey(
+                              'active_account_check_${client.userID}',
+                            ),
+                            size: 18,
+                            color: theme.colorScheme.primary,
+                          ),
+                        ],
                       ],
                     ),
                   ),
-                ),
-              ),
+                );
+              }),
         ],
+      if (block.accounts && canAddAccount) const PopupMenuDivider(),
       if (canAddAccount)
         PopupMenuItem(
           value: SettingsAction.addAccount,
           child: Row(
             children: [
-              const Icon(Icons.person_add_outlined),
-              const SizedBox(width: 18),
-              Text(L10n.of(context).addAccount),
+              _leadingIcon(const Icon(Icons.person_add_outlined)),
+              const SizedBox(width: _leadingGap),
+              Flexible(child: Text(L10n.of(context).addAccount)),
               const SizedBox(width: 8),
               const DeveloperMark(),
             ],

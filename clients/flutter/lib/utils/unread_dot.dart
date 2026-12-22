@@ -11,6 +11,7 @@ import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/read_receipt_outbox.dart';
+import 'package:liza/utils/unread_count_fetch.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
 /// Что рисует точка/пузырь комнаты в списке чатов. Единый предикат для
@@ -32,6 +33,7 @@ class UnreadDotState {
     required this.hasNewMessages,
     required this.branch,
     this.count,
+    this.exact,
   });
 
   factory UnreadDotState.of(Room room) {
@@ -51,7 +53,31 @@ class UnreadDotState {
       hasNewMessages: hasNew,
       branch: hasNew ? room.unseenBranch : 'none',
       count: count,
+      exact: hasNew ? _exactCount(room) : null,
     );
+  }
+
+  /// Точное число по ленте: локальная база, иначе дочёт с сервера (просьбу о
+  /// дочёте шлёт [requestExactCount] из построенной строки).
+  static int? _exactCount(Room room) {
+    final local = UnseenOrderCache.countFor(room);
+    if (local.count != null) return local.count;
+    final anchor = room.unreadCountAnchor;
+    final last = room.lastEvent?.eventId;
+    if (anchor == null || last == null) return null;
+    return UnreadCountFetch.lookup(room, anchor, last);
+  }
+
+  /// Строка построена, числа нет, а локальная лента ответила «квитанции нет» —
+  /// просим сервер. Скан всех комнат не делаем.
+  static void requestExactCount(Room room) {
+    if (room.isHiddenChat) return;
+    final local = UnseenOrderCache.countFor(room);
+    if (!local.known || local.count != null) return;
+    final anchor = room.unreadCountAnchor;
+    final last = room.lastEvent?.eventId;
+    if (anchor == null || last == null) return;
+    UnreadCountFetch.want(room, anchor, last);
   }
 
   /// Яркий индикатор: комната в числе на иконке.
@@ -69,13 +95,35 @@ class UnreadDotState {
   /// Ветка `unseenWithOverlay`, давшая `hasNewMessages` (иначе `none`).
   final String branch;
 
+  /// Видимые чужие сообщения новее своей квитанции, посчитанные по ленте;
+  /// `null` — ещё не посчитано. Только для подписи: иконка и пуш-контракт
+  /// живут на [count].
+  final int? exact;
+
   bool get shown => unread || hasNewMessages;
 
-  /// Для тихих событий Matrix может прислать только факт нового сообщения.
-  /// Без точного числа показываем нижнюю границу, точка остаётся для напоминаний.
-  String? get displayLabel {
-    if (hasNotifications) return count.toString();
-    return hasNewMessages ? '1+' : null;
+  /// Цифра в строке. Договорённость (владелец, 21.12): 1…99 цифрой, больше —
+  /// «99+», «+» ниже 99 нет; прочитано всё — цифры нет. Точное число по ленте
+  /// главнее серверного: сервер не считает заглушённые чаты и боты, а в
+  /// «только упоминаниях» знает лишь упоминания (Эталон 21.12: 265 открытий с
+  /// «1+», (76,2), (14,172)). Пока число считается — серверное у яркой строки,
+  /// иначе точка без цифры.
+  int? get displayCount {
+    if (exact != null) return exact! > 0 ? exact : null;
+    return hasNotifications ? count : null;
+  }
+
+  String? get displayLabel => switch (displayCount) {
+    null => null,
+    > 99 => '99+',
+    final n => '$n',
+  };
+
+  /// Что видно в строке, для датчика: число, 100 — «99+», -1 — точка, 0 — пусто.
+  int get shownForSensor {
+    final n = displayCount;
+    if (n != null) return n > 99 ? 100 : n;
+    return shown ? -1 : 0;
   }
 }
 

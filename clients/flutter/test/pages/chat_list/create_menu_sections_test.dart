@@ -78,7 +78,11 @@ void main() {
     final header = File(
       'lib/pages/chat_list/chat_list_header.dart',
     ).readAsStringSync();
-    expect(header, contains('developerOnlyActions.contains('));
+    // dart format переносит `.contains(` на новую строку при глубокой вложенности.
+    expect(
+      header,
+      matches(RegExp(r'developerOnlyActions\s*\.contains\(', dotAll: true)),
+    );
     final label = File(
       'lib/pages/chat_list/create_menu_item_label.dart',
     ).readAsStringSync();

@@ -1423,6 +1423,10 @@
     "placeholders": {}
   },
   "chatListConnecting": "Идёт соединение",
+  "chatListServerUnreachable": "Нет связи с сервером · попробуйте Wi‑Fi",
+  "@chatListServerUnreachable": {
+    "description": "Шапка списка чатов: sync не проходит дольше минуты на экране"
+  },
   "noConnectionToTheServer": "Нет соединения с сервером",
   "@noConnectionToTheServer": {
     "type": "String",
@@ -3530,7 +3534,7 @@
   },
   "doesNotSeemToBeAValidHomeserver": "Этот домашний сервер выглядит несовместимым. Нет ли в ссылке опечаток?",
   "@doesNotSeemToBeAValidHomeserver": {},
-  "noMoreChatsFound": "Больше чатов не обнаружено...",
+  "noMoreChatsFound": "Нет чатов",
   "@noMoreChatsFound": {},
   "alwaysUse24HourFormat": "true",
   "@alwaysUse24HourFormat": {
@@ -5525,6 +5529,12 @@
   "@newRequestSubtitle": {"description": "Подзаголовок пустой правой панели. Без «скажите голосом»: микрофона в панели нет"},
   "newRequestHint": "Например: сгенерируй 5 идей постов для блога",
   "@newRequestHint": {"description": "Подсказка в поле ввода пустой правой панели"},
+  "newRequestSubtitleVoice": "Напишите или скажите голосом, что нужно сделать.",
+  "newRequestDictate": "Удерживайте и говорите",
+  "newRequestHoldToRecord": "Удерживайте микрофон и говорите. Отпустите — запрос уйдёт Лизе.",
+  "newRequestHoldHint": "‹ Влево — отмена · вверх — без рук",
+  "newRequestTranscribing": "Превращаю речь в текст…",
+  "newRequestDictationEmpty": "Не получилось разобрать речь. Попробуйте ещё раз чуть громче.",
   "newRequestExample1": "Закажи стиральный порошок для всех типов белья",
   "@newRequestExample1": {"description": "Пример запроса, который печатается и стирается в поле пустой правой панели. Без обращения к Лизе"},
   "newRequestExample2": "Закупи продукты на неделю для семьи из 3 человек",
@@ -6166,5 +6176,59 @@
   "capsuleNoticeExpandTooltip": "Показать задачи",
   "@capsuleNoticeExpandTooltip": {},
   "capsuleNoticeCollapseTooltip": "Свернуть",
-  "@capsuleNoticeCollapseTooltip": {}
+  "@capsuleNoticeCollapseTooltip": {},
+  "archiveChatAction": "В архив",
+  "@archiveChatAction": {},
+  "unarchiveChatAction": "Вернуть из архива",
+  "@unarchiveChatAction": {},
+  "archivedChatsSection": "Чаты в архиве",
+  "@archivedChatsSection": {},
+  "leftChatsSection": "Покинутые чаты",
+  "@leftChatsSection": {},
+  "leftChatsLoading": "Загружаю покинутые чаты…",
+  "@leftChatsLoading": {},
+  "leftChatsLoadFailed": "Не удалось загрузить покинутые чаты",
+  "@leftChatsLoadFailed": {},
+  "chatArchived": "Чат перемещён в архив",
+  "@chatArchived": {},
+  "botInviteLevelBlocked": "Не удалось подтвердить права агента «Пользователь». Приглашение не отправлено",
+  "botInviteLevelCheckFailed": "Приглашение отправлено. Проверьте права агента в чате",
+  "inviteScopeChanged": "Список доступных контактов изменился. Выберите контакт заново",
+  "searchInCompany": "Поиск в {company}",
+  "@searchInCompany": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeMembersHint": "Участники и агенты компании {company}",
+  "@companyScopeMembersHint": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeInviteHint": "Внешние контакты для {company}",
+  "@companyScopeInviteHint": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeLoadFailed": "Не удалось загрузить состав компании",
+  "companyScopeNoMatches": "Нет совпадений в компании {company}",
+  "@companyScopeNoMatches": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "retryAction": "Повторить",
+  "companyInvitationSent": "Приглашение в компанию отправлено",
+  "channelInvitationSent": "Приглашение в канал отправлено",
+  "inviteToCompany": "Пригласить в компанию"
 }

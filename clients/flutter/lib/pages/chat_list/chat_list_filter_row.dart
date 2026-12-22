@@ -23,6 +23,7 @@ class ChatListFilterRow extends StatefulWidget {
     required this.store,
     required this.userId,
     this.showChannels = true,
+    this.showCompanies = true,
     this.developerMark = false,
   });
 
@@ -33,6 +34,9 @@ class ChatListFilterRow extends StatefulWidget {
 
   /// Чип «Каналы» — только developer (RL-channels-developer-only).
   final bool showChannels;
+
+  /// Чип «Компании» скрыт при видимой боковой панели компаний или внутри компании (№18).
+  final bool showCompanies;
 
   /// Метка «Р» на чипе «Каналы» (раздел виден только роли developer).
   final bool developerMark;
@@ -75,7 +79,8 @@ class _ChatListFilterRowState extends State<ChatListFilterRow> {
   }
 
   bool _isShown(ActiveFilter f) =>
-      widget.showChannels || f != ActiveFilter.channels;
+      (widget.showChannels || f != ActiveFilter.channels) &&
+      (widget.showCompanies || f != ActiveFilter.spaces);
 
   void _onReorder(int oldIndex, int newIndex) {
     final movable = _order.skip(1).where(_isShown).toList();

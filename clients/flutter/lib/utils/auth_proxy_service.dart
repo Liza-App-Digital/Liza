@@ -609,17 +609,30 @@ class AuthProxyService {
   Future<Map<String, String>> lookupContacts({
     required List<String> phones,
     required String accessToken,
+    String? companySpaceId,
+    bool excludeSpaceMembers = false,
   }) async {
+    if ((companySpaceId != null && !companySpaceId.startsWith('!')) ||
+        (excludeSpaceMembers && companySpaceId == null)) {
+      throw ArgumentError('Invalid contact scope');
+    }
     final url = _baseUri.replace(path: '/contacts/v1/lookup');
     Logs().i('[AuthProxy] lookupContacts: ${phones.length} phones');
-    final response = await _httpClient.post(
-      url,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $accessToken',
-      },
-      body: jsonEncode({'phones': phones}),
-    );
+    final response = await _httpClient
+        .post(
+          url,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $accessToken',
+          },
+          body: jsonEncode({
+            'phones': phones,
+            if (companySpaceId != null && companySpaceId.isNotEmpty)
+              'company_space_id': companySpaceId,
+            if (excludeSpaceMembers) 'exclude_space_members': true,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
     final body = _decodeResponse(response);
     final matches = (body['matches'] as List?) ?? const [];
     final result = <String, String>{};

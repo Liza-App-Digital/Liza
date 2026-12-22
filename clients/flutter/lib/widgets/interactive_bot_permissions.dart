@@ -2,54 +2,89 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/invite_with_timeout.dart';
 
-/// Приглашает бота обычным участником (уровень 0), без выбора прав.
-/// Бот, вышедший из чата с повышенными правами, возвращается обычным: сначала
-/// понижаем старую запись, потом зовём, потом сверяем. Если понизить нельзя
-/// (приглашающий не выше бота или у него нет права менять уровни), приглашение
-/// всё равно проходит — бот остаётся с прежним уровнем.
-Future<void> inviteBotAsUser(Room room, String botMxid) async {
+/// Не удалось подтвердить уровень 0. После отправки нельзя предлагать
+/// повторное приглашение: бот уже мог войти в чат.
+class BotInviteLevelException implements Exception {
+  const BotInviteLevelException({required this.invited});
+
+  final bool invited;
+}
+
+/// Старые права сохраняются в m.room.power_levels даже после выхода бота.
+/// Отправляем приглашение только после подтверждения PL=0 с сервера.
+/// Возвращаем false, если за время проверки изменился список кандидатов.
+Future<bool> inviteBotAsUser(
+  Room room,
+  String botMxid, {
+  bool Function()? stillAllowed,
+}) async {
   final client = room.client;
   final token = client.accessToken;
   final userId = client.userID;
+  final homeserver = client.homeserver;
+
   void checkSession() {
-    if (client.accessToken != token || client.userID != userId) {
+    if (token == null ||
+        userId == null ||
+        botMxid == userId ||
+        client.accessToken != token ||
+        client.userID != userId ||
+        client.homeserver != homeserver) {
       throw StateError('Session changed');
     }
   }
 
-  Future<void> demote() async {
-    final raw = await client.getRoomStateWithKey(
-      room.id,
-      EventTypes.RoomPowerLevels,
-      '',
-    );
-    checkSession();
-    final users = Map<String, dynamic>.from(
-      raw['users'] is Map ? raw['users'] as Map : const {},
-    );
-    final defaultLevel = raw['users_default'] is int
-        ? raw['users_default'] as int
-        : 0;
-    final own = users[userId] is int ? users[userId] as int : defaultLevel;
-    final previous = users[botMxid] is int
-        ? users[botMxid] as int
-        : defaultLevel;
-    if (previous <= 0 || previous >= own || botMxid == userId) return;
-    users[botMxid] = 0;
+  Future<bool> ensureUserLevel({required bool invited}) async {
     try {
-      await client.setRoomStateWithKey(
-        room.id,
-        EventTypes.RoomPowerLevels,
-        '',
-        {...raw, 'users': users},
-      );
-    } on MatrixException catch (e) {
-      if (e.error != MatrixError.M_FORBIDDEN) rethrow;
+      checkSession();
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final raw = await client.getRoomStateWithKey(
+          room.id,
+          EventTypes.RoomPowerLevels,
+          '',
+        );
+        checkSession();
+        if (!invited && stillAllowed?.call() == false) return false;
+
+        // Значение по умолчанию действует только для отсутствующего поля.
+        // Повреждённое значение нельзя интерпретировать как нулевой уровень.
+        final users = raw.containsKey('users')
+            ? Map<String, dynamic>.from(raw['users'] as Map)
+            : <String, dynamic>{};
+        final defaultLevel = raw.containsKey('users_default')
+            ? raw['users_default'] as int
+            : 0;
+        int level(String id) =>
+            users.containsKey(id) ? users[id] as int : defaultLevel;
+        final previous = level(botMxid);
+        if (previous == 0) return true;
+        if (attempt > 0 || previous >= level(userId!)) return false;
+
+        users[botMxid] = 0;
+        await client.setRoomStateWithKey(
+          room.id,
+          EventTypes.RoomPowerLevels,
+          '',
+          {...raw, 'users': users},
+        );
+        checkSession();
+      }
+      return false;
+    } catch (e, s) {
+      Logs().w('[Invite] Failed to verify bot power level', e, s);
+      throw BotInviteLevelException(invited: invited);
     }
   }
 
-  await demote();
+  if (!await ensureUserLevel(invited: false)) {
+    if (stillAllowed?.call() == false) return false;
+    throw const BotInviteLevelException(invited: false);
+  }
+  if (stillAllowed?.call() == false) return false;
   checkSession();
   await room.inviteWithTimeout(botMxid);
-  await demote();
+  if (!await ensureUserLevel(invited: true)) {
+    throw const BotInviteLevelException(invited: true);
+  }
+  return true;
 }

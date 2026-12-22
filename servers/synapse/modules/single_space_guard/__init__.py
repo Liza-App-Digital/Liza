@@ -6,7 +6,7 @@
 - web endpoint GET /_synapse/client/single_space/v1/companies?query= -> {companies: [...]}.
 
 Главное пространство = самый ранний (min origin_server_ts m.room.create) среди
-root-space (space без входящего m.space.child). Кэшируется после первого
+локальных root-space (space без входящего m.space.child). Кэшируется после первого
 определения (главное неудаляемо).
 
 Конфигурация:
@@ -120,6 +120,7 @@ class SingleSpaceGuardModule:
         room_id = await self._api.run_db_interaction(
             "single_space_guard_find_main",
             self._find_main_root_space_txn,
+            self._api.server_name,
         )
         if room_id is not None:
             self._main_root_space_id = room_id
@@ -141,13 +142,13 @@ class SingleSpaceGuardModule:
         return room_id
 
     @staticmethod
-    def _find_main_root_space_txn(txn) -> Optional[str]:
+    def _find_main_root_space_txn(txn, server_name: str) -> Optional[str]:
         # root-space: room_type='m.space' и room_id НЕ встречается как state_key
         # в current_state_events с type='m.space.child'. Главный = самый ранний
         # по origin_server_ts события m.room.create.
         txn.execute(
             """
-            SELECT rss.room_id
+            SELECT rss.room_id, ev.sender
             FROM room_stats_state AS rss
             JOIN current_state_events AS cse_create
               ON cse_create.room_id = rss.room_id
@@ -161,12 +162,16 @@ class SingleSpaceGuardModule:
                 WHERE child.type = 'm.space.child'
                   AND child.state_key = rss.room_id
               )
-            ORDER BY ev.origin_server_ts ASC
-            LIMIT 1
+            ORDER BY ev.origin_server_ts ASC, rss.room_id ASC
             """
         )
-        row = txn.fetchone()
-        return row[0] if row else None
+        # После федеративного join в БД есть и чужие пространства, иногда
+        # старше своего. Домен берём из автора m.room.create: в v12 room_id
+        # его не содержит, а у server_name может быть порт.
+        for room_id, sender in txn:
+            if sender and sender.partition(":")[2] == server_name:
+                return room_id
+        return None
 
     async def _ensure_public_directory(self, room_id: str) -> None:
         """Синхронизировать публикацию главного пространства в directory.

@@ -171,6 +171,8 @@ class _InputBarState extends State<InputBar> {
     // фокуса не всплывало старое меню с уже выбранным действием.
     input.clear();
     widget.onChanged?.call('');
+    focusNode?.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !identical(room, target)) return;
       if (name == 'avatar') {

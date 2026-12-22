@@ -118,13 +118,14 @@ class RecordingViewModelState extends State<RecordingViewModel>
     }
   }
 
+  /// Комната записи не нужна: экран «Новый запрос» диктует ещё до чата.
   Future<void> startRecording(
-    Room room, {
+    Client client, {
     Future<void> Function(String, int, List<int>, String?)?
     onMaxDurationReached,
   }) async {
     _onAutoStopSend = onMaxDurationReached;
-    room.client.getConfig(); // Preload server file configuration.
+    client.getConfig(); // Preload server file configuration.
     if (PlatformInfos.isAndroid) {
       final info = await DeviceInfoPlugin().androidInfo;
       if (info.version.sdkInt < 19) {

@@ -39,6 +39,8 @@ String netErrorClass(Object e, {int? httpStatus}) {
   // До ClientException: отмена — его подкласс, но это наш обрыв, а не сеть.
   if (e is RequestAbortedException) return 'aborted';
   final text = e.toString().toLowerCase();
+  final ns = _nsUrlErrorClass(text);
+  if (ns != null) return ns;
   if (e is TimeoutException || text.contains('timed out')) return 'timeout';
   if (e is HandshakeException ||
       e is TlsException ||
@@ -64,6 +66,28 @@ String netErrorClass(Object e, {int? httpStatus}) {
     return 'closed';
   }
   return 'other';
+}
+
+final _nsCode = RegExp(r'domain=nsurlerrordomain, code=(-?\d+)');
+
+/// Код NSURLError из `NSErrorClientException` нативного стека iOS/macOS.
+/// Текст ошибки локализован системой, поэтому опираемся только на код.
+int? nsUrlErrorCode(Object e) => int.tryParse(
+  _nsCode.firstMatch(e.toString().toLowerCase())?.group(1) ?? '',
+);
+
+String? _nsUrlErrorClass(String text) {
+  final code = int.tryParse(_nsCode.firstMatch(text)?.group(1) ?? '');
+  if (code == null) return null;
+  return switch (code) {
+    -999 => 'aborted', // cancelled
+    -1001 => 'timeout',
+    -1003 || -1006 => 'dns', // cannotFindHost, dnsLookupFailed
+    -1004 => 'refused', // cannotConnectToHost
+    >= -1206 && <= -1200 => 'tls', // secureConnectionFailed, сертификаты
+    -2000 => 'closed', // cannotLoadFromNetwork
+    _ => 'closed', // -1005 networkConnectionLost, -1009 notConnected и пр.
+  };
 }
 
 int? _statusOf(Object e) {

@@ -35,6 +35,7 @@ modules:
 | `media_lifecycle` | карантин медиа в media-repo при удалении сообщения |
 | `media_variants` | постановка видео в очередь транскодинга |
 | `miniapp` | платформа мини-приложений |
+| `single_owner_guard` | один владелец (PL 100) в групповом чате, канале и пространстве: отклоняет power_levels, добавляющий второго (LABA-3256) |
 | `single_space_guard` | ровно одно главное пространство на инстанс |
 | `stories_membership` | автоприглашение в сторис и очистка истёкших |
 | `user_roles` | роли пользователей (user/ai/developer/moderator/manager/admin) |

@@ -15,7 +15,6 @@ import 'package:liza/pages/chat/chat_app_bar_list_tile.dart';
 import 'package:liza/pages/chat/chat_app_bar_title.dart';
 import 'package:liza/pages/chat/chat_event_list.dart';
 import 'package:liza/pages/chat/company_subscribe_banner.dart';
-import 'package:liza/pages/chat/encryption_button.dart';
 import 'package:liza/pages/chat/pinned_events.dart';
 import 'package:liza/pages/chat/reply_display.dart';
 import 'package:liza/utils/call_link.dart';
@@ -228,7 +227,6 @@ class ChatView extends StatelessWidget {
             );
           },
         ),
-        EncryptionButton(controller.room),
         ChatSettingsPopupMenu(controller.room, true),
       ];
     }

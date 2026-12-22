@@ -26,6 +26,7 @@ from synapse.federation.transport.server._base import (
 from synapse.types import JsonDict
 
 from ._company import trusted_remote_searcher
+from ._scope import forbidden
 
 if TYPE_CHECKING:
     from synapse.federation.transport.server._base import Authenticator
@@ -113,6 +114,19 @@ class UserSearchPolicyFederationServlet(BaseFederationServlet):
         content: Optional[bytes],
         query: dict[bytes, list[bytes]],
     ) -> tuple[int, JsonDict]:
+        scope = query.get(b"scope", [b""])[0]
+        if scope == b"root":
+            scope_service = self._module.scope
+            return 200, {"space_id": await scope_service.root(scope_service.local)}
+        if scope == b"room":
+            user = trusted_remote_searcher(
+                query.get(b"searcher", [b""])[0].decode("utf-8"), origin,
+            )
+            if not user:
+                raise forbidden()
+            rid = query.get(b"room_id", [b""])[0].decode("utf-8")
+            root = await self._module.scope.resolve(rid, user, from_origin=True)
+            return 200, {"room_id": rid, "space_id": root}
         policy = await self._module.own_policy()
         return 200, policy.to_json()
 

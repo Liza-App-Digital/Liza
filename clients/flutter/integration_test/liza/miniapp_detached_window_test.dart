@@ -32,6 +32,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:matrix/matrix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
@@ -113,6 +114,14 @@ void main([List<String> args = const []]) {
     final room = Room(id: '!shop:localhost', client: client);
     final manager = MiniAppManager.instance;
     manager.windowsSupported = true;
+    // Настоящие настройки устройства (UserDefaults): прогон с чистого листа.
+    late SharedPreferences prefs;
+    await tester.runAsync(() async {
+      prefs = await SharedPreferences.getInstance();
+      await prefs.remove(kMiniAppPlacementKey);
+    });
+    manager.loadPlacement(prefs);
+    addTearDown(() => prefs.remove(kMiniAppPlacementKey));
     MiniAppWindows.instance.start();
     addTearDown(() async {
       manager.closeAll();
@@ -339,6 +348,51 @@ void main([List<String> args = const []]) {
     );
     expect(manager.hasApps, isFalse);
     expect(await windowCount(), 1);
+
+    // AC:RL-miniapp-detached-window/72 — шаги Романа (LABA-3259): открыл,
+    // «Прикрепить к Лизе», крестик панели, открыл снова → панель, окна нет.
+    _step('detached-window: шаг 5 — прикрепил, крестик, открыл снова');
+    manager.open(
+      appUrl: _appUrl,
+      appId: 'shop',
+      appName: 'Магазин',
+      room: room,
+    );
+    await waitForWindowLoaded('окно перед «Прикрепить»');
+    // То же, что RPC «attach» из кнопки окна (MiniAppWindows._handle).
+    manager.attach('shop', byUser: true);
+    await tester.pumpAndSettle();
+    await waitFor(() => manager.hasApps, 'панель после «Прикрепить»');
+    final l10n = await L10n.delegate.load(const Locale('ru'));
+    await tester.tap(find.byTooltip(l10n.close).last);
+    await tester.pumpAndSettle();
+    expect(manager.hasApps, isFalse, reason: 'крестик панели закрыл app');
+    manager.open(
+      appUrl: _appUrl,
+      appId: 'shop',
+      appName: 'Магазин',
+      room: room,
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 1500)),
+    );
+    expect(manager.hasApps, isTrue, reason: 'снова панелью в Лизе');
+    expect(manager.detachedApps, isEmpty);
+    expect(await windowCount(), 1, reason: 'отдельное окно не создано');
+    // AC:RL-miniapp-detached-window/74 — выбор в настоящих настройках.
+    expect(jsonDecode(prefs.getString(kMiniAppPlacementKey)!), {'shop': false});
+
+    // AC:RL-miniapp-detached-window/73 — кнопка «Открепить» панели, крестик
+    // ОС, открыл снова → снова отдельное окно.
+    _step('detached-window: шаг 6 — открепил, крестик ОС, открыл снова');
+    await tester.tap(find.byTooltip(l10n.miniAppDetach));
+    await tester.pumpAndSettle();
+    await waitForWindowLoaded('окно после «Открепить»');
+    final reopened = (await miniAppWindows()).single;
+    await tester.runAsync(() => reopened.invokeMethod<void>('close'));
+    await waitFor(() => manager.detachedApps.isEmpty, 'окно закрыто крестиком');
+    expect(jsonDecode(prefs.getString(kMiniAppPlacementKey)!), {'shop': true});
     // Без драйвера integration_test на успехе молчит и ждёт драйвер — маркер
     // для запуска собранным приложением.
     _step('RL-miniapp-detached-window: native OK');

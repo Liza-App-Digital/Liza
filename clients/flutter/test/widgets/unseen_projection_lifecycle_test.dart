@@ -338,7 +338,9 @@ void main() {
         expect(secondaryRoom.lastEvent?.eventId, r'$e3');
         expect(dot('primary-row'), 20);
         expect(dot('secondary-row'), 20);
-        expect(find.text('1+'), findsNWidgets(2));
+        // AC:RL-chat-list-unread-count-exact/1 — одно новое после квитанции: «1».
+        expect(find.text('1'), findsNWidgets(2));
+        expect(find.text('1+'), findsNothing);
         debugPrint('[lifecycle] e3 обоих аккаунтов подтверждён');
         await tester.runAsync(() async {
           final later = _event(

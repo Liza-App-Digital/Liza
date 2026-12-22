@@ -559,10 +559,12 @@ void main() {
             publicReceipt ? shown.eventId : isNull,
           );
           // AC:RL-edited-message-read-cursor/2
+          // AC:RL-chat-list-unread-count-exact/9 — правка не новое сообщение:
+          // до ACK видна точка, а не число и не «1+».
           expect(
             dotHeight(tester),
-            20,
-            reason: 'до ACK сохраняется счётчик нового сообщения',
+            14,
+            reason: 'до ACK сохраняется индикатор нового (точка)',
           );
           api.answer(0);
           await flush(tester);
@@ -1028,13 +1030,14 @@ void main() {
     await tester.pump(const Duration(seconds: 30));
     await flush(tester);
     // AC:RL-edited-message-read-cursor/2
-    expect(dotHeight(tester), 20);
+    // AC:RL-chat-list-unread-count-exact/9
+    expect(dotHeight(tester), 14);
     expect(
       find.descendant(
         of: find.byType(UnreadBubble).first,
-        matching: find.text('1+'),
+        matching: find.byType(Text),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     expect(api.requests, hasLength(1));
     await tester.pump(const Duration(seconds: 1));

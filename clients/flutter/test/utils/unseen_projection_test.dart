@@ -363,10 +363,11 @@ void main() {
     );
     double? height() =>
         tester.widget<AnimatedContainer>(bubble).constraints?.minHeight;
-    expect(height(), 20);
+    // AC:RL-chat-list-unread-count-exact/9 — точного числа ещё нет: точка, не «1+».
+    expect(height(), 14);
     expect(
-      find.descendant(of: bubble, matching: find.text('1+')),
-      findsOneWidget,
+      find.descendant(of: bubble, matching: find.byType(Text)),
+      findsNothing,
     );
     await tester.runAsync(() async {
       await UnseenOrderCache.reconcileRoom(room);
@@ -448,9 +449,11 @@ void main() {
           tester.widget<AnimatedContainer>(bubble).constraints?.minHeight;
       FontWeight? weight() =>
           tester.widget<Text>(find.text('Projection room')).style?.fontWeight;
+      // AC:RL-chat-list-unread-count-exact/1 — после $old одно сообщение
+      // ($preview), смена названия не считается: ровно «1», без «1+».
       expect(height(), 20);
       expect(
-        find.descendant(of: bubble, matching: find.text('1+')),
+        find.descendant(of: bubble, matching: find.text('1')),
         findsOneWidget,
       );
       expect(weight(), FontWeight.w500);
@@ -516,9 +519,10 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
+      // AC:RL-chat-list-unread-count-exact/1 — квитанция в ленте: ровно «1».
       expect(height(), 20);
       expect(
-        find.descendant(of: bubble, matching: find.text('1+')),
+        find.descendant(of: bubble, matching: find.text('1')),
         findsOneWidget,
       );
       expect(weight(), FontWeight.w500);

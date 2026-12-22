@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'federated_user_search_service.dart';
 import 'handle_profile_field.dart';
 
 /// Собственное состояние @-ника: значение (если задан) и доступность фичи
@@ -47,9 +48,9 @@ class UserHandleService {
     required String? Function() accessTokenProvider,
     required String Function() serverNameProvider,
     http.Client? httpClient,
-  })  : _accessTokenProvider = accessTokenProvider,
-        _serverNameProvider = serverNameProvider,
-        _httpClient = httpClient ?? http.Client();
+  }) : _accessTokenProvider = accessTokenProvider,
+       _serverNameProvider = serverNameProvider,
+       _httpClient = httpClient ?? http.Client();
 
   /// ХОСТ auth-proxy без схемы (`AppConfig.authProxyBaseUrl` — именно хост,
   /// а не URL). URL собираем через [Uri.https], как остальные сервисы
@@ -147,9 +148,7 @@ class UserHandleService {
 
   Map<String, String> get _authHeaders {
     final token = _accessTokenProvider();
-    return {
-      if (token != null) 'Authorization': 'Bearer $token',
-    };
+    return {if (token != null) 'Authorization': 'Bearer $token'};
   }
 
   /// Свой ник и признак того, включена ли фича (гейт server_name на
@@ -157,10 +156,9 @@ class UserHandleService {
   /// (`available: false`), настройки не падают.
   Future<HandleState> fetchOwn() async {
     try {
-      final uri = _url(
-        '/api/account/handle',
-        {'server_name': _serverNameProvider()},
-      );
+      final uri = _url('/api/account/handle', {
+        'server_name': _serverNameProvider(),
+      });
       final response = await _httpClient
           .get(uri, headers: _authHeaders)
           .timeout(_requestTimeout);
@@ -204,10 +202,7 @@ class UserHandleService {
       final response = await _httpClient
           .put(
             uri,
-            headers: {
-              ..._authHeaders,
-              'Content-Type': 'application/json',
-            },
+            headers: {..._authHeaders, 'Content-Type': 'application/json'},
             // server_name ОБЯЗАТЕЛЕН: по нему сервер находит хоумсервер и
             // проверяет токен. Без него _authenticate отвечает 400
             // unknown_server — тем же кодом, что и «неверный формат ника»,
@@ -245,7 +240,8 @@ class UserHandleService {
           return HandleSetResult.taken;
         default:
           Logs().w(
-              '[UserHandleService] setHandle status ${response.statusCode}');
+            '[UserHandleService] setHandle status ${response.statusCode}',
+          );
           return HandleSetResult.networkError;
       }
     } catch (e, s) {
@@ -272,8 +268,7 @@ class UserHandleService {
 
     try {
       final uri = _url('/api/handles/$handle');
-      final response =
-          await _httpClient.get(uri).timeout(_requestTimeout);
+      final response = await _httpClient.get(uri).timeout(_requestTimeout);
       if (response.statusCode != 200) {
         return null;
       }
@@ -281,7 +276,10 @@ class UserHandleService {
       final mxid = body['mxid'] as String?;
       if (mxid == null) return null;
 
-      _putCacheEntry(handle, _HandleCacheEntry(mxid: mxid, fetchedAt: DateTime.now()));
+      _putCacheEntry(
+        handle,
+        _HandleCacheEntry(mxid: mxid, fetchedAt: DateTime.now()),
+      );
       await _persistCache();
       return mxid;
     } catch (e, s) {
@@ -301,7 +299,15 @@ class UserHandleService {
   /// Пустой список при любой ошибке и при слишком коротком запросе —
   /// поиск не должен ронять экран (тот же контракт, что у
   /// `FederatedUserSearchService.searchUsers`).
-  Future<List<UserHandleMatch>> searchHandles(String query) async {
+  Future<List<UserHandleMatch>> searchHandles(
+    String query, {
+    String? companySpaceId,
+    bool excludeSpaceMembers = false,
+  }) async {
+    if ((companySpaceId != null && !companySpaceId.startsWith('!')) ||
+        (excludeSpaceMembers && companySpaceId == null)) {
+      throw const CompanyScopeFetchException('Invalid handle scope');
+    }
     final normalized = query.trim().toLowerCase().replaceFirst('@', '');
     // Тот же порог, что и на сервере (`_MIN_SEARCH_PREFIX`): не тратим
     // запрос на префикс, который сервер всё равно отклонит.
@@ -310,11 +316,20 @@ class UserHandleService {
       final uri = _url('/api/handles/search', {
         'q': normalized,
         'server_name': _serverNameProvider(),
+        if (companySpaceId != null && companySpaceId.isNotEmpty)
+          'company_space_id': companySpaceId,
+        if (excludeSpaceMembers) 'exclude_space_members': '1',
       });
       final response = await _httpClient
           .get(uri, headers: _authHeaders)
           .timeout(_requestTimeout);
       if (response.statusCode != 200) {
+        if (companySpaceId != null && response.statusCode != 400) {
+          throw CompanyScopeFetchException(
+            'Handle search failed',
+            statusCode: response.statusCode,
+          );
+        }
         Logs().w(
           '[UserHandleService] searchHandles status ${response.statusCode}',
         );
@@ -332,7 +347,14 @@ class UserHandleService {
         matches.add(UserHandleMatch(handle: handle, mxid: mxid));
       }
       return matches;
+    } on CompanyScopeFetchException {
+      rethrow;
     } catch (e, s) {
+      if (companySpaceId != null) {
+        throw const CompanyScopeFetchException(
+          'Unable to verify handle search',
+        );
+      }
       Logs().w('[UserHandleService] searchHandles failed', e, s);
       return const [];
     }
@@ -369,7 +391,10 @@ class UserHandleService {
   /// резолвом в списках нельзя (см. класс), исчезали бы при каждом
   /// перезапуске приложения.
   void rememberHandle(String mxid, String handle) {
-    _putCacheEntry(handle, _HandleCacheEntry(mxid: mxid, fetchedAt: DateTime.now()));
+    _putCacheEntry(
+      handle,
+      _HandleCacheEntry(mxid: mxid, fetchedAt: DateTime.now()),
+    );
     _schedulePersist();
   }
 
@@ -402,7 +427,7 @@ class _HandleCacheEntry {
       );
 
   Map<String, dynamic> toJson() => {
-        'mxid': mxid,
-        'fetchedAt': fetchedAt.millisecondsSinceEpoch,
-      };
+    'mxid': mxid,
+    'fetchedAt': fetchedAt.millisecondsSinceEpoch,
+  };
 }

@@ -112,6 +112,12 @@ class _FakeApi:
     def register_spam_checker_callbacks(self, **kwargs):
         self.spam_callbacks.update(kwargs)
 
+    def register_third_party_rules_callbacks(self, **kwargs):
+        self.third_party_rules = kwargs
+
+    def is_mine(self, user_id):
+        return user_id.endswith(":" + self._hs.hostname)
+
     def register_web_resource(self, path, resource):
         self.web_resources.append(path)
 

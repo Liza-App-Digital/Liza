@@ -28,6 +28,9 @@ class UnreadBubble extends StatelessWidget {
     // Единый предикат с иконкой приложения и датчиком `unread_dot` Эталона
     // (utils/unread_dot.dart): яркое — ровно то, что в числе на иконке.
     final dot = UnreadDotState.of(room);
+    if (dot.hasNewMessages && dot.exact == null) {
+      UnreadDotState.requestExactCount(room);
+    }
     final bright = dot.unread;
     final label = dot.displayLabel;
     final unreadBubbleSize = label != null
@@ -36,7 +39,8 @@ class UnreadBubble extends StatelessWidget {
         ? 14.0
         : 0.0;
     final mention = bright && room.highlightCount > 0;
-    final l10n = dot.shown && !dot.hasNotifications
+    // Цифру скринридер читает сам; подпись — только для точки без числа.
+    final l10n = dot.shown && label == null
         ? Localizations.of<L10n>(context, L10n)
         : null;
     return PushContractFrame.row(

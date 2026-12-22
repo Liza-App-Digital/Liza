@@ -30,7 +30,22 @@ import 'story_viewer.dart';
 /// Горизонтальная лента сторисов (первый элемент: "Мой сторис [+]").
 /// Заменяет presence-ленту StatusMessageList в chat_list_body.
 class StoriesBar extends StatefulWidget {
-  const StoriesBar({super.key});
+  const StoriesBar({
+    super.key,
+    this.allowedUserIds,
+    this.allowedAgentIds,
+    this.allowedChannelIds,
+  });
+
+  /// Ограничение ленты аватарок людьми выбранной компании (№17–18).
+  /// `null` — общий хаб «Чаты» (без фильтра по компании).
+  final Set<String>? allowedUserIds;
+
+  /// Подключённые к выбранной компании ИИ-агенты (видны в полосе компании).
+  final Set<String>? allowedAgentIds;
+
+  /// Комнаты/каналы, входящие в иерархию выбранной компании.
+  final Set<String>? allowedChannelIds;
 
   /// Размер аватарки в ленте. Было 76; уменьшено на 15% по просьбе владельца
   /// (02.11.2026), высота ленты — те же -15% (96 → 82).
@@ -739,7 +754,8 @@ class _StoriesBarState extends State<StoriesBar>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final client = Matrix.of(context).client;
+    final matrix = Matrix.of(context);
+    final client = matrix.client;
     final seenStore = _seenStoreOf(context);
     final myRoom = client.myStoriesRoom;
 
@@ -754,27 +770,57 @@ class _StoriesBarState extends State<StoriesBar>
         ? StoryRingState.none
         : client.ringStateFromActive(myRoom, myActiveEvents, seenStore);
 
+    final allowedUsers = widget.allowedUserIds;
+    final allowedAgents = widget.allowedAgentIds;
+    final allowedChannels = widget.allowedChannelIds;
+    final inCompanyScope = allowedUsers != null || allowedAgents != null;
+
+    bool allowedAuthor(Room room) {
+      if (!inCompanyScope) return true;
+      final channelId = room.channelIdOfStoriesRoom;
+      if (channelId != null) {
+        return allowedChannels?.contains(channelId) ?? false;
+      }
+      final owner = client.storyOwnerOf(room);
+      if (owner == null) return false;
+      return (allowedUsers?.contains(owner) ?? false) ||
+          (allowedAgents?.contains(owner) ?? false);
+    }
+
+    bool allowedContact(DmActivity d) {
+      if (!inCompanyScope) return true;
+      if (allowedAgents != null && allowedAgents.contains(d.userId)) {
+        return true;
+      }
+      final isBot = _isBot(matrix, d.userId);
+      if (isBot) return false;
+      return allowedUsers?.contains(d.userId) ?? false;
+    }
+
     // Комнаты с непустым кешем активных сторисов (кроме своей комнаты).
     // Категория 1: авторы сторис, свежая публикация — левее (боты наравне).
     final otherRooms = sortByLatestStory<Room>(
       client.storiesRooms
           .where((r) => r.id != myRoom?.id)
-          .where((r) => (_activeByRoom[r.id]?.isNotEmpty) == true),
+          .where((r) => (_activeByRoom[r.id]?.isNotEmpty) == true)
+          .where(allowedAuthor),
       latestTs: (r) => latestStoryTs(_activeByRoom[r.id] ?? const []),
       tiebreak: (r) => r.id,
     );
 
-    // Категория 2 — онлайн, 3 — остальные люди по последнему сообщению
-    // в личке. Без ботов и дублей с вышестоящими.
-    final matrix = Matrix.of(context);
+    // Категория 2 — онлайн, 3 — остальные люди (и подключённые ИИ компании)
+    // по последнему сообщению в личке. Без дублей с вышестоящими.
     final shown = <String>{
       ?client.userID,
       // Главный чат Лизы закреплён в списке чатов, в ленте не дублируем.
       MatrixState.lizaMxid,
       for (final room in otherRooms) ?client.storyOwnerOf(room),
     };
+    final scopedCandidates = inCompanyScope
+        ? _dmCandidates.where(allowedContact).toList()
+        : _dmCandidates;
     final online = rankOnlineContacts(
-      _dmCandidates,
+      scopedCandidates,
       onlineSince: _tracker?.ordering() ?? const {},
       excludedUserIds: shown,
       isBot: (id) => _isBot(matrix, id),
@@ -782,16 +828,30 @@ class _StoriesBarState extends State<StoriesBar>
     final recentCutoff = DateTime.now()
         .subtract(frequentContactsWindow)
         .millisecondsSinceEpoch;
-    final recent = rankRecentDialogs(
+    final recentPeople = rankRecentDialogs(
       [
         ..._dmActivity.map((d) => _fresh(client, d)),
         // Новый диалог/сообщение, которых ещё нет в 10-минутном кэше.
-        ..._dmCandidates.where((d) => d.lastMessageTs >= recentCutoff),
-      ].where((d) => !_isBot(matrix, d.userId)),
+        ...scopedCandidates.where((d) => d.lastMessageTs >= recentCutoff),
+      ].where(
+        (d) =>
+            allowedContact(d) &&
+            !_isBot(matrix, d.userId) &&
+            !(allowedAgents?.contains(d.userId) ?? false),
+      ),
       excludedUserIds: {...shown, for (final c in online) c.userId},
     );
+    // В контексте компании добавляем подключённых ИИ-агентов (голосовое 13:15).
+    final companyAgents = inCompanyScope && allowedAgents != null
+        ? [
+            for (final d in scopedCandidates)
+              if (allowedAgents.contains(d.userId) &&
+                  !shown.contains(d.userId))
+                d,
+          ]
+        : const <DmActivity>[];
     bool isOnline(String userId) => _tracker?.isOnline(userId) ?? false;
-    final frequent = [...online, ...recent];
+    final frequent = [...online, ...recentPeople, ...companyAgents];
     _rememberShown(client, matrix, myRoom, otherRooms, frequent);
     _countReorders([
       for (final room in otherRooms) room.id,

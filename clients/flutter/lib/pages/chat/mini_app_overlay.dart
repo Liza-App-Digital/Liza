@@ -602,7 +602,7 @@ class _MiniAppPanelBodyState extends State<_MiniAppPanelBody> {
         ? await state.currentStartPath()
         : null;
     if (!mounted || _manager.activeApp != app) return;
-    _manager.detach(app.appId, startPath: startPath);
+    _manager.detach(app.appId, startPath: startPath, byUser: true);
   }
 
   GlobalKey _keyFor(MiniAppInstance app) {
@@ -825,7 +825,7 @@ class _MiniAppHeader extends StatelessWidget {
               height: 44,
               child: Row(
                 children: [
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 16),
                   Expanded(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,

@@ -45,7 +45,28 @@ int unreadBelowDivider(
   if (at == -1) return -1;
   return visibleEvents
       .take(at)
-      .where((e) => e.senderId != myUserId && !e.isState)
+      .where((e) => countsAsUnread(e, myUserId))
+      .length;
+}
+
+/// Непрочитанное — чужая строка-сообщение. Одна формула для отсечки, числа в
+/// строке списка чатов и датчика `unread_count`.
+bool countsAsUnread(Event event, String? myUserId) =>
+    event.senderId != myUserId && !event.isState;
+
+/// Число в строке списка чатов: видимые чужие сообщения новее [anchorId].
+/// [newestFirst] — все события ленты от новых к старым, включая скрытые
+/// (якорь-квитанция может стоять на реакции или правке). `-1` — якоря нет.
+int countUnreadAfter(
+  List<Event> newestFirst,
+  String anchorId,
+  String? myUserId,
+) {
+  final at = newestFirst.indexWhere((e) => e.eventId == anchorId);
+  if (at == -1) return -1;
+  return newestFirst
+      .take(at)
+      .where((e) => e.isVisibleInGui && countsAsUnread(e, myUserId))
       .length;
 }
 

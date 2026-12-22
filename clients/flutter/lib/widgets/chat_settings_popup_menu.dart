@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:badges/badges.dart' as b;
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
@@ -16,6 +17,7 @@ import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/update_policy.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
+import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/utils/owner_leave.dart';
 import 'package:liza/utils/leave_room.dart';
@@ -29,6 +31,7 @@ enum ChatPopupMenuActions {
   leave,
   deleteCompanyViaSupport,
   search,
+  encryption,
   block,
   unblock,
   historyImport,
@@ -233,6 +236,9 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
       case ChatPopupMenuActions.search:
         context.go('/rooms/${widget.room.id}/search');
         break;
+      case ChatPopupMenuActions.encryption:
+        context.go('/rooms/${widget.room.id}/encryption');
+        break;
       case ChatPopupMenuActions.historyImport:
         await HistoryImportDialog.open(context, widget.room);
         break;
@@ -256,6 +262,68 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
       ],
     ),
   );
+
+  PopupMenuItem<ChatPopupMenuActions> _encryptionMenuItem(
+    ThemeData theme,
+    L10n l10n,
+  ) {
+    final room = widget.room;
+    final shouldBeEncrypted = room.joinRules != JoinRules.public;
+    final warnUnencrypted = shouldBeEncrypted && !room.encrypted;
+    final iconColor = warnUnencrypted ? theme.colorScheme.error : null;
+    final healthFuture = room.encrypted
+        ? room.calcEncryptionHealthState()
+        : Future.value(EncryptionHealthState.allVerified);
+    return PopupMenuItem<ChatPopupMenuActions>(
+      key: const ValueKey('chat_settings_encryption'),
+      value: ChatPopupMenuActions.encryption,
+      child: FutureBuilder<EncryptionHealthState>(
+        future: healthFuture,
+        builder: (context, snapshot) {
+          final unverified =
+              snapshot.data == EncryptionHealthState.unverifiedDevices;
+          return Row(
+            children: [
+              b.Badge(
+                badgeAnimation: const b.BadgeAnimation.fade(),
+                showBadge: unverified,
+                badgeStyle: b.BadgeStyle(
+                  badgeColor: theme.colorScheme.error,
+                  elevation: 2,
+                  padding: const EdgeInsets.all(3),
+                ),
+                badgeContent: Text(
+                  '!',
+                  style: TextStyle(
+                    fontSize: 9,
+                    color: theme.colorScheme.onError,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                child: Icon(
+                  room.encrypted
+                      ? Icons.lock_outlined
+                      : Icons.no_encryption_outlined,
+                  color: iconColor,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Text(
+                  room.encrypted ? l10n.encrypted : l10n.encryptionNotEnabled,
+                  style: warnUnencrypted
+                      ? TextStyle(color: theme.colorScheme.error)
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const DeveloperMark(),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   List<PopupMenuEntry<ChatPopupMenuActions>> _menuItems(
     HistoryImportMenu? history,
@@ -309,6 +377,8 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
         const Icon(Icons.search_outlined),
         l10n.search,
       ),
+      if (Matrix.of(context).isCurrentUserDeveloper)
+        _encryptionMenuItem(theme, l10n),
       if (history?.canImport == true && !UpdatePolicyController.readOnly)
         const _HistoryImportMenuEntry(),
       // Только в DM с ЖИВЫМ ассистентом Лизой. Гейт по полному mxid, а не

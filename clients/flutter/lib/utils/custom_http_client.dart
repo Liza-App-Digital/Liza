@@ -9,6 +9,8 @@ import 'package:http/retry.dart' as retry;
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/isrg_x1.dart';
+import 'package:liza/utils/http_stack.dart';
+import 'package:liza/utils/native_http_transport.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/update_read_only_http_client.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
@@ -65,28 +67,7 @@ class CustomHttpClient {
     } else if (kIsWeb) {
       transport = http.Client();
     } else {
-      // macOS/iOS/Linux/Windows: голый http.Client() не задаёт ни
-      // connectionTimeout, ни idleTimeout → мёртвый keep-alive сокет (NAT
-      // протух, смена Wi-Fi↔LTE, idle > серверного keepalive_timeout 65s)
-      // ловится только ОС-таймаутом TCP (~75s). Всё это время `PUT /send`
-      // висит спиннером, прежде чем SDK ретраит. idleTimeout=15s закрывает
-      // idle-сокет в пуле раньше, чем он успеет протухнуть. cert=null:
-      // на Apple системная цепочка доверия, ISRG X1 добавлять не нужно.
-      final httpClient = customHttpClient(null);
-      if (PlatformInfos.isIOS || PlatformInfos.isMacOS) {
-        // Диагностика бага «под VPN отправка картинки падает
-        // tlsConnectionFailed» (2026-08-24): Dart/BoringSSL на Apple НЕ читает
-        // user-installed/корп CA из системного keychain, поэтому под VPN с
-        // TLS-перехватом хендшейк отвергается, хотя ОС этому CA доверяет.
-        // Логируем issuer отвергнутого сертификата — отличить MITM-CA
-        // (issuer ≠ публичный корень → корень в trust-store) от обрыва/MTU
-        // (сюда вообще не доходит → корень транспортный). `return false` —
-        // доверие НЕ меняется (дефолт и так отвергает), только снимаем
-        // показания. Спека:
-        // docs/superpowers/specs/2026-08-24-vpn-media-upload-tls-trust-diagnosis-design.md
-        httpClient.badCertificateCallback = _logBadCert;
-      }
-      transport = IOClient(httpClient);
+      transport = appleOrDesktopTransport();
     }
     // Порядок обёрток критичен. Счётчик прогресса (`UploadProgressHttpClient`)
     // ставим МЕЖДУ `RetryClient` и транспортом (`IOClient`), а не снаружи:
@@ -105,5 +86,41 @@ class CustomHttpClient {
     // Режим чтения обязательного обновления — снаружи всей цепочки: отказ
     // собирается локально, ретраи и сеть не нужны.
     return UpdateReadOnlyHttpClient(retry.RetryClient(routed, retries: 2));
+  }
+
+  /// Транспорт без обёрток для iOS/macOS/Linux/Windows. На iOS/macOS — по
+  /// [HttpStackState.current]: системный NSURLSession или Dart-стек.
+  /// Его же отдаёт `runWithClient` в `main.dart` всем `http.Client()`.
+  static http.Client appleOrDesktopTransport() {
+    if (HttpStackState.current == HttpStack.native) {
+      final native = createNativeHttpTransport();
+      if (native != null) return native;
+    }
+    return dartIoTransport();
+  }
+
+  static http.Client dartIoTransport() {
+    // macOS/iOS/Linux/Windows: голый http.Client() не задаёт ни
+    // connectionTimeout, ни idleTimeout → мёртвый keep-alive сокет (NAT
+    // протух, смена Wi-Fi↔LTE, idle > серверного keepalive_timeout 65s)
+    // ловится только ОС-таймаутом TCP (~75s). Всё это время `PUT /send`
+    // висит спиннером, прежде чем SDK ретраит. idleTimeout=15s закрывает
+    // idle-сокет в пуле раньше, чем он успеет протухнуть. cert=null:
+    // на Apple системная цепочка доверия, ISRG X1 добавлять не нужно.
+    final httpClient = customHttpClient(null);
+    if (PlatformInfos.isIOS || PlatformInfos.isMacOS) {
+      // Диагностика бага «под VPN отправка картинки падает
+      // tlsConnectionFailed» (2026-08-24): Dart/BoringSSL на Apple НЕ читает
+      // user-installed/корп CA из системного keychain, поэтому под VPN с
+      // TLS-перехватом хендшейк отвергается, хотя ОС этому CA доверяет.
+      // Логируем issuer отвергнутого сертификата — отличить MITM-CA
+      // (issuer ≠ публичный корень → корень в trust-store) от обрыва/MTU
+      // (сюда вообще не доходит → корень транспортный). `return false` —
+      // доверие НЕ меняется (дефолт и так отвергает), только снимаем
+      // показания. Спека:
+      // docs/superpowers/specs/2026-08-24-vpn-media-upload-tls-trust-diagnosis-design.md
+      httpClient.badCertificateCallback = _logBadCert;
+    }
+    return IOClient(httpClient);
   }
 }

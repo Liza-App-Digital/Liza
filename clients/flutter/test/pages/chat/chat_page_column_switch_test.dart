@@ -252,7 +252,7 @@ void main() {
       // AC:RL-discard-recording-guard/1
       await pumpApp(tester);
       final before = model!;
-      await tester.runAsync(() => before.startRecording(room));
+      await tester.runAsync(() => before.startRecording(room.client));
       await tester.pump();
       expect(before.isRecording, isTrue);
       expect(find.text('recording'), findsOneWidget);
@@ -290,7 +290,7 @@ void main() {
       // AC:RL-discard-recording-guard/2
       await pumpApp(tester);
       wakelock.pendingEnable = Completer();
-      final started = model!.startRecording(room);
+      final started = model!.startRecording(room.client);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
@@ -316,7 +316,7 @@ void main() {
       // AC:RL-discard-recording-guard/3
       await pumpApp(tester);
       recorder.pendingStart = Completer();
-      final started = model!.startRecording(room);
+      final started = model!.startRecording(room.client);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );

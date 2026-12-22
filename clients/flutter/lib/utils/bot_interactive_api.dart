@@ -128,13 +128,62 @@ class BotInteractiveApi {
     final data = await request('GET', '/liza/bots/foreign-private');
     final hidden = data['hidden'];
     if (hidden is! List) return const {};
-    return {for (final id in hidden) if (id is String) id};
+    return {
+      for (final id in hidden)
+        if (id is String) id,
+    };
+  }
+
+  /// Белый список агентов, доступных для добавления в чаты компании [spaceId]
+  /// (или личные чаты при `spaceId == null`) — №23–24.
+  Future<List<AvailableBot>> availableBots({String? spaceId}) async {
+    if (spaceId != null && !spaceId.startsWith('!')) {
+      throw ArgumentError('Invalid company id');
+    }
+    final data = await request(
+      'GET',
+      '/liza/bots/available',
+      query: {if (spaceId != null && spaceId.isNotEmpty) 'space_id': spaceId},
+    );
+    final raw = data['bots'];
+    if (raw is! List || (spaceId != null && data['space_id'] != spaceId)) {
+      throw const FormatException('Invalid agent directory');
+    }
+    return [
+      for (final item in raw)
+        if (item is Map<String, dynamic> && item['mxid'] is String)
+          AvailableBot.fromJson(item),
+    ];
   }
 
   void dispose() {
     _disposed = true;
     transport.close();
   }
+}
+
+class AvailableBot {
+  final String mxid;
+  final String name;
+  final bool isSystem;
+  final bool discoverable;
+  final bool connectedToSpace;
+
+  const AvailableBot({
+    required this.mxid,
+    required this.name,
+    this.isSystem = false,
+    this.discoverable = false,
+    this.connectedToSpace = false,
+  });
+
+  factory AvailableBot.fromJson(Map<String, dynamic> json) => AvailableBot(
+    mxid: json['mxid'] as String,
+    name: (json['name'] as String?) ?? (json['mxid'] as String),
+    isSystem: json['is_system'] == true,
+    discoverable: json['discoverable'] == true,
+    connectedToSpace: json['connected_to_space'] == true,
+  );
 }
 
 class RegisteredBot {

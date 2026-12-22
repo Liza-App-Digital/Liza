@@ -37,19 +37,23 @@ const _sashaRoute = '/client/v3/profile/%40user_f86a7e57%3Auser.liza.ru';
 /// резолв — ничего (как на живом сервере для неполного ника).
 class _StubHandleService extends UserHandleService {
   _StubHandleService()
-      : super(
-          baseUrl: 'auth.test',
-          accessTokenProvider: () => 'token',
-          serverNameProvider: () => 'example.invalid',
-          httpClient: MockClient((request) async {
-            fail('тест не должен ходить в auth-proxy: $request');
-          }),
-        );
+    : super(
+        baseUrl: 'auth.test',
+        accessTokenProvider: () => 'token',
+        serverNameProvider: () => 'example.invalid',
+        httpClient: MockClient((request) async {
+          fail('тест не должен ходить в auth-proxy: $request');
+        }),
+      );
 
   final _byMxid = <String, String>{};
 
   @override
-  Future<List<UserHandleMatch>> searchHandles(String query) async {
+  Future<List<UserHandleMatch>> searchHandles(
+    String query, {
+    String? companySpaceId,
+    bool excludeSpaceMembers = false,
+  }) async {
     final normalized = query.trim().toLowerCase().replaceFirst('@', '');
     if (normalized.length < UserHandleService.minSearchPrefix) return const [];
     if (!'alexxandrines'.startsWith(normalized)) return const [];
@@ -69,7 +73,11 @@ class _StubFederatedSearch extends FederatedUserSearchService {
   _StubFederatedSearch(super.client);
 
   @override
-  Future<List<FederatedUserEntry>> searchUsers(String query) async => const [];
+  Future<List<FederatedUserEntry>> searchUsers(
+    String query, {
+    String? spaceId,
+    bool excludeSpaceMembers = false,
+  }) async => const [];
 }
 
 class _TestMatrixState extends liza_matrix.MatrixState {
@@ -99,8 +107,10 @@ void main() {
   setUp(() async {
     client = await prepareTestClient(loggedIn: true);
     // Локальный directory про человека с другого инстанса не знает.
-    _api(client).api['POST']!['/client/v3/user_directory/search'] =
-        (_) => {'results': <Map<String, Object?>>[], 'limited': false};
+    _api(client).api['POST']!['/client/v3/user_directory/search'] = (_) => {
+      'results': <Map<String, Object?>>[],
+      'limited': false,
+    };
   });
 
   tearDown(() async {
@@ -108,52 +118,60 @@ void main() {
   });
 
   testWidgets(
-      // AC:RL-search-handle-profile-hydration/1
-      // AC:RL-search-handle-profile-hydration/7
-      // AC:RL-search-handle-profile-hydration/5
-      'ввод префикса ника без @ находит человека и показывает «Саша»',
-      (tester) async {
-    var profileCalls = 0;
-    _api(client).api['GET']![_sashaRoute] = (_) {
-      profileCalls++;
-      return {'displayname': 'Саша'};
-    };
-    final handles = _StubHandleService();
+    // AC:RL-search-handle-profile-hydration/1
+    // AC:RL-search-handle-profile-hydration/7
+    // AC:RL-search-handle-profile-hydration/5
+    'ввод префикса ника без @ находит человека и показывает «Саша»',
+    (tester) async {
+      var profileCalls = 0;
+      _api(client).api['GET']![_sashaRoute] = (_) {
+        profileCalls++;
+        return {'displayname': 'Саша'};
+      };
+      final handles = _StubHandleService();
 
-    await tester.runAsync(() async {
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('ru'),
-          localizationsDelegates: L10n.localizationsDelegates,
-          supportedLocales: L10n.supportedLocales,
-          home: Provider<liza_matrix.MatrixState>.value(
-            value: _TestMatrixState(client, handles),
-            child: const NewPrivateChat(),
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('ru'),
+            localizationsDelegates: L10n.localizationsDelegates,
+            supportedLocales: L10n.supportedLocales,
+            home: Provider<liza_matrix.MatrixState>.value(
+              value: _TestMatrixState(client, handles),
+              child: const NewPrivateChat(),
+            ),
           ),
-        ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+        await tester.enterText(find.byType(TextField), 'alexxandr');
+        // Дебаунс 500 мс + реальные await (FakeMatrixApi, БД) — ждём в реальной зоне.
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await tester.pump();
+        await tester.pump();
+      });
+
+      expect(find.text('Саша'), findsOneWidget);
+      expect(find.text('user_f86a7e57'), findsNothing);
+      expect(
+        find.text('@alexxandrines'),
+        findsOneWidget,
+        reason: 'подпись строки — ник (userIdentifier), заголовок — имя',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      await tester.pump();
-      await tester.enterText(find.byType(TextField), 'alexxandr');
-      // Дебаунс 500 мс + реальные await (FakeMatrixApi, БД) — ждём в реальной зоне.
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      await tester.pump();
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      await tester.pump();
-      await tester.pump();
-    });
+      expect(
+        profileCalls,
+        1,
+        reason: 'профиль запрошен один раз, в контроллере',
+      );
 
-    expect(find.text('Саша'), findsOneWidget);
-    expect(find.text('user_f86a7e57'), findsNothing);
-    expect(find.text('@alexxandrines'), findsOneWidget,
-        reason: 'подпись строки — ник (userIdentifier), заголовок — имя');
-    expect(profileCalls, 1, reason: 'профиль запрошен один раз, в контроллере');
-
-    // Повторная отрисовка уже опубликованного списка — без новых запросов.
-    await tester.runAsync(() async {
-      await tester.pump();
-      await tester.pump();
-    });
-    expect(profileCalls, 1);
-  });
+      // Повторная отрисовка уже опубликованного списка — без новых запросов.
+      await tester.runAsync(() async {
+        await tester.pump();
+        await tester.pump();
+      });
+      expect(profileCalls, 1);
+    },
+  );
 }

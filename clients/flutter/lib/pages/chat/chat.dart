@@ -243,6 +243,8 @@ class ChatController extends State<ChatPageWithRoom>
 
   void openCapsuleUploadWidget() {
     if (!mounted) return;
+    inputFocus.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() => showCapsuleUploadWidget = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !scrollController.hasClients) return;
@@ -1251,6 +1253,7 @@ class ChatController extends State<ChatPageWithRoom>
           readMarkerEventId,
           Matrix.of(context).client.userID,
         );
+        _recordUnreadCount(positioned.events);
         recordUnreadJump(
           markerFound: true,
           alignment: alignment,
@@ -1276,6 +1279,7 @@ class ChatController extends State<ChatPageWithRoom>
         return;
       }
       if (readMarkerEventId.isNotEmpty && readMarkerEventIndex == -1) {
+        _recordUnreadCount(timeline?.events ?? const []);
         recordUnreadJump(
           markerFound: false,
           alignment: null,
@@ -1507,12 +1511,30 @@ class ChatController extends State<ChatPageWithRoom>
 
   bool _roomOpenScheduled = false;
 
+  void _recordUnreadCount(List<Event> events) {
+    if (activeThreadId != null) return;
+    final anchor = _countAnchorOnOpen;
+    recordUnreadCount(
+      shown: _countShownOnOpen,
+      actual: anchor == null
+          ? -1
+          : countUnreadAfter(events, anchor, Matrix.of(context).client.userID),
+    );
+  }
+
   /// Непрочитанное на входе — до того, как открытие отправит квитанцию.
   int _unreadOnOpen = 0;
+
+  /// Что строка списка показывала на входе и от какой квитанции считать
+  /// (датчик `unread_count`): после открытия квитанция уйдёт вперёд.
+  int _countShownOnOpen = 0;
+  String? _countAnchorOnOpen;
 
   void _startRoomOpenJourney() {
     try {
       _unreadOnOpen = room.notificationCount;
+      _countShownOnOpen = UnreadDotState.of(room).shownForSensor;
+      _countAnchorOnOpen = room.unreadCountAnchor;
       _roomOpenJourney = RoomOpenJourney(
         fromPush: RoomOpenPushMark.take(roomId),
         roomId: roomId,
@@ -2990,6 +3012,8 @@ class ChatController extends State<ChatPageWithRoom>
       if (trimmed == '/avatar' || trimmed == '/capsule') {
         sendController.clear();
         onInputBarChanged('');
+        inputFocus.unfocus();
+        FocusManager.instance.primaryFocus?.unfocus();
         if (trimmed == '/avatar') {
           unawaited(showChatAvatarDialog(context, room));
         } else {

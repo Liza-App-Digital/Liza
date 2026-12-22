@@ -83,4 +83,25 @@ void main() {
       isFalse,
     );
   });
+
+  test('AC:RL-sync-stall-native-stack/5 — ошибки NSURLSession по коду', () {
+    Object ns(int code, [String text = 'Описание от системы']) => _NsError(
+      'NSErrorClientException: $text [domain=NSURLErrorDomain, code=$code]',
+    );
+    expect(netErrorClass(ns(-1001)), 'timeout');
+    expect(netErrorClass(ns(-1003)), 'dns');
+    expect(netErrorClass(ns(-1004, 'Не удалось подключиться')), 'refused');
+    expect(netErrorClass(ns(-1200)), 'tls');
+    expect(netErrorClass(ns(-1202)), 'tls');
+    expect(netErrorClass(ns(-1005)), 'closed');
+    expect(netErrorClass(ns(-1009)), 'closed');
+    expect(netErrorClass(ns(-999)), 'aborted');
+  });
+}
+
+class _NsError {
+  _NsError(this.text);
+  final String text;
+  @override
+  String toString() => text;
 }

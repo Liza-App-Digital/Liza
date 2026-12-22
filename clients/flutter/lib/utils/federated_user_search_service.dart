@@ -27,10 +27,21 @@ class FederatedUserEntry {
       );
 
   Profile toProfile() => Profile(
-        userId: userId,
-        displayName: displayName,
-        avatarUrl: avatarUrl == null ? null : Uri.tryParse(avatarUrl!),
-      );
+    userId: userId,
+    displayName: displayName,
+    avatarUrl: avatarUrl == null ? null : Uri.tryParse(avatarUrl!),
+  );
+}
+
+/// Ошибка получения состава root-space компании (fail-closed).
+class CompanyScopeFetchException implements Exception {
+  final int? statusCode;
+  final String message;
+
+  const CompanyScopeFetchException(this.message, {this.statusCode});
+
+  @override
+  String toString() => 'CompanyScopeFetchException($statusCode): $message';
 }
 
 /// Поиск людей по всем инстансам федерации через кастомный эндпоинт Synapse.
@@ -39,21 +50,114 @@ class FederatedUserSearchService {
 
   FederatedUserSearchService(this.client);
 
-  /// Федеративный поиск пользователей. Пустой список при любой ошибке —
-  /// не должен ронять экран поиска.
-  Future<List<FederatedUserEntry>> searchUsers(String query) async {
+  // Только подтверждённый сервером null означает личную комнату.
+  // Неизвестный маршрут старого Synapse не даёт разрешения на общий поиск.
+  Future<String?> resolveCompanyForRoom(String roomId) async {
+    final body = await _scope('room_company', {'room_id': roomId});
+    final id = body['space_id'];
+    if (body['room_id'] != roomId ||
+        !body.containsKey('space_id') ||
+        (id != null &&
+            (id is! String || !id.startsWith('!') || id.length < 2))) {
+      throw const CompanyScopeFetchException('Malformed room scope');
+    }
+    return id as String?;
+  }
+
+  Future<Set<String>> fetchCompanyMembers(String spaceId) async =>
+      (await fetchCompanyDirectory(spaceId)).members;
+
+  Future<({Set<String> members, Set<String> agents})> fetchCompanyDirectory(
+    String spaceId,
+  ) async {
+    final body = await _scope('company_members', {'space_id': spaceId});
+    Set<String> ids(String field) {
+      final values = body[field];
+      if (values is! List ||
+          values.any(
+            (id) => id is! String || !RegExp(r'^@[^:\s]+:\S+$').hasMatch(id),
+          )) {
+        throw const CompanyScopeFetchException('Malformed company directory');
+      }
+      return values.cast<String>().toSet();
+    }
+
+    final members = ids('members');
+    final agents = ids('agents');
+    if (body['space_id'] != spaceId ||
+        !members.contains(client.userID) ||
+        members.intersection(agents).isNotEmpty) {
+      throw const CompanyScopeFetchException('Invalid company membership');
+    }
+    return (members: members, agents: agents);
+  }
+
+  Future<Map<String, dynamic>> _scope(
+    String endpoint,
+    Map<String, String> params,
+  ) async {
     final homeserver = client.homeserver;
     final accessToken = client.accessToken;
-    if (homeserver == null || accessToken == null) return const [];
+    if (homeserver == null || accessToken == null || accessToken.isEmpty) {
+      throw const CompanyScopeFetchException('Missing Matrix session');
+    }
+    try {
+      final uri = homeserver
+          .resolve('/_synapse/client/user_search/v1/$endpoint')
+          .replace(queryParameters: params);
+      final response = await http
+          .get(uri, headers: {'Authorization': 'Bearer $accessToken'})
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) {
+        throw CompanyScopeFetchException(
+          '$endpoint status ${response.statusCode}',
+          statusCode: response.statusCode,
+        );
+      }
+      return jsonDecode(utf8.decode(response.bodyBytes))
+          as Map<String, dynamic>;
+    } on CompanyScopeFetchException {
+      rethrow;
+    } catch (e) {
+      throw CompanyScopeFetchException('Unable to verify $endpoint');
+    }
+  }
+
+  /// Федеративный поиск пользователей. При [spaceId] сервер ограничивает выдачу
+  /// составом root-space (или исключает его при [excludeSpaceMembers]).
+  Future<List<FederatedUserEntry>> searchUsers(
+    String query, {
+    String? spaceId,
+    bool excludeSpaceMembers = false,
+  }) async {
+    final homeserver = client.homeserver;
+    final accessToken = client.accessToken;
+    if (homeserver == null ||
+        accessToken == null ||
+        (spaceId != null && !spaceId.startsWith('!')) ||
+        (excludeSpaceMembers && spaceId == null)) {
+      return const [];
+    }
     try {
       final uri = homeserver
           .resolve('/_synapse/client/user_search/v1/search')
-          .replace(queryParameters: {'query': query});
-      final response = await http.get(
-        uri,
-        headers: {'Authorization': 'Bearer $accessToken'},
-      );
+          .replace(
+            queryParameters: {
+              'query': query,
+              if (spaceId != null && spaceId.isNotEmpty) 'space_id': spaceId,
+              if (excludeSpaceMembers) 'exclude_space_members': '1',
+            },
+          );
+      final response = await http
+          .get(uri, headers: {'Authorization': 'Bearer $accessToken'})
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode != 200) {
+        if (spaceId != null) {
+          throw CompanyScopeFetchException(
+            'Search failed',
+            statusCode: response.statusCode,
+          );
+        }
         Logs().w('[UserSearch] status ${response.statusCode}');
         return const [];
       }
@@ -62,7 +166,12 @@ class FederatedUserSearchService {
       return list
           .map((e) => FederatedUserEntry.fromJson(e as Map<String, dynamic>))
           .toList();
+    } on CompanyScopeFetchException {
+      rethrow;
     } catch (e, s) {
+      if (spaceId != null) {
+        throw const CompanyScopeFetchException('Unable to verify search');
+      }
       Logs().w('[UserSearch] searchUsers failed', e, s);
       return const [];
     }

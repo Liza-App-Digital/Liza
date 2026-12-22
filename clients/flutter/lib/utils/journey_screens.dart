@@ -149,6 +149,34 @@ void recordUnreadJump({
   } catch (_) {}
 }
 
+/// Датчик `unread_count`: число в строке списка на входе в чат против
+/// непрочитанных по ленте от той же квитанции. [shown] — как
+/// `UnreadDotState.shownForSensor` (100 — «99+», -1 — точка, 0 — пусто),
+/// [actual] — `countUnreadAfter`, -1 — квитанции нет в загруженной ленте.
+String unreadCountOutcome({required int shown, required int actual}) {
+  if (actual < 0) return 'no_anchor';
+  if (shown == -1) return 'dot_pending';
+  final real = actual > 99 ? 100 : actual;
+  if (shown == real) return 'match';
+  return shown < real ? 'mismatch_low' : 'mismatch_high';
+}
+
+void recordUnreadCount({required int shown, required int actual}) {
+  // Пусто и читать нечего, или точка ручной пометки без новых — сверять нечего.
+  if (shown <= 0 && actual <= 0) return;
+  try {
+    Journey.record(
+      'unread_count',
+      unreadCountOutcome(shown: shown, actual: actual),
+      {
+        'shown': ?(shown >= 0 ? shown : null),
+        'unread_rcpt': ?(actual >= 0 ? actual : null),
+        'dot': shown == -1,
+      },
+    );
+  } catch (_) {}
+}
+
 /// Попытка открыть mini App во вкладке: от старта загрузки (или «Повторить»)
 /// до ready/load_stop, ошибки, таймаута или закрытия.
 class MiniAppOpenJourney {

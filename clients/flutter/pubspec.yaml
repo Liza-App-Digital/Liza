@@ -4,7 +4,7 @@ publish_to: none
 # On version bump please also increase:
 # 1. The build number (for F-Droid)
 # 2. The version in /snap/snapcraft.yaml
-version: 2.4.1+3835
+version: 2.4.1+3836
 environment:
   # matrix ≥7.5 требует Dart 3.11 (Flutter 3.41) — нижняя граница не ниже SDK.
   sdk: ">=3.11.0 <4.0.0"
@@ -22,6 +22,7 @@ dependencies:
   connectivity_plus: ^6.1.0
   cross_file: ^0.3.5
   crypto: ^3.0.6
+  cupertino_http: ^3.3.0
   cupertino_icons: any
   desktop_drop: ^0.7.0
   # Окно mini App отдельным окном ОС (десктоп): у окна свой Flutter-движок.

@@ -17,7 +17,12 @@ import 'package:liza/widgets/matrix.dart';
 
 class NewGroup extends StatefulWidget {
   final CreateGroupType createGroupType;
-  const NewGroup({this.createGroupType = CreateGroupType.group, super.key});
+  final String? initialSpaceId;
+  const NewGroup({
+    this.createGroupType = CreateGroupType.group,
+    this.initialSpaceId,
+    super.key,
+  });
 
   @override
   NewGroupController createState() => NewGroupController();
@@ -58,6 +63,7 @@ class NewGroupController extends State<NewGroup> {
 
   /// Выбранное место; `null` — «Автоматически», поведение как до выбора.
   GroupPlace? place;
+  late String? _requestedSpaceId;
 
   /// Класс домашнего сервера для выбора места: `false` общий, `true`
   /// компания, `null` — сервер ещё не ответил (см. [shouldShowPlacePicker]).
@@ -104,6 +110,7 @@ class NewGroupController extends State<NewGroup> {
   @override
   void initState() {
     super.initState();
+    _requestedSpaceId = widget.initialSpaceId;
     if (createGroupType != CreateGroupType.group) return;
     final client = Matrix.of(context).client;
     final service = Matrix.of(context).singleSpaceService;
@@ -111,6 +118,7 @@ class NewGroupController extends State<NewGroup> {
       client.rooms,
       ownCompanyRootId: service.mainRootSpaceId,
     );
+    _applyInitialSpace();
     final pending = [
       for (final r in client.rooms)
         if (r.isSpace && r.membership == Membership.join && r.partial) r,
@@ -135,6 +143,18 @@ class NewGroupController extends State<NewGroup> {
     }
   }
 
+  void _applyInitialSpace() {
+    final targetId = _requestedSpaceId;
+    if (targetId == null || place != null) return;
+    for (final candidate in places) {
+      if (candidate.space.id == targetId) {
+        place = candidate;
+        publicGroup = groupCanBeFound = false;
+        return;
+      }
+    }
+  }
+
   /// GroupPlace сравнивается по id, поэтому выбор переживает пересчёт. Место
   /// выпало (стал известен корень своей компании, а права «Создание чатов»
   /// нет) — выбор сбрасывается: сервер всё равно отказал бы на PUT
@@ -145,6 +165,7 @@ class NewGroupController extends State<NewGroup> {
       ownCompanyRootId: Matrix.of(context).singleSpaceService.mainRootSpaceId,
     );
     if (place != null && !places.contains(place)) place = null;
+    _applyInitialSpace();
   }
 
   Future<void> _loadPlaces(List<Room> pending) async {
@@ -173,6 +194,7 @@ class NewGroupController extends State<NewGroup> {
   /// никаких `restricted`-правил к чужому пространству (LABA-2539): публичность
   /// при выбранном месте сбрасывается, а свитчи скрываются.
   void setPlace(GroupPlace? p) => setState(() {
+    _requestedSpaceId = p?.space.id;
     place = p;
     if (p != null) publicGroup = groupCanBeFound = false;
   });
@@ -238,7 +260,7 @@ class NewGroupController extends State<NewGroup> {
     await _openCreatedRoom(client, roomId, invite: true);
   }
 
-  Future<void> _createChannel() async {
+  Future<void> _createChannel(Room? parent) async {
     if (!mounted) return;
     final client = Matrix.of(context).client;
     final roomId = await client.createRoom(
@@ -253,6 +275,14 @@ class NewGroupController extends State<NewGroup> {
       name: nameController.text.trim(),
       powerLevelContentOverride: channelPowerLevelOverride(),
       initialState: [
+        if (parent != null)
+          sdk.StateEvent(
+            type: sdk.EventTypes.SpaceParent,
+            stateKey: parent.id,
+            content: {
+              'via': [client.userID!.domain!],
+            },
+          ),
         if (avatar != null)
           sdk.StateEvent(
             type: sdk.EventTypes.RoomAvatar,
@@ -276,6 +306,7 @@ class NewGroupController extends State<NewGroup> {
           ),
       ],
     );
+    if (parent != null) await linkCreatedRoomToSpace(parent, roomId);
     await _openCreatedRoom(client, roomId, invite: false);
   }
 
@@ -360,6 +391,35 @@ class NewGroupController extends State<NewGroup> {
         error = null;
       });
 
+      // Потеря прав на исходную компанию не должна молча менять место
+      // создания на «Автоматически». Явный выбор пользователя сохраняем.
+      final channel = createGroupType == CreateGroupType.channel;
+      final targetId = _requestedSpaceId;
+      final parent = targetId == null ? null : client.getRoomById(targetId);
+      if (targetId != null) {
+        await parent?.postLoad();
+        if (!mounted) return;
+        if (parent == null ||
+            !parent.isSpace ||
+            parent.membership != Membership.join ||
+            (!channel && place == null) ||
+            !canCreateChatInSpace(
+              parent,
+              ownCompanyRootId: Matrix.of(
+                context,
+              ).singleSpaceService.mainRootSpaceId,
+              kind: channel
+                  ? CompanyCreateKind.channel
+                  : CompanyCreateKind.chat,
+            )) {
+          setState(() {
+            loading = false;
+            error = L10n.of(context).noPermission;
+          });
+          return;
+        }
+      }
+
       final avatar = this.avatar;
       avatarUrl ??= avatar == null ? null : await client.uploadContent(avatar);
 
@@ -371,7 +431,7 @@ class NewGroupController extends State<NewGroup> {
         case CreateGroupType.space:
           await _createSpace();
         case CreateGroupType.channel:
-          await _createChannel();
+          await _createChannel(parent);
       }
     } catch (e, s) {
       sdk.Logs().d('Unable to create group', e, s);

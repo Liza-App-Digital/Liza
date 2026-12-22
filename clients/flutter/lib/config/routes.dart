@@ -393,8 +393,11 @@ abstract class AppRoutes {
             ),
             GoRoute(
               path: 'newgroup',
-              pageBuilder: (context, state) =>
-                  defaultPageBuilder(context, state, const NewGroup()),
+              pageBuilder: (context, state) => defaultPageBuilder(
+                context,
+                state,
+                NewGroup(initialSpaceId: state.uri.queryParameters['spaceId']),
+              ),
               redirect: loggedOutRedirect,
             ),
             GoRoute(
@@ -411,7 +414,10 @@ abstract class AppRoutes {
               pageBuilder: (context, state) => defaultPageBuilder(
                 context,
                 state,
-                const NewGroup(createGroupType: CreateGroupType.channel),
+                NewGroup(
+                  createGroupType: CreateGroupType.channel,
+                  initialSpaceId: state.uri.queryParameters['spaceId'],
+                ),
               ),
               redirect: (context, state) {
                 final loggedOut = loggedOutRedirect(context, state);

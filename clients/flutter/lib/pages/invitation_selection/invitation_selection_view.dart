@@ -4,6 +4,8 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/invitation_selection/invitation_selection.dart';
+import 'package:liza/utils/company_scope.dart';
+import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/layouts/max_width_body.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -23,12 +25,14 @@ class InvitationSelectionView extends StatelessWidget {
     final room = Matrix.of(
       context,
     ).client.getRoomById(controller.widget.roomId);
-    if (room == null || room.isDirectChat) {
+    if (room == null ||
+        room.membership != Membership.join ||
+        room.isDirectChat) {
       return Scaffold(
         appBar: AppBar(title: Text(L10n.of(context).oopsSomethingWentWrong)),
         body: Center(
           child: Text(
-            room == null
+            room == null || room.membership != Membership.join
                 ? L10n.of(context).youAreNoLongerParticipatingInThisChat
                 : L10n.of(context).noPermission,
           ),
@@ -37,12 +41,21 @@ class InvitationSelectionView extends StatelessWidget {
     }
 
     final groupName = room.name.isEmpty ? L10n.of(context).group : room.name;
+    final l10n = L10n.of(context);
+    final companyRoom = controller.companySpaceRoom;
+    final companyName = companyRoom?.getLocalizedDisplayname(
+      MatrixLocals(l10n),
+    );
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
         leading: const Center(child: BackButton()),
         titleSpacing: 0,
-        title: Text(L10n.of(context).inviteContact),
+        title: Text(
+          controller.inviteMode == CompanyInviteMode.toCompany
+              ? l10n.inviteToCompany
+              : l10n.inviteContact,
+        ),
       ),
       body: MaxWidthBody(
         innerPadding: const EdgeInsets.symmetric(vertical: 8),
@@ -51,6 +64,7 @@ class InvitationSelectionView extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.all(16.0),
               child: TextField(
+                controller: controller.controller,
                 textInputAction: TextInputAction.search,
                 decoration: InputDecoration(
                   filled: true,
@@ -63,8 +77,8 @@ class InvitationSelectionView extends StatelessWidget {
                     color: theme.colorScheme.onPrimaryContainer,
                     fontWeight: FontWeight.normal,
                   ),
-                  hintText: L10n.of(context).inviteContactToGroup(groupName),
-                  prefixIcon: controller.loading
+                  hintText: l10n.inviteContactToGroup(groupName),
+                  prefixIcon: controller.loading || controller.scopeLoading
                       ? const Padding(
                           padding: EdgeInsets.symmetric(
                             vertical: 10.0,
@@ -82,21 +96,93 @@ class InvitationSelectionView extends StatelessWidget {
                 onChanged: controller.searchUserWithCoolDown,
               ),
             ),
-            StreamBuilder<Object>(
-              stream: room.client.onRoomState.stream.where(
-                (update) => update.roomId == room.id,
+            if (controller.companySpaceId != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Chip(
+                    key: const ValueKey('invite_company_scope_chip'),
+                    visualDensity: VisualDensity.compact,
+                    avatar: const Icon(Icons.domain_outlined, size: 16),
+                    label: Text(
+                      companyName == null
+                          ? l10n.company
+                          : controller.inviteMode == CompanyInviteMode.toCompany
+                          ? l10n.companyScopeInviteHint(companyName)
+                          : l10n.companyScopeMembersHint(companyName),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
               ),
-              builder: (context, snapshot) {
-                final participants = room
-                    .getParticipants()
-                    .map((user) => user.id)
-                    .toSet();
-                return controller.foundProfiles.isNotEmpty
-                    ? Column(
+            if (controller.scopeError)
+              Padding(
+                padding: const EdgeInsets.all(24.0),
+                child: Column(
+                  key: const ValueKey('invite_company_scope_error'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.cloud_off_outlined,
+                      size: 36,
+                      color: theme.colorScheme.error,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      l10n.companyScopeLoadFailed,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      key: const ValueKey('invite_company_scope_retry'),
+                      onPressed: controller.reloadScope,
+                      icon: const Icon(Icons.refresh_outlined),
+                      label: Text(l10n.retryAction),
+                    ),
+                  ],
+                ),
+              )
+            else if (!controller.scopeLoading)
+              ValueListenableBuilder<int>(
+                valueListenable: Matrix.of(
+                  context,
+                ).userRoleService.rolesVersion,
+                builder: (context, _, _) => StreamBuilder<Object>(
+                  stream: room.client.onRoomState.stream.where(
+                    (update) => update.roomId == room.id,
+                  ),
+                  builder: (context, snapshot) {
+                    final memberships = {
+                      for (final user in room.getParticipants())
+                        user.id: user.membership,
+                    };
+                    if (controller.currentSearchTerm.isNotEmpty) {
+                      final results = controller.foundProfiles;
+                      if (results.isEmpty && !controller.loading) {
+                        return Padding(
+                          padding: const EdgeInsets.all(24.0),
+                          child: Text(
+                            companyName != null &&
+                                    controller.inviteMode ==
+                                        CompanyInviteMode.toCompanyChat
+                                ? l10n.companyScopeNoMatches(companyName)
+                                : l10n.noContactsToShow,
+                            key: const ValueKey('invite_search_empty'),
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.secondary,
+                            ),
+                          ),
+                        );
+                      }
+                      return Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: peopleAndBotsSections(
                           context,
-                          controller.foundProfiles,
+                          results,
                           buildBody: (profiles) => Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -104,58 +190,51 @@ class InvitationSelectionView extends StatelessWidget {
                                 _InviteContactListTile(
                                   key: ValueKey(profile.userId),
                                   profile: profile,
-                                  isMember: participants.contains(
-                                    profile.userId,
-                                  ),
-                                  onTap: () => controller.inviteAction(
-                                    context,
-                                    profile.userId,
-                                    searchResultLabel(
-                                      profile,
-                                      handles: Matrix.of(
-                                        context,
-                                      ).userHandleService,
-                                      unknown: L10n.of(context).user,
-                                    ).title,
-                                  ),
+                                  membership: memberships[profile.userId],
+                                  onTap: controller.inviting
+                                      ? null
+                                      : () => controller.inviteAction(
+                                          profile.userId,
+                                        ),
                                 ),
                             ],
                           ),
                         ),
-                      )
-                    : Builder(
-                        builder: (context) {
-                          final contacts = controller.getContacts(context);
-                          return ListView.builder(
-                            physics: const NeverScrollableScrollPhysics(),
-                            shrinkWrap: true,
-                            itemCount: contacts.length,
-                            itemBuilder: (BuildContext context, int i) {
-                              final contact = contacts[i];
-                              final name =
-                                  contact.displayName ??
-                                  contact.userId.localpart ??
-                                  L10n.of(context).user;
-                              return _InviteContactListTile(
-                                key: ValueKey(contact.userId),
-                                profile: Profile(
-                                  avatarUrl: contact.avatarUrl,
-                                  displayName: name,
-                                  userId: contact.userId,
-                                ),
-                                isMember: participants.contains(contact.userId),
-                                onTap: () => controller.inviteAction(
-                                  context,
-                                  contact.userId,
-                                  name,
-                                ),
-                              );
-                            },
-                          );
-                        },
                       );
-              },
-            ),
+                    }
+                    return Builder(
+                      builder: (context) {
+                        final contacts = controller.getContacts();
+                        return ListView.builder(
+                          physics: const NeverScrollableScrollPhysics(),
+                          shrinkWrap: true,
+                          itemCount: contacts.length,
+                          itemBuilder: (BuildContext context, int i) {
+                            final contact = contacts[i];
+                            final name =
+                                contact.displayName ??
+                                contact.userId.localpart ??
+                                l10n.user;
+                            return _InviteContactListTile(
+                              key: ValueKey(contact.userId),
+                              profile: Profile(
+                                avatarUrl: contact.avatarUrl,
+                                displayName: name,
+                                userId: contact.userId,
+                              ),
+                              membership: memberships[contact.userId],
+                              onTap: controller.inviting
+                                  ? null
+                                  : () =>
+                                        controller.inviteAction(contact.userId),
+                            );
+                          },
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
           ],
         ),
       ),
@@ -165,12 +244,12 @@ class InvitationSelectionView extends StatelessWidget {
 
 class _InviteContactListTile extends StatelessWidget {
   final Profile profile;
-  final bool isMember;
-  final void Function() onTap;
+  final Membership? membership;
+  final VoidCallback? onTap;
 
   const _InviteContactListTile({
     required this.profile,
-    required this.isMember,
+    required this.membership,
     required this.onTap,
     super.key,
   });
@@ -180,6 +259,12 @@ class _InviteContactListTile extends StatelessWidget {
     final theme = Theme.of(context);
     final l10n = L10n.of(context);
     final handles = Matrix.of(context).userHandleService;
+    final (action, icon) = switch (membership) {
+      Membership.join => (l10n.participant, Icons.check),
+      Membership.invite => (l10n.invited, Icons.schedule),
+      Membership.knock => (l10n.knocking, Icons.schedule),
+      _ => (l10n.invite, Icons.add),
+    };
     // Имя → @ник → localpart: находка по нику без подтянувшегося профиля
     // показывается ником, а не техническим user_<hex8> (LABA-2552).
     final label = searchResultLabel(
@@ -218,9 +303,9 @@ class _InviteContactListTile extends StatelessWidget {
         style: TextStyle(color: theme.colorScheme.secondary),
       ),
       trailing: TextButton.icon(
-        onPressed: isMember ? null : onTap,
-        label: Text(isMember ? l10n.participant : l10n.invite),
-        icon: Icon(isMember ? Icons.check : Icons.add),
+        onPressed: membership == null ? onTap : null,
+        label: Text(action),
+        icon: Icon(icon),
       ),
     );
   }

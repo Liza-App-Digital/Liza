@@ -245,7 +245,7 @@
       }
     }
   },
-  "noMoreChatsFound": "No more chats found...",
+  "noMoreChatsFound": "No chats",
   "@noMoreChatsFound": {},
   "noChatsFoundHere": "No chats found here yet. Start a new chat with someone by using the button below. ⤵️",
   "@noChatsFoundHere": {},
@@ -1624,6 +1624,10 @@
     "placeholders": {}
   },
   "chatListConnecting": "Connecting",
+  "chatListServerUnreachable": "Can't reach the server · try Wi‑Fi",
+  "@chatListServerUnreachable": {
+    "description": "Шапка списка чатов: sync не проходит дольше минуты на экране"
+  },
   "noConnectionToTheServer": "No connection to the server",
   "@noConnectionToTheServer": {
     "type": "String",
@@ -5560,9 +5564,21 @@
   "newRequestGreetingNoName": "What task shall we solve?",
   "@newRequestGreetingNoName": {"description": "Заголовок пустой правой панели, когда имени нет"},
   "newRequestSubtitle": "Describe what needs to be done.",
-  "@newRequestSubtitle": {"description": "Подзаголовок пустой правой панели. Без «скажите голосом»: микрофона в панели нет"},
+  "@newRequestSubtitle": {"description": "Подзаголовок пустой правой панели там, где записать голос нельзя (Linux)"},
   "newRequestHint": "For example: generate 5 blog post ideas",
   "@newRequestHint": {"description": "Подсказка в поле ввода пустой правой панели"},
+  "newRequestSubtitleVoice": "Type or say what needs to be done.",
+  "@newRequestSubtitleVoice": {"description": "Подзаголовок пустой правой панели, где есть микрофон (LABA-3257)"},
+  "newRequestDictate": "Hold and speak",
+  "@newRequestDictate": {"description": "Подсказка кнопки-микрофона в поле «Новый запрос»: удерживать и говорить, отпустить — запрос уйдёт (как голосовые в Telegram)"},
+  "newRequestHoldToRecord": "Hold the mic and speak. Release to send it to Liza.",
+  "@newRequestHoldToRecord": {"description": "Подсказка после короткого тапа по микрофону на экране «Новый запрос»: запись идёт, пока кнопку держат"},
+  "newRequestHoldHint": "‹ Slide left to cancel · up for hands-free",
+  "@newRequestHoldHint": {"description": "Подсказка во время записи с удержанием на экране «Новый запрос»: влево — отмена, вверх — запись без удержания"},
+  "newRequestTranscribing": "Turning speech into text…",
+  "@newRequestTranscribing": {"description": "Подсказка спиннера, пока запись на экране «Новый запрос» расшифровывается"},
+  "newRequestDictationEmpty": "Couldn't make out any speech. Try again a bit louder.",
+  "@newRequestDictationEmpty": {"description": "Расшифровка записи на экране «Новый запрос» пустая или звука нет"},
   "newRequestExample1": "Order laundry detergent for all types of fabric",
   "@newRequestExample1": {"description": "Пример запроса, который печатается и стирается в поле пустой правой панели. Без обращения к Лизе"},
   "newRequestExample2": "Buy a week of groceries for a family of 3",
@@ -6208,5 +6224,59 @@
   "capsuleNoticeExpandTooltip": "Show tasks",
   "@capsuleNoticeExpandTooltip": {},
   "capsuleNoticeCollapseTooltip": "Collapse",
-  "@capsuleNoticeCollapseTooltip": {}
+  "@capsuleNoticeCollapseTooltip": {},
+  "archiveChatAction": "Archive",
+  "@archiveChatAction": {},
+  "unarchiveChatAction": "Unarchive",
+  "@unarchiveChatAction": {},
+  "archivedChatsSection": "Archived chats",
+  "@archivedChatsSection": {},
+  "leftChatsSection": "Chats you left",
+  "@leftChatsSection": {},
+  "leftChatsLoading": "Loading chats you left…",
+  "@leftChatsLoading": {},
+  "leftChatsLoadFailed": "Could not load chats you left",
+  "@leftChatsLoadFailed": {},
+  "chatArchived": "Chat moved to archive",
+  "@chatArchived": {},
+  "botInviteLevelBlocked": "Couldn’t confirm the agent’s User role. No invitation was sent",
+  "botInviteLevelCheckFailed": "Invitation sent. Check the agent’s permissions in the chat",
+  "inviteScopeChanged": "Available contacts have changed. Select a contact again",
+  "searchInCompany": "Search in {company}",
+  "@searchInCompany": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeMembersHint": "Members and agents of {company}",
+  "@companyScopeMembersHint": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeInviteHint": "External contacts for {company}",
+  "@companyScopeInviteHint": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "companyScopeLoadFailed": "Could not load company members",
+  "companyScopeNoMatches": "No matches in {company}",
+  "@companyScopeNoMatches": {
+    "placeholders": {
+      "company": {
+        "type": "String"
+      }
+    }
+  },
+  "retryAction": "Retry",
+  "companyInvitationSent": "Company invitation sent",
+  "channelInvitationSent": "Channel invitation sent",
+  "inviteToCompany": "Invite to company"
 }

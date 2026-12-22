@@ -17,6 +17,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/utils/app_exit/app_exit_boot.dart';
+import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_report_outbox.dart';
 import 'package:liza/utils/push_journal.dart';
@@ -148,6 +149,7 @@ abstract final class Monitoring {
   }) {
     if (!_active) return;
     if (_isNetworkError(error)) return;
+    if (isTransientKeychainLock(error)) return;
     if (isWebIndexedDbLifecycleNoise(error, stack: stack)) return;
     _rememberThrowable(error);
     Sentry.captureException(
@@ -170,6 +172,7 @@ abstract final class Monitoring {
   static void captureSdkError(Object? error, StackTrace? stack, String title) {
     if (!_active || error == null) return;
     if (_isNetworkError(error)) return;
+    if (isTransientKeychainLock(error)) return;
     if (isWebIndexedDbLifecycleNoise(error, stack: stack)) return;
     // Таймаут /sync — симптом среды (заморозка процесса iOS, сеть, медленный
     // сервер), а не баг клиента: копим в агрегат вместо потока error-событий.
@@ -1483,12 +1486,22 @@ abstract final class Monitoring {
 
     if (_isNetworkError(throwable)) return null;
 
+    if (isTransientKeychainLock(throwable)) return null;
+
     if (_isFileCacheNoise(throwable, event)) return null;
 
     if (isWebIndexedDbLifecycleNoise(throwable, event: event)) return null;
 
     return event;
   }
+
+  /// Временная блокировка системного Keychain iOS/macOS (#2416): пока экран
+  /// заблокирован, экран повтора старта сам перепроверяет чтение по таймеру
+  /// (до `_maxKeychainLockedBoots`). Не шлём десятки/сотни fatal-событий в
+  /// GlitchTip с одного заблокированного устройства.
+  @visibleForTesting
+  static bool isTransientKeychainLock(Object throwable) =>
+      isKeychainLockedError(throwable);
 
   /// Web-артефакты IndexedDB при сворачивании/закрытии вкладки браузера
   /// (#2401, #2402, #2403): Chrome обрывает активные IDBTransaction и закрывает

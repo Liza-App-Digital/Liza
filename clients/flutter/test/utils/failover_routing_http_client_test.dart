@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
+import 'package:liza/utils/http_stack.dart';
 
 /// ledger:RL-host-failover-connect-only
 ///
@@ -211,38 +212,118 @@ void main() {
     expect(media.hosts, [_primary]);
   });
 
-  test('AC:RL-host-failover-connect-only/9 — боевая цепочка createHTTPClient и '
-      'настоящий сокет: основной не резолвится, заливка 1 МБ целиком приходит '
-      'на запасной, путь и порт прежние', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final received = <int>[];
-    String? path;
-    server.listen((request) async {
-      path = request.uri.path;
-      await request.forEach(received.addAll);
-      request.response
-        ..statusCode = 200
-        ..write('{}');
-      await request.response.close();
+  for (final stack in HttpStack.values) {
+    test('AC:RL-host-failover-connect-only/9 AC:RL-sync-stall-native-stack/10 '
+        '— боевая цепочка createHTTPClient (стек ${stack.name}) и настоящий '
+        'сокет: основной не резолвится, заливка 1 МБ целиком приходит на '
+        'запасной, путь и порт прежние', () async {
+      HttpStackState.notifier.value = stack;
+      addTearDown(HttpStackState.resetForTest);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final received = <int>[];
+      String? path;
+      server.listen((request) async {
+        path = request.uri.path;
+        await request.forEach(received.addAll);
+        request.response
+          ..statusCode = 200
+          ..write('{}');
+        await request.response.close();
+      });
+      EndpointSource.override = {'liza-failover.invalid': '127.0.0.1'};
+      final client = CustomHttpClient.createHTTPClient();
+      final payload = List<int>.generate(1024 * 1024, (i) => i % 251);
+      final response = await client.post(
+        Uri.http(
+          'liza-failover.invalid:${server.port}',
+          '/_matrix/media/v3/upload',
+        ),
+        headers: {'Content-Type': 'audio/ogg'},
+        body: payload,
+      );
+      expect(response.statusCode, 200);
+      expect(path, '/_matrix/media/v3/upload');
+      expect(received.length, payload.length);
+      expect(received, payload);
+      expect(FailoverState.onAlias('liza-failover.invalid'), isTrue);
+      client.close();
+      await server.close(force: true);
     });
-    EndpointSource.override = {'liza-failover.invalid': '127.0.0.1'};
-    final client = CustomHttpClient.createHTTPClient();
-    final payload = List<int>.generate(1024 * 1024, (i) => i % 251);
-    final response = await client.post(
-      Uri.http(
-        'liza-failover.invalid:${server.port}',
-        '/_matrix/media/v3/upload',
-      ),
-      headers: {'Content-Type': 'audio/ogg'},
-      body: payload,
+  }
+
+  /// Нативный стек (NSURLSession) читает тело до соединения. Повтор — только
+  /// по коду «соединения не было», тело второй попытки — без потерь и дублей.
+  http.ClientException nsError(int code) => http.ClientException(
+    'Нет соединения [domain=NSURLErrorDomain, code=$code]',
+    Uri.https(_primary, '/'),
+  );
+
+  http.StreamedRequest chunked(List<List<int>> chunks) {
+    final r = http.StreamedRequest(
+      'PUT',
+      Uri.https(_primary, '/_matrix/media/v3/upload'),
     );
-    expect(response.statusCode, 200);
-    expect(path, '/_matrix/media/v3/upload');
-    expect(received.length, payload.length);
-    expect(received, payload);
-    expect(FailoverState.onAlias('liza-failover.invalid'), isTrue);
-    client.close();
-    await server.close(force: true);
+    for (final c in chunks) {
+      r.sink.add(c);
+    }
+    unawaited(r.sink.close());
+    return r;
+  }
+
+  _Fake readsThenFails(int failCode, {int readChunks = 2}) {
+    late _Fake fake;
+    fake = _Fake((request, body) async {
+      if (request.url.host == _primary) {
+        await body.take(readChunks).drain<void>();
+        throw nsError(failCode);
+      }
+      fake.bodies.add(await utf8.decodeStream(body));
+      return _ok();
+    });
+    return fake;
+  }
+
+  test('AC:RL-sync-stall-native-stack/10 — NSURLSession прочитал часть тела '
+      'и не смог соединиться (-1003/-1004/-1200) → запасной адрес получает '
+      'тело целиком, без дублей', () async {
+    for (final code in [-1003, -1004, -1006, -1200]) {
+      FailoverState.resetForTest();
+      FailoverState.probePrimary = (_) async => false;
+      final fake = readsThenFails(code);
+      final client = FailoverRoutingHttpClient(fake, enabled: true);
+      final response = await client.send(
+        chunked([utf8.encode('aa'), utf8.encode('bb'), utf8.encode('cc')]),
+      );
+      expect(response.statusCode, 200, reason: 'code $code');
+      expect(fake.hosts, [_primary, _alias], reason: 'code $code');
+      expect(fake.bodies, ['aabbcc'], reason: 'code $code');
+    }
+  });
+
+  test('AC:RL-sync-stall-native-stack/10 — после чтения тела таймаут (-1001) '
+      'или обрыв (-1005) не повторяем: байты могли дойти', () async {
+    for (final code in [-1001, -1005]) {
+      FailoverState.resetForTest();
+      final fake = readsThenFails(code);
+      final client = FailoverRoutingHttpClient(fake, enabled: true);
+      await expectLater(
+        client.send(chunked([utf8.encode('aa'), utf8.encode('bb')])),
+        throwsA(isA<http.ClientException>()),
+      );
+      expect(fake.hosts, [_primary], reason: 'code $code');
+    }
+  });
+
+  test('AC:RL-sync-stall-native-stack/10 — прочитано больше лимита буфера '
+      '(2 МБ) → без повтора, большую заливку в памяти не держим', () async {
+    final big = List<int>.filled(1024 * 1024, 7);
+    final fake = readsThenFails(-1003, readChunks: 3);
+    final client = FailoverRoutingHttpClient(fake, enabled: true);
+    await expectLater(
+      client.send(chunked([big, big, big])),
+      throwsA(isA<http.ClientException>()),
+    );
+    expect(fake.hosts, [_primary]);
   });
 
   test('isConnectFailure: отмена/ответ сервера — не отказ соединения', () {

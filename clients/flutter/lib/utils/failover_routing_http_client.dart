@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/net_error_class.dart';
 
 /// Откуда брать запасной адрес хоста. Сейчас — статичная таблица
 /// [AppConfig.homeserverAliases]; LABA-3213 подменит источник подписанным
@@ -131,29 +132,56 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     final alias = _enabled ? EndpointSource.aliasFor(host) : null;
     if (alias == null || _isMediaGet(request)) return _inner.send(request);
 
-    var listened = false;
-    final source = request.finalize();
-    final body = StreamController<List<int>>(sync: true);
-    body.onListen = () {
-      listened = true;
-      body.addStream(source).whenComplete(body.close);
-    };
-
+    final body = _ReplayableBody(request.finalize());
     final viaAlias = FailoverState.onAlias(host);
     if (viaAlias) FailoverState.maybeProbePrimary(host);
     final first = viaAlias ? alias : host;
     try {
-      return await _inner.send(_copy(request, first, body.stream));
+      return await _inner.send(_copy(request, first, body.attempt()));
     } catch (e) {
-      if (listened || !isConnectFailure(e)) rethrow;
-      // Не ушло ни байта: пробуем другой адрес тем же телом.
+      if (!_safeToRetry(e, body)) {
+        body.dispose();
+        rethrow;
+      }
+      // Соединения не было: пробуем другой адрес тем же телом.
       if (viaAlias) {
         FailoverState.unstick(host);
       } else {
         FailoverState.stick(host);
       }
-      return _inner.send(_copy(request, viaAlias ? host : alias, body.stream));
+      try {
+        return await _inner.send(
+          _copy(request, viaAlias ? host : alias, body.attempt()),
+        );
+      } catch (_) {
+        body.dispose();
+        rethrow;
+      }
     }
+  }
+
+  /// Повтор безопасен, когда запрос заведомо не дошёл до сервера.
+  /// `IOClient` читает тело только после соединения, поэтому для Dart-стека
+  /// достаточно «тело не трогали». NSURLSession (нативный стек iOS/macOS)
+  /// вычитывает до 1 МБ тела ещё до соединения; ему верим по коду ошибки,
+  /// который гарантирует, что соединения не было, а прочитанное берём из
+  /// буфера [_ReplayableBody].
+  static bool _safeToRetry(Object e, _ReplayableBody body) {
+    if (!isConnectFailure(e)) return false;
+    if (!body.listened) return true;
+    return isNativeNoConnect(e) && body.replayable;
+  }
+
+  /// Коды NSURLError, при которых соединение с сервером не установлено:
+  /// хост не найден, DNS, отказ соединения, TLS-рукопожатие. `-1001`
+  /// (таймаут) и `-1005` (обрыв) сюда не входят: байты могли уйти.
+  static bool isNativeNoConnect(Object e) {
+    final code = nsUrlErrorCode(e);
+    if (code == null) return false;
+    return code == -1003 ||
+        code == -1004 ||
+        code == -1006 ||
+        (code <= -1200 && code >= -1206);
   }
 
   /// Отказ установить соединение: DNS, TCP, TLS-рукопожатие или
@@ -196,6 +224,99 @@ class FailoverRoutingHttpClient extends http.BaseClient {
 
   @override
   void close() => _inner.close();
+}
+
+/// Тело запроса, которое можно отдать второй попытке. Прочитанное первой
+/// попыткой копим, пока его не больше [replayLimit]: этого хватает на
+/// упреждающее чтение NSURLSession (1 МБ) и при этом не держит в памяти
+/// большую заливку целиком.
+class _ReplayableBody {
+  _ReplayableBody(this._source);
+
+  static const replayLimit = 2 * 1024 * 1024;
+
+  final Stream<List<int>> _source;
+  final List<List<int>> _read = [];
+  int _readBytes = 0;
+  bool _overflow = false;
+  bool _done = false;
+  bool listened = false;
+  StreamSubscription<List<int>>? _sub;
+  StreamController<List<int>>? _current;
+
+  bool get replayable => !_overflow;
+
+  Stream<List<int>> attempt() {
+    // Пока новая попытка не подписалась, источник держим: иначе куски уйдут
+    // в буфер нового контроллера и повторятся вслед за [_read].
+    _hold(true);
+    final replay = listened;
+    var paused = false;
+    late final StreamController<List<int>> c;
+    c = StreamController<List<int>>(
+      sync: true,
+      onListen: () {
+        listened = true;
+        if (replay) _read.forEach(c.add);
+        if (_done) {
+          c.close();
+        } else if (_sub == null) {
+          _sub = _source.listen(
+            _onData,
+            onError: (Object e, StackTrace st) => _current?.addError(e, st),
+            onDone: () {
+              _done = true;
+              _current?.close();
+            },
+          );
+        } else {
+          _hold(false);
+        }
+      },
+      onPause: () {
+        paused = true;
+        _sub?.pause();
+      },
+      onResume: () {
+        paused = false;
+        _sub?.resume();
+      },
+      // Упавшая попытка отменяет подписку раньше, чем мы решим про повтор:
+      // источник не закрываем, а держим; закрывает [dispose].
+      // Отмена может прийти и после старта следующей попытки — тогда
+      // источник уже её, не трогаем.
+      onCancel: () {
+        if (identical(_current, c)) _hold(true);
+        if (paused) _sub?.resume();
+      },
+    );
+    _current = c;
+    return c.stream;
+  }
+
+  bool _held = false;
+
+  void _hold(bool hold) {
+    final sub = _sub;
+    if (sub == null || hold == _held) return;
+    _held = hold;
+    hold ? sub.pause() : sub.resume();
+  }
+
+  void dispose() => _sub?.cancel();
+
+  void _onData(List<int> chunk) {
+    if (!_overflow) {
+      _readBytes += chunk.length;
+      if (_readBytes > replayLimit) {
+        _overflow = true;
+        _read.clear();
+      } else {
+        _read.add(chunk);
+      }
+    }
+    _current?.add(chunk);
+  }
 }
 
 /// Запрос с готовым потоком тела (как `_ProxyRequest` прогресса заливки).

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
@@ -86,6 +87,39 @@ void main() {
           StateError('Unexpected null'),
           isWeb: true,
         ),
+        isFalse,
+      );
+    });
+  });
+
+  group('Monitoring.isTransientKeychainLock', () {
+    test('фильтрует KeychainLocked и errSecInteractionNotAllowed (-25308) (#2416)', () {
+      expect(
+        Monitoring.isTransientKeychainLock(
+          PlatformException(
+            code: 'KeychainLocked',
+            message: 'Keychain returned null for existing database password.',
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        Monitoring.isTransientKeychainLock(
+          PlatformException(
+            code: 'Unexpected security result code',
+            message: 'Code: -25308',
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        Monitoring.isTransientKeychainLock(
+          PlatformException(code: 'other', message: 'real failure'),
+        ),
+        isFalse,
+      );
+      expect(
+        Monitoring.isTransientKeychainLock(StateError('real error')),
         isFalse,
       );
     });

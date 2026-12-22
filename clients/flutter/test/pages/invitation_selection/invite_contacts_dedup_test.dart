@@ -4,6 +4,8 @@
 // «Пригласить контакт» при пустом поиске: одна строка на собеседника, сколько бы
 // личных комнат с ним ни было (каждый «Новый запрос» к Лизе — отдельный DM).
 // РЕАЛЬНЫЙ InvitationSelection на реальных Room; каталог ролей подменён.
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -31,6 +33,22 @@ void main() {
     client = await prepareTestClient(loggedIn: true);
     direct.clear();
     FrequentContactsCache.instance.reset();
+    final original = BotInteractiveApi.transportFactory;
+    addTearDown(() => BotInteractiveApi.transportFactory = original);
+    BotInteractiveApi.transportFactory = () => MockClient((request) async {
+      if (request.url.path == '/liza/bots/foreign-private') {
+        return http.Response('{"hidden":[]}', 200);
+      }
+      return http.Response(
+        jsonEncode({
+          'bots': [
+            for (final id in [lizaMxid, _botAi, '@bot:bots.liza.ru'])
+              {'mxid': id},
+          ],
+        }),
+        200,
+      );
+    });
   });
 
   tearDown(() async {
@@ -91,19 +109,15 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final roles = StubRoleService(client, serverAi: {lizaMxid, _botAi});
-    await tester.runAsync(() async {
-      await roles.fetchRoles([lizaMxid, _botAi]);
-      await tester.pumpWidget(
-        wrapWithMatrix(
-          SearchTestMatrixState(client, roles),
-          const InvitationSelection(roomId: _roomId),
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-      for (var i = 0; i < 3; i++) {
-        await tester.pump();
-      }
-    });
+    await roles.fetchRoles([lizaMxid, _botAi]);
+    await tester.pumpWidget(
+      wrapWithMatrix(
+        SearchTestMatrixState(client, roles),
+        const InvitationSelection(roomId: _roomId),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump();
   }
 
   double y(WidgetTester tester, String text) => topOfText(tester, text);
@@ -255,16 +269,17 @@ void main() {
     (tester) async {
       final original = BotInteractiveApi.transportFactory;
       addTearDown(() => BotInteractiveApi.transportFactory = original);
-      BotInteractiveApi.transportFactory = () => MockClient(
-        (request) async {
-          expect(request.url.path, '/liza/bots/foreign-private');
-          return http.Response(
-            '{"hidden":["@foreign:bots.liza.ru"]}',
-            200,
-            headers: {'content-type': 'application/json'},
-          );
-        },
-      );
+      BotInteractiveApi.transportFactory = () => MockClient((request) async {
+        if (request.url.path == '/liza/bots/available') {
+          return http.Response('{"bots":[{"mxid":"@own:bots.liza.ru"}]}', 200);
+        }
+        expect(request.url.path, '/liza/bots/foreign-private');
+        return http.Response(
+          '{"hidden":["@foreign:bots.liza.ru"]}',
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
       addDm('!foreign:example.com', '@foreign:bots.liza.ru', 'Чужой бот');
       addDm('!own:example.com', '@own:bots.liza.ru', 'Свой бот');
       addDm('!human:example.com', '@yana:example.com', 'Яна');

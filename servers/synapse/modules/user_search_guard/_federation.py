@@ -5,6 +5,7 @@ import logging
 from synapse.util.async_helpers import yieldable_gather_results
 
 from ._company import POLICY_PATH, CompanyPolicy, parse_policy_payload
+from ._scope import unavailable
 from ._search import belongs_to_domain
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,21 @@ class FederatedUserSearchClient:
 
     def __init__(self, hs) -> None:
         self._fed_http = hs.get_federation_http_client()
+
+    async def company_scope(self, destination, room_id=None, requester=None):
+        args = {"scope": "root"}
+        if room_id is not None:
+            args = {"scope": "room", "room_id": room_id, "searcher": requester}
+        try:
+            payload = await self._fed_http.get_json(
+                destination=destination, path=POLICY_PATH, args=args, timeout=_FED_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            raise unavailable() from exc
+        if (not isinstance(payload, dict) or "space_id" not in payload
+                or payload.get("room_id") != room_id):
+            raise unavailable()
+        return payload["space_id"]
 
     async def search(
         self, query: str, domains: list[str], searcher: str | None = None,

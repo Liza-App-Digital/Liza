@@ -76,6 +76,13 @@ abstract final class Journey {
       'ambiguous',
     },
     'unread_badge': {'ok', 'icon_mismatch', 'platform_limit'},
+    'unread_count': {
+      'match',
+      'mismatch_low',
+      'mismatch_high',
+      'dot_pending',
+      'no_anchor',
+    },
     'read_receipt': {
       'confirmed',
       'confirmed_resent',
@@ -112,6 +119,7 @@ abstract final class Journey {
     'story_receipt': {'ok', 'retried', 'failed'},
     'stories_feed_ux': {'reorder_burst', 'resurrected'},
     'census': {'ok'},
+    'sync_stall': {'recovered', 'unresolved', 'abandoned_unknown'},
   };
 
   /// Типы без `abandoned_unknown`: открытая запись при смерти процесса стала
@@ -139,6 +147,7 @@ abstract final class Journey {
     'stories_room_fail': 20,
     'story_receipt': 50,
     'stories_feed_ux': 4,
+    'sync_stall': 50,
   };
 
   static final _counts = <String, int>{};

@@ -53,10 +53,16 @@ class _SearchUsersHorizontalListState extends State<SearchUsersHorizontalList> {
     final profiles = widget.profiles;
     final handles = Matrix.of(context).userHandleService;
     final unknown = L10n.of(context).user;
+    final tileHeight = SearchCarouselItem.userTileHeight(
+      MediaQuery.textScalerOf(context),
+    );
     return AnimatedContainer(
+      // При изменении масштаба текст растёт сразу. Не анимируем его из
+      // прежней, уже недостаточной высоты.
+      key: ValueKey(tileHeight),
       clipBehavior: Clip.hardEdge,
       decoration: const BoxDecoration(),
-      height: profiles.isEmpty ? 0 : 106,
+      height: profiles.isEmpty ? 0 : tileHeight,
       duration: LizaThemes.animationDuration,
       curve: LizaThemes.animationCurve,
       child: HorizontalMouseWheel(

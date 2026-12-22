@@ -51,6 +51,8 @@ void main() {
         'demoAuthChannelEmail',
         // «GIF» — название формата, в русском интерфейсе пишется так же.
         'gifBadge',
+        // Плейсхолдер-ссылка Яндекс.Диска — URL, переводить нечего.
+        'capsuleWidgetLinkPlaceholder',
       };
       final offenders = <String>[];
 

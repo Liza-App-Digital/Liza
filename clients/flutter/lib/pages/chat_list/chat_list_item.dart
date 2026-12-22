@@ -60,6 +60,28 @@ Event? previewEventFrom(List<Event> events) {
   return null;
 }
 
+/// Количество непрочитанных комнат внутри пространства (компании).
+///
+/// Единая формула с бейджем пространства в левой панели (`navigation_rail.dart` +
+/// `UnreadRoomsBadge`): учитываются только дочерние комнаты с
+/// `countsTowardAppBadge` (скрытые сторис и прочитанные чаты исключены).
+int spaceUnreadCount(Room space) {
+  final childIds = space.spaceChildren
+      .map((c) => c.roomId)
+      .whereType<String>()
+      .toSet();
+  if (childIds.isEmpty) return 0;
+  return space.client.rooms
+      .where((r) => childIds.contains(r.id) && r.countsTowardAppBadge)
+      .length;
+}
+
+/// Подпись счётчика непрочитанных на строке компании (`1…99`, `99+`, `null` при 0).
+String? formatSpaceUnreadCount(int count) {
+  if (count <= 0) return null;
+  return count > 99 ? '99+' : '$count';
+}
+
 class ChatListItem extends StatelessWidget {
   final Room room;
   final Room? space;
@@ -119,8 +141,10 @@ class ChatListItem extends StatelessWidget {
     ]);
     final ownMessage = lastEvent?.senderId == room.client.userID;
     // Жирность и отступ — по тому же индикатору, что пилюля (LABA-3009).
+    final isJoinedSpace = room.isSpace && room.membership == Membership.join;
+    final spaceUnread = isJoinedSpace ? spaceUnreadCount(room) : 0;
     final dot = UnreadDotState.of(room);
-    final unread = dot.shown;
+    final unread = isJoinedSpace ? spaceUnread > 0 : dot.shown;
     final directChatMatrixId = room.directChatMatrixID;
     final isDirectChat = directChatMatrixId != null;
     // Вычисляем один раз: используется и для условия тапа (баг №4 - Android
@@ -553,7 +577,10 @@ class ChatListItem extends StatelessWidget {
                 // после обнуления bot_mxid — нажатие открыло бы устаревший mini App).
                 if (isDirectChat && !isDeletedBot) _miniAppOpenPill(context),
                 const SizedBox(width: 8),
-                UnreadBubble(room: room, surface: surface),
+                if (isJoinedSpace)
+                  _SpaceUnreadBadge(roomId: room.id, count: spaceUnread)
+                else
+                  UnreadBubble(room: room, surface: surface),
               ],
             ),
             onTap: onTap,
@@ -646,4 +673,40 @@ class ChatListItem extends StatelessWidget {
         appType: launch.appType,
         appStartPath: launch.appStartPath,
       );
+}
+
+class _SpaceUnreadBadge extends StatelessWidget {
+  final String roomId;
+  final int count;
+
+  const _SpaceUnreadBadge({required this.roomId, required this.count});
+
+  @override
+  Widget build(BuildContext context) {
+    final label = formatSpaceUnreadCount(count);
+    if (label == null) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return Container(
+      key: ValueKey('space_unread_badge_$roomId'),
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.primary,
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Center(
+        widthFactor: 1,
+        heightFactor: 1,
+        child: Text(
+          label,
+          style: TextStyle(
+            color: theme.colorScheme.onPrimary,
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+          ),
+          textAlign: TextAlign.center,
+        ),
+      ),
+    );
+  }
 }

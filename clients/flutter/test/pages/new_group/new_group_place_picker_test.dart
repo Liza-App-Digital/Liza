@@ -182,6 +182,7 @@ void main() {
   Future<void> pumpNewGroup(
     WidgetTester tester, [
     CreateGroupType type = CreateGroupType.group,
+    String? initialSpaceId,
   ]) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -195,7 +196,10 @@ void main() {
         supportedLocales: L10n.supportedLocales,
         home: Provider<MatrixState>.value(
           value: _TestMatrixState(client, SingleSpaceService(client), store),
-          child: NewGroup(createGroupType: type),
+          child: NewGroup(
+            createGroupType: type,
+            initialSpaceId: initialSpaceId,
+          ),
         ),
       ),
     );
@@ -379,6 +383,42 @@ void main() {
 
   // AC:RL-new-group-place-picker/3 — ∀ выбранное место ∈ {компания,
   // подпространство}.
+  // AC:RL-new-group-place-picker/16
+  for (final type in [CreateGroupType.group, CreateGroupType.channel]) {
+    testWidgets('меню компании сохраняет место создания — $type', (
+      tester,
+    ) async {
+      addSpace(_companyA, 'Альфа');
+      addSpace(_companyB, 'Бета');
+      api.api['PUT']![childPut(_companyB)] = (_) => {'event_id': '\$child'};
+      await pumpNewGroup(tester, type, _companyB);
+      await submit(tester, 'Отдел');
+      final parents = initialState(
+        createRoomBody(),
+      ).where((e) => e['type'] == 'm.space.parent');
+      expect(parents.single['state_key'], _companyB);
+      expect(FakeMatrixApi.calledEndpoints, contains(childPut(_companyB)));
+      await teardownScreen(tester);
+    });
+
+    testWidgets(
+      'нет права на выбранную компанию — нет создания в другой — $type',
+      (tester) async {
+        addSpace(_companyA, 'Альфа');
+        addSpace(_companyB, 'Бета', myLevel: 0);
+        await pumpNewGroup(tester, type, _companyB);
+        await submit(tester, 'Отдел');
+        expect(
+          FakeMatrixApi.calledEndpoints.keys.where(
+            (key) => key.endsWith('/createRoom'),
+          ),
+          isEmpty,
+        );
+        await teardownScreen(tester);
+      },
+    );
+  }
+
   for (final (label, placeId) in const [
     ('Бета', _companyB),
     ('Бета › Отдел Беты', _subB),

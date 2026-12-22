@@ -108,3 +108,39 @@ def trusted_remote_searcher(raw: str, origin: str) -> Optional[str]:
     if not raw.startswith("@") or not origin or domain_of(raw) != origin:
         return None
     return raw
+
+
+def can_access_space_directory(
+    requester_id: Optional[str],
+    space_members: Collection[str],
+) -> bool:
+    """Доступ к справочнику компании: ищущий обязан состоять (join) в root-space."""
+    return bool(requester_id) and requester_id in space_members
+
+
+def filter_users_by_space(
+    users: Iterable[dict],
+    space_members: Collection[str],
+    *,
+    exclude_members: bool = False,
+) -> list[dict]:
+    """Отфильтровать выдачу поиска по составу root-space компании.
+
+    exclude_members=False (по умолчанию): оставить только участников компании
+    (поиск внутри компании и приглашение в чаты компании).
+    exclude_members=True: убрать текущих участников компании (сценарий
+    приглашения внешних контактов в саму компанию).
+    """
+    members = set(space_members)
+    result: list[dict] = []
+    for item in users:
+        uid = item.get("user_id")
+        if not uid:
+            continue
+        in_space = uid in members
+        if exclude_members:
+            if not in_space:
+                result.append(item)
+        elif in_space:
+            result.append(item)
+    return result

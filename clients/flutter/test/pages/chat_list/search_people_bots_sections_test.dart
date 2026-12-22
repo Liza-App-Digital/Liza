@@ -33,6 +33,7 @@ import 'package:liza/pages/chat_list/search_carousel_item.dart';
 import 'package:liza/pages/chat_list/search_title.dart';
 import 'package:liza/pages/chat_list/search_users_horizontal_list.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
+import 'package:liza/utils/role_view.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 import 'package:liza/widgets/search_people_bots_sections.dart';
 
@@ -42,6 +43,15 @@ import '../../utils/test_client.dart';
 const _anna = '@anna:example.com';
 const _cup = '@cup_bot:liza.cyber-agro.ru';
 const _liza = '@liza:bots.liza.ru';
+
+class _DeveloperRoles extends StubRoleService {
+  _DeveloperRoles(super.client);
+
+  @override
+  RoleView? getRole(String userId) => userId == _anna
+      ? const RoleView(code: 'developer', label: 'Разработчик')
+      : null;
+}
 
 void main() {
   late Client client;
@@ -92,6 +102,40 @@ void main() {
         of: find.byKey(ValueKey(userId)),
         matching: find.byType(SearchUsersHorizontalList),
       );
+
+  testWidgets('метка роли не обрезает вторую строку имени в поиске компании',
+      (tester) async {
+    // AC:RL-search-people-vs-bots-sections/7
+    final matrix = SearchTestMatrixState(client, _DeveloperRoles(client));
+    const name = 'Анна Орлова';
+    for (final scale in [1.0, 1.5]) {
+      await tester.pumpWidget(
+        wrapWithMatrix(
+          matrix,
+          Builder(
+            builder: (context) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(scale),
+              ),
+              child: Scaffold(
+                body: SearchUsersHorizontalList(
+                  profiles: [Profile(userId: _anna, displayName: name)],
+                  onItemTap: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Р'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(
+        tester.getBottomLeft(find.text(name)).dy,
+        lessThanOrEqualTo(tester.getBottomLeft(carouselOf(_anna)).dy),
+      );
+    }
+  });
 
   testWidgets(
       // AC:RL-search-people-vs-bots-sections/1

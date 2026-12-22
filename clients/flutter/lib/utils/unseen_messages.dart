@@ -5,6 +5,8 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/confirmed_read_state.dart';
+import 'package:liza/utils/read_marker_logic.dart';
+import 'package:liza/utils/unread_count_fetch.dart';
 
 /// Проекция покрытия preview. UNKNOWN сохраняет прежний SDK fallback, но не
 /// становится доказательством прочтения для ACK или мониторинга.
@@ -46,6 +48,13 @@ extension UnseenMessages on Room {
 
   bool get hasUnseenMessages =>
       unseenWithOverlay(ConfirmedReadState.forClient(client));
+
+  /// Своя квитанция, от которой сервер досчитывает число в строке списка.
+  String? get unreadCountAnchor {
+    final id = receiptState.global.latestOwnReceipt?.eventId;
+    if (id != null && id.isNotEmpty) return id;
+    return fullyRead.isEmpty ? null : fullyRead;
+  }
 
   bool unseenWithOverlay(ConfirmedReadState? localRead) {
     if (localRead?.covers(this) == true) return false;
@@ -148,6 +157,63 @@ abstract final class UnseenOrderCache {
     final entry = state.request;
     if (entry == null || !entry.current || !entry.settled) return null;
     return entry.unseen;
+  }
+
+  /// Число непрочитанных по локальной ленте. `known` — чтение для текущей
+  /// квитанции и последнего события завершилось; `count == null` при `known` —
+  /// квитанции в локальной ленте нет, нужен дочёт с сервера. До завершения
+  /// отдаётся прошлое число: новое сообщение не мигает точкой.
+  static ({bool known, int? count}) countFor(Room room) {
+    final scope = _clients[room.client];
+    if (scope == null || !scope.active || scope.user != room.client.userID) {
+      return (known: false, count: null);
+    }
+    final state = scope.rooms[room.id];
+    if (state == null || !identical(state.room, room)) {
+      return (known: false, count: null);
+    }
+    final entry = state.request;
+    final known =
+        entry != null && entry.current && entry.settled && !entry.expired;
+    return (known: known, count: state.count);
+  }
+
+  /// Самая новая своя квитанция, лежащая в локальной ленте.
+  static String? _anchor(List<String> ids, _OrderInput input) {
+    final receipts = <String>{?input.private, ?input.public, ?input.legacy};
+    if (receipts.isEmpty && input.fully.isNotEmpty) receipts.add(input.fully);
+    String? best;
+    var bestIdx = -1;
+    for (final receipt in receipts) {
+      final i = ids.indexOf(receipt);
+      if (i >= 0 && (bestIdx < 0 || i < bestIdx)) {
+        best = receipt;
+        bestIdx = i;
+      }
+    }
+    return best;
+  }
+
+  /// `limited`-sync стирает ленту комнаты целиком (SDK `deleteTimelineForRoom`),
+  /// поэтому квитанция в локальной ленте означает непрерывную ленту от неё до
+  /// конца — счёт точный. Нет квитанции — `null`, не догадка.
+  static Future<({List<String> ids, int? count})> _load(
+    Room room,
+    _OrderInput input,
+  ) async {
+    final database = room.client.database;
+    final ids = await database.getEventIdList(room);
+    int? count;
+    final anchor = _anchor(ids, input);
+    if (anchor != null && _coverage(ids, input) == true) {
+      final events = await database.getEventList(
+        room,
+        limit: ids.indexOf(anchor) + 1,
+      );
+      final n = countUnreadAfter(events, anchor, room.client.userID);
+      if (n >= 0) count = n;
+    }
+    return (ids: ids, count: count);
   }
 
   @visibleForTesting
@@ -305,7 +371,7 @@ abstract final class UnseenOrderCache {
     });
     try {
       final database = request.scope.client.database;
-      List<String>? ids;
+      ({List<String> ids, int? count})? loaded;
       if (request.countZero) {
         // Внешние callers (AppBadge/onSync/openChat) тоже могут оказаться до
         // commit. Сам снимок читается под внешним SDK transaction lock, чтобы
@@ -314,14 +380,15 @@ abstract final class UnseenOrderCache {
           if (!request.current || request.expired) return;
           await _reserveReadStart();
           if (!request.current || request.expired) return;
-          ids = await database.getEventIdList(request.state.room);
+          loaded = await _load(request.state.room, request.input);
         });
       } else {
-        ids = await database.getEventIdList(request.state.room);
+        loaded = await _load(request.state.room, request.input);
       }
-      if (ids == null) return;
+      if (loaded == null) return;
       if (request.current && !request.expired) {
-        request.unseen = _coverage(ids!, request.input);
+        request.unseen = _coverage(loaded!.ids, request.input);
+        request.state.count = loaded!.count;
         request.settled = true;
         _publish(request.state);
       }
@@ -364,8 +431,9 @@ abstract final class UnseenOrderCache {
 
   static void _publish(_RoomOrder state) {
     final unseen = state.room.hasUnseenMessages;
-    if (state.published != unseen) {
+    if (state.published != unseen || state.publishedCount != state.count) {
       state.published = unseen;
+      state.publishedCount = state.count;
       ConfirmedReadState.forClient(state.room.client).invalidateProjection();
     }
   }
@@ -386,6 +454,7 @@ abstract final class UnseenOrderCache {
   static void detach(Client client) {
     final scope = _clients[client];
     if (scope != null) _retire(scope);
+    UnreadCountFetch.detach(client);
   }
 
   @visibleForTesting
@@ -421,6 +490,10 @@ class _RoomOrder {
   bool published;
   int notifications;
   int highlights;
+
+  /// Последнее посчитанное по локальной ленте число непрочитанных.
+  int? count;
+  int? publishedCount;
   _RoomOrder(this.room)
     : published = room.hasUnseenMessages,
       notifications = room.notificationCount,

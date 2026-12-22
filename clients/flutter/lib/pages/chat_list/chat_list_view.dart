@@ -18,13 +18,12 @@ class ChatListView extends StatelessWidget {
       canPop: !controller.isSearchMode && controller.activeSpaceId == null,
       onPopInvokedWithResult: (pop, _) {
         if (pop) return;
-        if (controller.activeSpaceId != null) {
-          controller.clearActiveSpace();
-          return;
-        }
         if (controller.isSearchMode) {
           controller.cancelSearch();
           return;
+        }
+        if (controller.activeSpaceId != null) {
+          controller.leaveSpaceView();
         }
       },
       child: Row(

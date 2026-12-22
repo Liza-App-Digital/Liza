@@ -15,6 +15,12 @@ import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat_list/chat_list_view.dart';
+import 'package:liza/pages/chat_list/space_view.dart';
+import 'package:liza/utils/bot_interactive_api.dart';
+import 'package:liza/utils/company_invite_gate.dart';
+import 'package:liza/utils/company_scope.dart';
+import 'package:liza/utils/create_subspace.dart';
+import 'package:liza/utils/personal_archive.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/miniapp_room.dart';
@@ -212,18 +218,328 @@ class ChatListController extends State<ChatList>
 
   String? _activeSpaceId;
   String? get activeSpaceId => _activeSpaceId;
+  bool get canRequestLiza =>
+      _activeSpaceId == null ||
+      (activeSpaceAgents?.contains(MatrixState.lizaMxid) ?? false);
 
-  void setActiveSpace(String spaceId) async {
-    await Matrix.of(context).client.getRoomById(spaceId)!.postLoad();
+  Set<String>? activeSpaceMembers;
+  Set<String>? activeSpaceAgents;
+  List<AvailableBot> activeSpaceAvailableBots = const [];
+  bool activeSpaceScopeError = false;
+  int _spaceLoadEpoch = 0;
 
-    setState(() {
-      _activeSpaceId = spaceId;
-    });
+  Room? get activeSpaceRoom {
+    final id = _activeSpaceId;
+    if (id == null) return null;
+    return Matrix.of(context).client.getRoomById(id);
   }
 
-  void clearActiveSpace() => setState(() {
-    _activeSpaceId = null;
-  });
+  Set<String> get activeSpaceSubtreeIds {
+    final space = activeSpaceRoom;
+    if (space == null) return const {};
+    return collectSpaceSubtreeRoomIds(space, Matrix.of(context).client);
+  }
+
+  String? _companyRootId;
+  bool get inSubspace =>
+      _companyRootId != null && _companyRootId != _activeSpaceId;
+
+  void leaveSpaceView() {
+    if (inSubspace &&
+        Matrix.of(context).client.getRoomById(_companyRootId!) != null) {
+      setActiveSpace(_companyRootId!);
+    } else {
+      clearActiveSpace();
+    }
+  }
+
+  int _searchEpoch = 0;
+  StreamSubscription<Object>? _roomUpdates;
+  Timer? _scopeRefresh;
+  Timer? _scopeDebounce;
+  // Иерархия загружается после состава компании. До последней страницы
+  // отсутствие локальных комнат ещё не означает, что список пуст.
+  AsyncSnapshot<List<SpaceRoomsChunk$2>> publicChildren =
+      const AsyncSnapshot.waiting();
+
+  void _invalidateSearch() {
+    _coolDown?.cancel();
+    _searchEpoch++;
+    userSearchResult = null;
+    userSearchSections = null;
+    roomSearchResult = null;
+    companySearchResult = const [];
+    handleSearchResult = null;
+    isSearching = false;
+  }
+
+  void _clearScope() {
+    _invalidateSearch();
+    _companyRootId = null;
+    activeSpaceMembers = null;
+    activeSpaceAgents = null;
+    activeSpaceAvailableBots = const [];
+    publicChildren = const AsyncSnapshot.waiting();
+    activeSpaceScopeError = false;
+  }
+
+  void _stopWatchingSpace() {
+    _spaceLoadEpoch++;
+    _roomUpdates?.cancel();
+    _scopeDebounce?.cancel();
+    _scopeRefresh?.cancel();
+  }
+
+  void setActiveSpace(String spaceId) {
+    final client = Matrix.of(context).client;
+    final space = client.getRoomById(spaceId);
+    if (space == null) return;
+    _stopWatchingSpace();
+    setState(() {
+      _clearScope();
+      _activeSpaceId = spaceId;
+      activeFilter = normalizeFilterForScope(
+        current: activeFilter,
+        showCompanies: false,
+        showChannels: ownIsDeveloper(client),
+      );
+    });
+    _roomUpdates = client.onRoomState.stream.listen((update) {
+      if (!mounted || _activeSpaceId != spaceId) return;
+      final type = update.state.type;
+      if (type == EventTypes.RoomMember &&
+              (update.roomId == _companyRootId || update.roomId == spaceId) ||
+          type == EventTypes.SpaceChild ||
+          type == EventTypes.SpaceParent) {
+        _spaceLoadEpoch++;
+        setState(_clearScope);
+        _scopeDebounce?.cancel();
+        _scopeDebounce = Timer(
+          const Duration(milliseconds: 200),
+          reloadActiveSpaceScope,
+        );
+      }
+    });
+    // Отзыв доступа к агенту не порождает Matrix-события.
+    _scopeRefresh = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted && _activeSpaceId == spaceId) {
+        unawaited(
+          _loadActiveSpaceScope(spaceId, ++_spaceLoadEpoch, refresh: true),
+        );
+      }
+    });
+    unawaited(_loadActiveSpaceScope(spaceId, _spaceLoadEpoch));
+  }
+
+  Future<void> reloadActiveSpaceScope() async {
+    final id = _activeSpaceId;
+    if (id == null) return;
+    setState(_clearScope);
+    await _loadActiveSpaceScope(id, ++_spaceLoadEpoch);
+  }
+
+  Future<void> _loadActiveSpaceScope(
+    String spaceId,
+    int epoch, {
+    bool refresh = false,
+  }) async {
+    final matrix = Matrix.of(context);
+    final client = matrix.client;
+    final service = matrix.federatedUserSearchService;
+    bool stale() =>
+        !mounted || _spaceLoadEpoch != epoch || matrix.client != client;
+
+    try {
+      final space = client.getRoomById(spaceId);
+      if (space == null) throw StateError('Unknown space');
+      if (!refresh) await space.postLoad();
+      if (stale()) return;
+      final root = await service.resolveCompanyForRoom(spaceId);
+      if (stale()) return;
+      if (root == null) {
+        // Личное пространство показывает только свою иерархию.
+        setState(() {
+          _clearScope();
+          activeSpaceMembers = const {};
+          activeSpaceAgents = const {};
+        });
+      } else {
+        final directory = await service.fetchCompanyDirectory(root);
+        if (stale()) return;
+        var bots = const <AvailableBot>[];
+        if (directory.agents.isNotEmpty) {
+          final api = BotInteractiveApi(client);
+          try {
+            bots = (await api.availableBots(
+              spaceId: root,
+            )).where((bot) => directory.agents.contains(bot.mxid)).toList();
+          } finally {
+            api.dispose();
+          }
+        }
+        if (stale()) return;
+        final agents = bots.map((bot) => bot.mxid).toSet();
+        final changed =
+            _companyRootId != root ||
+            !setEquals(activeSpaceMembers, directory.members) ||
+            !setEquals(activeSpaceAgents, agents);
+        setState(() {
+          if (changed) _invalidateSearch();
+          _companyRootId = root;
+          activeSpaceScopeError = false;
+          activeSpaceMembers = directory.members;
+          activeSpaceAvailableBots = bots;
+          activeSpaceAgents = agents;
+        });
+        if (changed) {
+          final roleTargets = <String>{
+            for (final r in client.rooms)
+              if (r.isDirectChat &&
+                  directory.members.contains(r.directChatMatrixID))
+                r.directChatMatrixID!,
+            ...agents,
+          };
+          if (roleTargets.isNotEmpty) {
+            unawaited(matrix.userRoleService.fetchRoles(roleTargets));
+          }
+          if (isSearchMode && shouldRunGlobalSearch(searchController.text)) {
+            _search();
+          }
+        }
+      }
+      unawaited(_loadPublicChildren(space, epoch));
+    } catch (e, s) {
+      if (stale()) return;
+      Logs().w('[ChatList] Company scope unavailable', e, s);
+      setState(() {
+        _clearScope();
+        activeSpaceScopeError = true;
+      });
+    }
+  }
+
+  Future<void> _loadPublicChildren(Room space, int epoch) async {
+    final seen = <String>{};
+    final rooms = <SpaceRoomsChunk$2>[];
+    String? next;
+    try {
+      do {
+        final page = await space.client.getSpaceHierarchy(
+          space.id,
+          maxDepth: 1,
+          from: next,
+        );
+        if (!mounted || epoch != _spaceLoadEpoch) return;
+        rooms.addAll(page.rooms);
+        next = page.nextBatch;
+      } while (next != null && seen.add(next));
+      final visible = publicSpaceChildren(space, rooms);
+      setState(() {
+        publicChildren = AsyncSnapshot.withData(ConnectionState.done, visible);
+      });
+    } catch (e, s) {
+      if (!mounted || epoch != _spaceLoadEpoch) return;
+      Logs().w('[ChatList] Unable to refresh public space children', e, s);
+      // Сбой фонового обновления не должен стирать уже загруженные чаты.
+      if (publicChildren.hasData) return;
+      setState(() {
+        publicChildren = AsyncSnapshot.withError(ConnectionState.done, e, s);
+      });
+    }
+  }
+
+  void clearActiveSpace() {
+    _stopWatchingSpace();
+    setState(() {
+      _activeSpaceId = null;
+      _clearScope();
+    });
+    if (isSearchMode && shouldRunGlobalSearch(searchController.text)) _search();
+  }
+
+  Future<void> onCompanyAction(SpaceActions action) async {
+    final spaceId = _activeSpaceId;
+    if (spaceId == null) return;
+    final client = Matrix.of(context).client;
+    final space = client.getRoomById(spaceId);
+    if (space == null) return;
+
+    switch (action) {
+      case SpaceActions.details:
+        await space.postLoad();
+        if (mounted) context.push('/rooms/$spaceId/details/info');
+        return;
+      case SpaceActions.newSubspace:
+        final name = await showAddRoomNameDialog(context, AddRoomType.subspace);
+        if (name == null || !mounted) return;
+        final companyInstance = Matrix.of(
+          context,
+        ).singleSpaceService.isCompanyInstance;
+        await showFutureLoadingDialog(
+          context: context,
+          future: () async {
+            await space.postLoad();
+            await createSubspace(
+              parent: space,
+              name: name,
+              companyInstance: isOwnCompanySpace(
+                space,
+                companyInstance: companyInstance,
+              ),
+            );
+          },
+        );
+        return;
+      case SpaceActions.settings:
+        await space.postLoad();
+        if (mounted) context.push('/rooms/$spaceId/details');
+        return;
+      case SpaceActions.invite:
+        final root = _companyRootId;
+        if (root == null) {
+          await reloadActiveSpaceScope();
+          if (!mounted || spaceId != _activeSpaceId || _companyRootId == null) {
+            return;
+          }
+        }
+        final target = client.getRoomById(_companyRootId!);
+        if (target == null) return;
+        await target.postLoad();
+        if (!mounted || _companyRootId != target.id) return;
+        if (!ensureCanInviteToSpace(context, target)) return;
+        context.push('/rooms/${target.id}/invite');
+        return;
+      case SpaceActions.members:
+        await space.postLoad();
+        if (mounted) context.push('/rooms/$spaceId/details/members');
+        return;
+      case SpaceActions.deleteCompanyViaSupport:
+        await requestCompanyDeletion(context, space);
+        return;
+      case SpaceActions.leave:
+        final ownerOutcome = await handleSoleOwnerLeave(context, space);
+        if (!mounted) return;
+        if (ownerOutcome == OwnerLeaveOutcome.left) clearActiveSpace();
+        if (ownerOutcome != OwnerLeaveOutcome.notHandled) return;
+        final leaveKind = leaveActionKindFor(context, space);
+        final leaveLabel = leaveActionLabel(L10n.of(context), leaveKind);
+        final confirmed = await showOkCancelAlertDialog(
+          context: context,
+          title: leaveLabel,
+          message: leaveActionMessage(L10n.of(context), leaveKind),
+          okLabel: leaveLabel,
+          cancelLabel: L10n.of(context).cancel,
+          isDestructive: true,
+        );
+        if (!mounted || confirmed != OkCancelResult.ok) return;
+        final success = await showFutureLoadingDialog(
+          context: context,
+          future: () => space.leave(),
+        );
+        if (!mounted || success.error != null) return;
+        clearActiveSpace();
+    }
+  }
 
   void onChatTap(Room room) async {
     // В двухпанельном режиме тап по другому чату сразу пересобирает правую
@@ -267,29 +583,57 @@ class ChatListController extends State<ChatList>
     context.go('/rooms/${room.id}');
   }
 
-  List<Room> get filteredRooms {
+  List<Room> get filteredRooms => roomsForFilter(activeFilter);
+
+  List<Room> roomsForFilter(ActiveFilter selected) {
     final matrix = Matrix.of(context);
-    // Поиск — по всем своим чатам, независимо от выбранного чипа (как в TG);
+    final spaceId = _activeSpaceId;
+    final subtreeIds = spaceId == null
+        ? const <String>{}
+        : activeSpaceSubtreeIds;
+    final companyMembers = activeSpaceMembers;
+    // Поиск — по всем чатам текущего контекста, независимо от выбранного чипа;
     // сам activeFilter не сбрасываем — после выхода из поиска чип прежний.
-    // Чип «Каналы» виден только developer: при потере роли выбранный чип
-    // исчезает из ряда, а список не должен остаться пустым.
-    final filter =
-        isSearchMode ||
-            (activeFilter == ActiveFilter.channels &&
-                !ownIsDeveloper(matrix.client))
+    final filter = isSearchMode
         ? ActiveFilter.allChats
-        : activeFilter;
+        : normalizeFilterForScope(
+            current: selected,
+            showCompanies: spaceId == null,
+            showChannels: ownIsDeveloper(matrix.client),
+          );
     final rooms = matrix.client.rooms
         .where((r) => !r.isHiddenChat)
+        // Личный архив: в поиске чат находится, в списке — нет (как в TG).
+        .where((r) => isSearchMode || !isPersonallyArchived(r))
         .where(
           (r) =>
               roomVisibleForRole(r, isDeveloper: ownIsDeveloper(matrix.client)),
         )
-        // В поиске своя компания находится по имени, как и раньше.
+        .where((r) {
+          if (spaceId == null) return true;
+          return roomBelongsToCompany(
+            room: r,
+            spaceId: spaceId,
+            subtreeRoomIds: subtreeIds,
+            companyMemberIds: companyMembers,
+            companyAgentIds: activeSpaceAgents,
+            lizaMxid: MatrixState.lizaMxid,
+            isBotOrAi: matrix.isBotOrAiUser,
+          );
+        })
+        // В поиске в общем хабе своя компания находится по имени, как и раньше.
         .where(
           (r) =>
-              (isSearchMode && r.isSpace) ||
-              roomMatchesFilter(r, filter, isBotOrAi: matrix.isBotOrAiUser),
+              (r.isSpace &&
+                  (isSearchMode ||
+                      spaceId != null && filter == ActiveFilter.allChats)) ||
+              roomMatchesFilter(
+                r,
+                filter,
+                isBotOrAi: (id) =>
+                    matrix.isBotOrAiUser(id) ||
+                    (activeSpaceAgents?.contains(id) ?? false),
+              ),
         )
         .toList();
     // Pin @liza assistant chat to top without disturbing SDK sort order.
@@ -353,6 +697,7 @@ class ChatListController extends State<ChatList>
   final FocusNode searchFocusNode = FocusNode();
 
   void _search() async {
+    final epoch = ++_searchEpoch;
     // Запрос стёрт до пробелов — снимаем прежнюю выдачу, в сеть не ходим.
     if (!shouldRunGlobalSearch(searchController.text)) {
       setState(() {
@@ -377,152 +722,172 @@ class ChatListController extends State<ChatList>
     SearchUserDirectoryResponse? userSearchResult;
     QueryPublicRoomsResponse? roomSearchResult;
     final searchQuery = searchController.text.trim();
-    // Поиск компаний не зависит от queryPublicRooms/searchUserDirectory —
-    // запускаем параллельно и применяем результат отдельным setState, как
-    // только он готов, а не ждём его в общей цепочке ниже. Раньше companies
-    // дожидались ПОСЛЕ queryPublicRooms/searchUserDirectory в одном try, из-за
-    // чего медленная/подвисшая федерация блокировала показ уже готовых
-    // результатов остальных разделов поиска.
-    matrix.singleSpaceService.fetchCompanies(searchQuery).then((
-      companyResults,
-    ) {
-      if (!mounted || !isSearchMode) return;
-      setState(() {
-        companySearchResult = companyResults;
-      });
-    });
-    // Резолв ника канала — независимый источник результатов. Ставим
-    // параллельно queryPublicRooms/searchUserDirectory и применяем отдельным
-    // setState, как только готов. В общей цепочке ниже он бы блокировал
-    // остальные разделы поиска при подвисшем auth-proxy — тот же урок, что с
-    // fetchCompanies выше.
-    setState(() => handleSearchResult = null);
-    if (validateChannelHandle(searchQuery) == null) {
-      AuthProxyService()
-          .resolveChannelHandle(normalizeChannelHandle(searchQuery))
-          .then((resolved) {
-            if (!mounted || !isSearchMode) return;
-            // Пока резолв шёл, пользователь мог дописать символы — не показываем
-            // результат для устаревшего запроса.
-            if (searchController.text.trim() != searchQuery) return;
-            setState(() => handleSearchResult = resolved);
-          })
-          .catchError((Object e, StackTrace s) {
-            Logs().v('Резолв ника канала не удался', e, s);
-          });
-    }
-    // Комнаты и люди ищутся независимо: раньше searchUserDirectory стоял в
-    // одном try ПОСЛЕ queryPublicRooms, и упавший/зависший поиск комнат
-    // вообще не давал дойти до поиска людей.
-    try {
-      roomSearchResult = await client.queryPublicRooms(
-        server: searchServer,
-        filter: PublicRoomQueryFilter(genericSearchTerm: searchQuery),
-        limit: 20,
-      );
+    final scopedSpaceId = _companyRootId;
+    bool current() =>
+        mounted &&
+        isSearchMode &&
+        _searchEpoch == epoch &&
+        matrix.client == client &&
+        searchController.text.trim() == searchQuery;
 
-      if (searchQuery.isValidMatrixIdStrict() &&
-          searchQuery.sigil == '#' &&
-          roomSearchResult.chunk.any(
-                (room) => room.canonicalAlias == searchQuery,
-              ) ==
-              false) {
-        final response = await client.getRoomIdByAlias(searchQuery);
-        final roomId = response.roomId;
-        if (roomId != null) {
-          roomSearchResult.chunk.add(
-            PublishedRoomsChunk(
-              name: searchQuery,
-              guestCanJoin: false,
-              numJoinedMembers: 0,
-              roomId: roomId,
-              worldReadable: false,
-              canonicalAlias: searchQuery,
-            ),
-          );
+    // Внутри компании (fail-closed) не делаем глобального поиска по чужим
+    // компаниям и публичным комнатам; при сбое загрузки состава компании
+    // выдачу людей оставляем пустой до повтора.
+    if (_activeSpaceId != null &&
+        (scopedSpaceId == null || activeSpaceScopeError)) {
+      setState(() {
+        this.roomSearchResult = null;
+        this.userSearchResult = null;
+        userSearchSections = const PeopleAndBots();
+        companySearchResult = const [];
+        handleSearchResult = null;
+        isSearching = false;
+      });
+      return;
+    }
+
+    if (scopedSpaceId == null) {
+      matrix.singleSpaceService.fetchCompanies(searchQuery).then((
+        companyResults,
+      ) {
+        if (!current()) return;
+        setState(() {
+          companySearchResult = companyResults;
+        });
+      });
+      setState(() => handleSearchResult = null);
+      if (validateChannelHandle(searchQuery) == null) {
+        AuthProxyService()
+            .resolveChannelHandle(normalizeChannelHandle(searchQuery))
+            .then((resolved) {
+              if (!current()) return;
+              if (searchController.text.trim() != searchQuery) return;
+              setState(() => handleSearchResult = resolved);
+            })
+            .catchError((Object e, StackTrace s) {
+              Logs().v('Резолв ника канала не удался', e, s);
+            });
+      }
+      try {
+        roomSearchResult = await client.queryPublicRooms(
+          server: searchServer,
+          filter: PublicRoomQueryFilter(genericSearchTerm: searchQuery),
+          limit: 20,
+        );
+
+        if (searchQuery.isValidMatrixIdStrict() &&
+            searchQuery.sigil == '#' &&
+            roomSearchResult.chunk.any(
+                  (room) => room.canonicalAlias == searchQuery,
+                ) ==
+                false) {
+          final response = await client.getRoomIdByAlias(searchQuery);
+          final roomId = response.roomId;
+          if (roomId != null) {
+            roomSearchResult.chunk.add(
+              PublishedRoomsChunk(
+                name: searchQuery,
+                guestCanJoin: false,
+                numJoinedMembers: 0,
+                roomId: roomId,
+                worldReadable: false,
+                canonicalAlias: searchQuery,
+              ),
+            );
+          }
+        }
+      } catch (e, s) {
+        if (!current()) return;
+        Logs().w('Room search has crashed', e, s);
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
         }
       }
-    } catch (e, s) {
-      Logs().w('Room search has crashed', e, s);
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
-      }
+    } else {
+      companySearchResult = const [];
+      handleSearchResult = null;
     }
-    // Поиск по @-нику стартует ДО await'ов ниже, чтобы идти параллельно
-    // локальному directory и федерации (тот же приём, что у fetchCompanies
-    // и резолва ника канала выше). Сервис сам возвращает пустой список при
-    // коротком запросе и при любой ошибке — гейта здесь не нужно.
-    final handleSearchFuture = matrix.userHandleService.searchHandles(
-      searchQuery,
-    );
+    if (!current()) return;
     try {
-      userSearchResult = await client.searchUserDirectory(
-        searchController.text,
-        limit: 20,
-      );
-      // Федеративный поиск по остальным инстансам — только от 2 символов
-      // (короче — слишком много шума/нагрузки на федерацию); локальный
-      // directory продолжает работать с 1 символа, как раньше.
-      final federated = searchQuery.length >= 2
-          ? await matrix.federatedUserSearchService.searchUsers(searchQuery)
-          : const <FederatedUserEntry>[];
-      // Поиск по @-нику — третий источник людей наравне с локальным
-      // directory и федерацией. Без него человек, набравший чужой ник
-      // (или '@ник'), не находил НИЧЕГО: user_directory ищет по
-      // displayname/localpart и про ники auth-proxy не знает вовсе.
-      // Пускаем параллельно федерации, а не после неё, чтобы подвисший
-      // auth-proxy не задерживал уже готовые результаты.
-      final handleMatches = await handleSearchFuture;
+      final phone = completePhoneOrNull(searchQuery);
+      final response = scopedSpaceId == null
+          ? await client.searchUserDirectory(searchQuery, limit: 20)
+          : SearchUserDirectoryResponse(results: <Profile>[], limited: false);
+      if (!current()) return;
+      final (federated, handleMatches) = await (
+        searchQuery.length >= 2 && (scopedSpaceId == null || phone == null)
+            ? matrix.federatedUserSearchService.searchUsers(
+                searchQuery,
+                spaceId: scopedSpaceId,
+              )
+            : Future.value(const <FederatedUserEntry>[]),
+        matrix.userHandleService.searchHandles(
+          searchQuery,
+          companySpaceId: scopedSpaceId,
+        ),
+      ).wait;
+      if (!current()) return;
       final merged = mergeSearchResults(
-        local: userSearchResult.results,
+        local: response.results,
         federated: [
           ...federated,
-          // Дедуп по MXID делает сам mergeSearchResults — человек,
-          // найденный и по нику, и в directory, показывается один раз, и
-          // побеждает более полный профиль из directory.
           ...handleMatches.map((m) => FederatedUserEntry(userId: m.mxid)),
         ],
       );
-      // user_directory/search по спеке ищет только локальных юзеров + тех, с
-      // кем уже есть общая комната — федеративный поиск выше добирает
-      // остальных, но тоже не гарантирует полноту (напр. свежий бот на только
-      // что добавленном инстансе). Если введён валидный MXID и его нет ни в
-      // одном источнике — подставляем как есть, тем же паттерном, что и для
-      // алиаса комнаты (#) выше. Существование резолвится позже, при старте
-      // чата (createRoom/invite), который обязан сходить в federation.
+      if (scopedSpaceId != null) {
+        final q = searchQuery.toLowerCase().replaceFirst('@', '');
+        for (final bot in activeSpaceAvailableBots) {
+          final match =
+              bot.name.toLowerCase().contains(q) ||
+              bot.mxid.toLowerCase().contains(q);
+          if (match && merged.every((p) => p.userId != bot.mxid)) {
+            merged.add(Profile(userId: bot.mxid, displayName: bot.name));
+          }
+        }
+      }
       if (searchQuery.isValidMatrixIdStrict() &&
           searchQuery.sigil == '@' &&
           merged.any((profile) => profile.userId == searchQuery) == false) {
-        merged.add(Profile(userId: searchQuery));
+        final allowRawMxid =
+            scopedSpaceId == null ||
+            (activeSpaceMembers?.contains(searchQuery) ?? false) ||
+            (activeSpaceAgents?.contains(searchQuery) ?? false);
+        if (allowRawMxid) {
+          merged.add(Profile(userId: searchQuery));
+        }
       }
-      userSearchResult.results
-        ..clear()
-        ..addAll(merged);
-      // Поиск по телефону: если весь ввод — полный номер, спрашиваем auth-proxy
-      // (POST /contacts/v1/lookup), кто из них уже в Liza. Гейт полноты номера
-      // (≥10 цифр) не даёт слать lookup на частичный ввод и жечь суточную квоту
-      // (howItWoks/addContacts.md §5). Матч добавляем как Profile(mxid) в общий
-      // список людей — тап откроет DM тем же путём, что MXID-fallback выше.
-      // Несовпавший номер покрыт строкой «Пригласить людей» первым пунктом поиска.
-      final phone = completePhoneOrNull(searchQuery);
       if (phone != null) {
         final matches = await AuthProxyService().lookupContacts(
           phones: [phone],
           accessToken: client.accessToken ?? '',
+          companySpaceId: scopedSpaceId,
         );
+        if (!current()) return;
         final mxid = matches[phone];
-        if (mxid != null &&
-            userSearchResult.results.every((p) => p.userId != mxid)) {
-          userSearchResult.results.insert(0, Profile(userId: mxid));
+        if (mxid != null && merged.every((p) => p.userId != mxid)) {
+          merged.insert(0, Profile(userId: mxid));
         }
       }
-      // Роли решают раздел («Боты и ИИ» — по роли ai) и шильдик/соту в
-      // карусели. Ждём их перед публикацией, но не дольше таймаута; поздний
-      // ответ переразбивает уже показанную выдачу. Список берётся ПОСЛЕ
-      // вставок MXID/телефона выше — иначе их роль не загрузилась бы.
-      final published = userSearchResult;
+      final filtered = filterSearchProfilesByScope(
+        profiles: merged,
+        mode: scopedSpaceId != null
+            ? CompanyInviteMode.toCompanyChat
+            : CompanyInviteMode.toPersonalChat,
+        companyMemberIds: scopedSpaceId != null ? activeSpaceMembers : null,
+        companyAgentIds: scopedSpaceId != null ? activeSpaceAgents : null,
+        personalAvailableAgentIds: null,
+        isBotOrAi: matrix.isBotOrAiUser,
+        companySpaceId: scopedSpaceId,
+        knownBotIds: activeSpaceAgents ?? const {},
+      );
+      // Не публикуем непроверенную выдачу даже при ошибке поиска телефона.
+      final published = SearchUserDirectoryResponse(
+        results: filtered,
+        limited: response.limited,
+      );
+      userSearchResult = published;
       await waitForRolesBounded(
         matrix.userRoleService.fetchRoles(
           published.results.map((p) => p.userId),
@@ -530,34 +895,37 @@ class ChatListController extends State<ChatList>
         onLate: () => _repartitionUserSearch(matrix, published, searchQuery),
       );
     } catch (e, s) {
+      if (!current()) return;
       Logs().w('User search has crashed', e, s);
+      if (scopedSpaceId != null) {
+        setState(() {
+          _clearScope();
+          activeSpaceScopeError = true;
+        });
+        return;
+      }
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
       }
     }
-    if (!mounted || !isSearchMode) return;
-    // Пока шли запросы, пользователь мог дописать символы — результат
-    // устаревшего запроса не показываем, иначе он затрёт более свежий
-    // (тот же приём, что у резолва ника канала выше).
-    if (searchController.text.trim() != searchQuery) return;
+    if (!current()) return;
+    final result = userSearchResult;
     setState(() {
       isSearching = false;
       this.roomSearchResult = roomSearchResult;
-      this.userSearchResult = userSearchResult;
-      userSearchSections = userSearchResult == null
+      this.userSearchResult = result;
+      userSearchSections = result == null
           ? null
-          : _partitionUserSearch(matrix, userSearchResult);
+          : _partitionUserSearch(matrix, result);
     });
     // Стадия 2: находки по нику / MXID / телефону опубликованы выше голым
     // Profile(userId) (карусель показывает их по `@ник`), имя и аватар
     // догружаем уже поверх показанного списка — как резолв ника канала выше,
     // отдельным setState, не задерживая остальные разделы поиска.
-    if (userSearchResult != null) {
-      unawaited(
-        _hydrateUserSearchResult(matrix, client, userSearchResult, searchQuery),
-      );
+    if (result != null) {
+      unawaited(_hydrateUserSearchResult(matrix, client, result, searchQuery));
     }
   }
 
@@ -566,7 +934,8 @@ class ChatListController extends State<ChatList>
     SearchUserDirectoryResponse published,
   ) => partitionPeopleAndBots(
     published.results,
-    isBotOrAi: matrix.isBotOrAiUser,
+    isBotOrAi: (id) =>
+        matrix.isBotOrAiUser(id) || (activeSpaceAgents?.contains(id) ?? false),
     lizaMxid: MatrixState.lizaMxid,
   );
 
@@ -620,6 +989,7 @@ class ChatListController extends State<ChatList>
     }
 
     setState(() {
+      _invalidateSearch();
       isSearchMode = true;
     });
     _coolDown?.cancel();
@@ -630,6 +1000,7 @@ class ChatListController extends State<ChatList>
 
   void startSearch() {
     setState(() {
+      _invalidateSearch();
       isSearchMode = true;
     });
     searchFocusNode.requestFocus();
@@ -643,10 +1014,7 @@ class ChatListController extends State<ChatList>
     setState(() {
       searchController.clear();
       isSearchMode = false;
-      userSearchSections = null;
-      roomSearchResult = userSearchResult = null;
-      companySearchResult = const [];
-      isSearching = false;
+      _invalidateSearch();
     });
     if (unfocus) searchFocusNode.unfocus();
   }
@@ -866,6 +1234,14 @@ class ChatListController extends State<ChatList>
     activeFilter = ActiveFilter.allChats;
     _initReceiveSharingIntent();
     _activeSpaceId = widget.activeSpace;
+    if (_activeSpaceId != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final initialSpace = _activeSpaceId;
+        if (mounted && initialSpace != null) {
+          setActiveSpace(initialSpace);
+        }
+      });
+    }
 
     scrollController.addListener(_onScroll);
     _waitForFirstSync();
@@ -899,6 +1275,7 @@ class ChatListController extends State<ChatList>
     // Отменяем дебаунс-таймер поиска: иначе после размонтирования он выстрелит
     // на мёртвом State и (с добавленным сетевым lookup) уйдёт лишний запрос.
     _coolDown?.cancel();
+    _stopWatchingSpace();
     scrollController.removeListener(_onScroll);
     super.dispose();
   }
@@ -1046,6 +1423,28 @@ class ChatListController extends State<ChatList>
                 ],
               ),
             ),
+          if (canArchivePersonally(room, lizaMxid: MatrixState.lizaMxid))
+            PopupMenuItem(
+              value: ChatContextAction.archive,
+              child: Row(
+                mainAxisSize: .min,
+                children: [
+                  Icon(
+                    isPersonallyArchived(room)
+                        ? Icons.unarchive_outlined
+                        : Icons.archive_outlined,
+                  ),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Text(
+                      isPersonallyArchived(room)
+                          ? L10n.of(context).unarchiveChatAction
+                          : L10n.of(context).archiveChatAction,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (spacesWithPowerLevels.isNotEmpty)
             PopupMenuItem(
               value: ChatContextAction.addToSpace,
@@ -1143,6 +1542,24 @@ class ChatListController extends State<ChatList>
         await showFutureLoadingDialog(
           context: context,
           future: () => room.setFavourite(!room.isFavourite),
+        );
+        return;
+      case ChatContextAction.archive:
+        final archiving = !isPersonallyArchived(room);
+        final result = await showFutureLoadingDialog(
+          context: context,
+          future: () =>
+              archiving ? archivePersonally(room) : unarchivePersonally(room),
+        );
+        if (!mounted || result.error != null || !archiving) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(L10n.of(context).chatArchived),
+            action: SnackBarAction(
+              label: L10n.of(context).archive,
+              onPressed: () => context.go('/rooms/archive'),
+            ),
+          ),
         );
         return;
       case ChatContextAction.markUnread:
@@ -1276,6 +1693,8 @@ class ChatListController extends State<ChatList>
     context.go('/rooms');
     setState(() {
       activeFilter = ActiveFilter.allChats;
+      _stopWatchingSpace();
+      _clearScope();
       _activeSpaceId = null;
       Matrix.of(context).setActiveClient(client);
     });
@@ -1285,6 +1704,8 @@ class ChatListController extends State<ChatList>
   void setActiveBundle(String bundle) {
     context.go('/rooms');
     setState(() {
+      _stopWatchingSpace();
+      _clearScope();
       _activeSpaceId = null;
       Matrix.of(context).activeBundle = bundle;
       final bundleClients = Matrix.of(context).currentBundle;
@@ -1313,8 +1734,7 @@ class ChatListController extends State<ChatList>
   // чат (на пустой /rooms справа «Новый запрос», сворачивать незачем), нет
   // поиска и пространства. Хост читает это после кадра — менять
   // ValueNotifier посреди build нельзя.
-  bool get _compactable =>
-      activeChat != null && !isSearchMode && activeSpaceId == null;
+  bool get _compactable => activeChat != null && !isSearchMode;
 
   void _publishCompactable() {
     if (MiniAppManager.instance.chatListCompactable.value == _compactable) {
@@ -1407,6 +1827,7 @@ enum ChatContextAction {
   favorite,
   markUnread,
   mute,
+  archive,
   leave,
   deleteCompanyViaSupport,
   addToSpace,

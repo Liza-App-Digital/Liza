@@ -159,10 +159,7 @@ void main() {
         shown ? (count == null ? 14 : 20) : 0,
       );
       if (count != null) {
-        expect(
-          find.text(room.notificationCount == 0 ? '1+' : '$count'),
-          findsOneWidget,
-        );
+        expect(find.text('$count'), findsOneWidget);
       }
       expect(
         find.text(
@@ -199,7 +196,9 @@ void main() {
     expect(target.markers, [r'$second', r'$third']);
     room.notificationCount = 0;
     room.lastEvent = _message(room, r'$quiet');
-    await check(shown: true, count: 1);
+    // AC:RL-chat-list-unread-count-exact/9 — точного числа нет: точка без «1+».
+    await check(shown: true);
+    expect(find.text('1+'), findsNothing);
     final read = ChatReadAction(room);
     room.lastEvent = _message(room, r'$arrived');
     await read.apply();

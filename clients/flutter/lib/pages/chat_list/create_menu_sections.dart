@@ -10,9 +10,11 @@ const highlightedActions = {CreateMenuAction.newRequest};
 
 /// Разделы меню «+» шапки списка чатов; между разделами — разделитель.
 /// Пустой служебный блок не создаём, чтобы меню не заканчивалось разделителем.
-List<List<CreateMenuAction>> createMenuSections({required bool isDeveloper}) =>
-    [
-      [CreateMenuAction.newRequest, CreateMenuAction.group],
-      [CreateMenuAction.invite, CreateMenuAction.developers],
-      if (isDeveloper) [CreateMenuAction.channel],
-    ];
+List<List<CreateMenuAction>> createMenuSections({
+  required bool isDeveloper,
+  bool showNewRequest = true,
+}) => [
+  [if (showNewRequest) CreateMenuAction.newRequest, CreateMenuAction.group],
+  [CreateMenuAction.invite, CreateMenuAction.developers],
+  if (isDeveloper) [CreateMenuAction.channel],
+];

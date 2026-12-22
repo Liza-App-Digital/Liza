@@ -15,6 +15,7 @@ import 'package:liza/pages/init_error/startup_failure_app.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/cipher.dart';
+import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/db_file_guard.dart';
 import 'package:liza/utils/startup_gate.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -25,6 +26,11 @@ class _Paths extends PathProviderPlatform {
   @override
   Future<String?> getApplicationSupportPath() async => path;
 }
+
+final isKeychainLocked = predicate<Object>(
+  isKeychainLockedError,
+  'KeychainLocked',
+);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -38,6 +44,9 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
     resetLockedBootCountedForTest();
+    // iOS: null до первой разблокировки — транзиентно, повторы не считаем.
+    countInProcessLockedRetries = false;
+    addTearDown(() => countInProcessLockedRetries = false);
     final prefs = await SharedPreferences.getInstance();
 
     for (var i = 0; i < 6; i++) {
@@ -51,6 +60,47 @@ void main() {
       isNull,
     );
   });
+
+  // AC:RL-startup-never-silent-exit/10
+  test(
+    'macOS: null-чтение при открытой Лизе пересоздаёт пароль за 3 повтора '
+    'с разносом ≥10 мин, без перезапуска; чаще 10 мин — не считается',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('keychain');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      File('${dir.path}/liza.sqlite').writeAsStringSync('x');
+      PathProviderPlatform.instance = _Paths(dir.path);
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({});
+      resetLockedBootCountedForTest();
+      countInProcessLockedRetries = true;
+      addTearDown(() => countInProcessLockedRetries = false);
+      final prefs = await SharedPreferences.getInstance();
+      const storage = FlutterSecureStorage();
+
+      // Первый сбой и пять быстрых повторов (каждые 10 с) — счёт 1.
+      for (var i = 0; i < 6; i++) {
+        await expectLater(getDatabaseCipher(), throwsA(isKeychainLocked));
+      }
+      expect(prefs.getInt('keychain_locked_boot_count'), 1);
+      expect(await storage.read(key: 'database_password'), isNull);
+
+      // Прошло >10 минут — второй засчитанный, пароль всё ещё не трогаем.
+      await prefs.setInt('keychain_locked_last_boot_ms', 0);
+      await expectLater(getDatabaseCipher(), throwsA(isKeychainLocked));
+      expect(prefs.getInt('keychain_locked_boot_count'), 2);
+      expect(await storage.read(key: 'database_password'), isNull);
+
+      // Ещё >10 минут — третий: петля разорвана в том же процессе.
+      await prefs.setInt('keychain_locked_last_boot_ms', 0);
+      final events = <DbStorageEvent>[];
+      final password = await getDatabaseCipher(onEvent: events.add);
+      expect(password, isNotNull);
+      expect(await storage.read(key: 'database_password'), password);
+      expect(prefs.getInt('keychain_locked_boot_count'), isNull);
+      expect(events, [DbStorageEvent.passwordRegenerated]);
+    },
+  );
 
   // AC:RL-startup-never-silent-exit/2
   test(

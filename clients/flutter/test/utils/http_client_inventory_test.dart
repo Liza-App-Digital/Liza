@@ -29,6 +29,10 @@ const _allowed = <String, (int, String)>{
     4,
     'единая политика: HttpClient с connect/idle 15 с, IOClient, Web — BrowserClient',
   ),
+  'lib/main.dart': (
+    1,
+    'фабрика runWithClient вне iOS/macOS: прежний клиент по умолчанию',
+  ),
   'lib/utils/e2ee_media_proxy.dart': (
     1,
     'loopback-прокси видео: свои headers 30/idle 60/progress 120 с поверх сокета',

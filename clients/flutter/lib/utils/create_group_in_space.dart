@@ -15,12 +15,16 @@ import 'package:liza/utils/chat_topology.dart';
 /// чата нужен ещё порог «Создание чатов»
 /// ([CompanyCreateRights.canCreateInCompany]); без параметра — только право на
 /// `m.space.child` (подпространства, настройки, перенос чатов).
-bool canCreateChatInSpace(Room? space, {String? ownCompanyRootId}) {
+bool canCreateChatInSpace(
+  Room? space, {
+  String? ownCompanyRootId,
+  CompanyCreateKind kind = CompanyCreateKind.chat,
+}) {
   if (space == null) return false;
   if (space.getState(EventTypes.RoomPowerLevels) == null) return false;
   if (!space.canChangeStateEvent(EventTypes.SpaceChild)) return false;
   if (ownCompanyRootId != null && space.id == ownCompanyRootId) {
-    return space.canCreateInCompany(CompanyCreateKind.chat);
+    return space.canCreateInCompany(kind);
   }
   return true;
 }
@@ -84,9 +88,16 @@ Future<String> createGroupInSpace({
         ),
     ],
   );
+  await linkCreatedRoomToSpace(space, roomId);
+  return roomId;
+}
+
+/// Фиксируем вторую половину связи и для групп, и для каналов.
+Future<void> linkCreatedRoomToSpace(Room space, String roomId) async {
+  final client = space.client;
   try {
     await client.setRoomStateWithKey(space.id, EventTypes.SpaceChild, roomId, {
-      'via': via,
+      'via': [client.userID!.domain!],
     });
   } catch (e, s) {
     Logs().w('createGroupInSpace: $roomId не привязана к ${space.id}', e, s);
@@ -102,7 +113,6 @@ Future<String> createGroupInSpace({
     }
     rethrow;
   }
-  return roomId;
 }
 
 /// Место, где можно создать группу: компания или её подпространство.

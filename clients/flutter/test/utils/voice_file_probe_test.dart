@@ -319,7 +319,7 @@ void main() {
         final path = '${dir.path}/broken.m4a';
         File(path).writeAsBytesSync(_brokenMac());
         final state = await pumpModel(tester, path);
-        await tester.runAsync(() => state.startRecording(room));
+        await tester.runAsync(() => state.startRecording(room.client));
         state.duration = const Duration(milliseconds: 48900);
 
         var sent = 0;
@@ -350,7 +350,7 @@ void main() {
         _m4a(codec: 'mp4a', timescale: 44100, duration: 1556480),
       );
       final state = await pumpModel(tester, path);
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       state.duration = const Duration(milliseconds: 35300);
 
       String? sentPath;
@@ -379,7 +379,7 @@ void main() {
       );
       for (final probe in <VoiceFileProbe?>[null, (_) async => null]) {
         final state = await pumpModel(tester, path, probe: probe);
-        await tester.runAsync(() => state.startRecording(room));
+        await tester.runAsync(() => state.startRecording(room.client));
         state.duration = const Duration(milliseconds: 100);
 
         var sent = 0;
@@ -408,7 +408,7 @@ void main() {
           _m4a(codec: 'mp4a', timescale: 44100, duration: fileSamples),
         );
         final state = await pumpModel(tester, path);
-        await tester.runAsync(() => state.startRecording(room));
+        await tester.runAsync(() => state.startRecording(room.client));
         state.duration = Duration(milliseconds: timerMs);
 
         var sent = 0;
@@ -430,7 +430,7 @@ void main() {
         probe: (_) async => null,
       );
       await tester.runAsync(() async {
-        await state.startRecording(room);
+        await state.startRecording(room.client);
         await Future<void>.delayed(const Duration(milliseconds: 800));
       });
       state.duration = const Duration(milliseconds: 100);
@@ -454,7 +454,7 @@ void main() {
         '${dir.path}/any.m4a',
         probe: (_) => probing.future,
       );
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       state.duration = const Duration(seconds: 3);
 
       var sent = 0;

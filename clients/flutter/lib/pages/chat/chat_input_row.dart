@@ -474,7 +474,7 @@ class ChatInputRow extends StatelessWidget {
                             ? IconButton(
                                 onPressed: () =>
                                     recordingViewModel.startRecording(
-                                      controller.room,
+                                      controller.room.client,
                                       onMaxDurationReached:
                                           controller.onVoiceMessageSend,
                                     ),

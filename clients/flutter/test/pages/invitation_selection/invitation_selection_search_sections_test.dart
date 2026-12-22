@@ -10,15 +10,18 @@
 //   AC-3 только люди → заголовка «Агенты» нет.
 //   AC-4 роли пришли позже 1,5 с → бот переезжает в «Агенты».
 //
-// Red-proof AC-4: убрать `onLate?.call()` в waitForRolesBounded → «Кубок»
+// Red-proof AC-4: отключить переразбиение при изменении rolesVersion → «Кубок»
 // остаётся среди людей, тест «роли пришли позже» красный.
 // ignore_for_file: depend_on_referenced_packages
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/pages/invitation_selection/invitation_selection.dart';
+import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/widgets/search_people_bots_sections.dart';
 
 import '../../utils/search_sections_stubs.dart';
@@ -43,10 +46,20 @@ void main() {
     client = await prepareTestClient(loggedIn: true);
     client.rooms.add(Room(id: _roomId, client: client));
     stubUserDirectory(client, _directory);
+    // В личной группе при недоступном списке агентов раздел определяет
+    // роль, в том числе если она приходит после таймаута.
+    final original = BotInteractiveApi.transportFactory;
+    addTearDown(() => BotInteractiveApi.transportFactory = original);
+    BotInteractiveApi.transportFactory = () => MockClient((req) async {
+      if (req.url.path == '/liza/bots/foreign-private') {
+        return http.Response('{"hidden":[]}', 200);
+      }
+      return http.Response('', 503);
+    });
   });
 
   tearDown(() async {
-    await client.dispose();
+    await client.dispose(closeDatabase: true);
   });
 
   Future<void> settle(WidgetTester tester, int ms) async {

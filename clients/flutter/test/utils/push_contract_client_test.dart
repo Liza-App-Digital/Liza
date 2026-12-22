@@ -19,6 +19,7 @@ import 'package:liza/utils/push_contract.dart';
 import 'package:liza/utils/push_contract_outbox.dart';
 import 'package:liza/utils/push_contract_session.dart';
 import 'package:liza/utils/push_contract_transport.dart';
+import 'package:liza/utils/unread_count_fetch.dart';
 import 'package:liza/widgets/matrix.dart' as app;
 import 'package:liza/widgets/unread_rooms_badge.dart';
 
@@ -134,7 +135,10 @@ void main() {
       await finished.timeout(const Duration(seconds: 5));
     }
 
+    final realInForeground = UnreadCountFetch.inForeground;
     setUp(() async {
+      // Сетевой добор числа непрочитанных тут не предмет теста и оставляет таймер.
+      UnreadCountFetch.inForeground = () => false;
       active = true;
       api = _SyncApi();
       client = await prepareTestClient(loggedIn: true, httpClient: api);
@@ -150,6 +154,7 @@ void main() {
       )..enabled = true;
     });
     tearDown(() async {
+      UnreadCountFetch.inForeground = realInForeground;
       session.dispose();
       await client.dispose(closeDatabase: true);
     });

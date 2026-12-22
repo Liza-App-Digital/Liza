@@ -13,6 +13,7 @@ import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/pages/chat_list/chat_list_filter_row.dart';
 import 'package:liza/pages/chat_list/chat_list_item.dart';
 import 'package:liza/pages/chat_list/compact_chat_list_column.dart';
+import 'package:liza/pages/chat_list/company_context_bar.dart';
 import 'package:liza/pages/chat_list/create_company_list_tile.dart';
 import 'package:liza/pages/chat_list/dummy_chat_list_item.dart';
 import 'package:liza/pages/chat_list/install_banner.dart';
@@ -20,13 +21,13 @@ import 'package:liza/pages/chat_list/new_liza_request_list_tile.dart';
 import 'package:liza/pages/chat_list/search_carousel_item.dart';
 import 'package:liza/pages/chat_list/search_title.dart';
 import 'package:liza/pages/chat_list/search_users_horizontal_list.dart';
-import 'package:liza/pages/chat_list/space_view.dart';
 import '../stories/stories_bar.dart';
 import 'package:liza/pages/chat_list/update_banner.dart';
 import 'package:liza/pages/chat_list/mac_update_banner.dart';
 import 'package:liza/pages/chat_list/web_update_banner.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/company_scope.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
@@ -48,29 +49,35 @@ class ChatListViewBody extends StatelessWidget {
   const ChatListViewBody(this.controller, {super.key});
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: ConfirmedReadState.forClient(
-      Matrix.of(context).client,
-    ).revision,
-    builder: (context, _) => _build(context),
-  );
+  Widget build(BuildContext context) {
+    final matrix = Matrix.of(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        ConfirmedReadState.forClient(matrix.client).revision,
+        matrix.userRoleService.rolesVersion,
+      ]),
+      builder: (context, _) => _build(context),
+    );
+  }
 
   Widget _build(BuildContext context) {
     final theme = Theme.of(context);
 
     final client = Matrix.of(context).client;
     final activeSpace = controller.activeSpaceId;
-    if (activeSpace != null) {
-      return SpaceView(
-        key: ValueKey(activeSpace),
-        spaceId: activeSpace,
-        onBack: controller.clearActiveSpace,
-        onChatTab: (room) => controller.onChatTap(room),
-        onChatContext: (room, ctx, manage) =>
-            controller.chatContextAction(room, ctx, null, manage),
-        activeChat: controller.activeChat,
-      );
-    }
+    final activeSpaceRoom = controller.activeSpaceRoom;
+    final hasNavigationRail =
+        LizaThemes.isColumnMode(context) ||
+        AppSettings.displayNavigationRail.value;
+    final showCompaniesChip = shouldShowCompaniesFilterChip(
+      hasNavigationRail: hasNavigationRail,
+      activeSpaceId: activeSpace,
+    );
+    final effectiveFilter = normalizeFilterForScope(
+      current: controller.activeFilter,
+      showCompanies: showCompaniesChip,
+      showChannels: ownIsDeveloper(client),
+    );
     final spaces = client.rooms.where((r) => r.isSpace);
     final spaceDelegateCandidates = <String, Room>{};
     for (final space in spaces) {
@@ -92,9 +99,9 @@ class ChatListViewBody extends StatelessWidget {
             .where((s) => s.hasRoomUpdate)
             .rateLimit(const Duration(seconds: 1)),
         builder: (context, _) => CompactChatListColumn(
-          rooms: controller.filteredRooms,
+          rooms: controller.roomsForFilter(effectiveFilter),
           activeChat: controller.activeChat,
-          filterActive: controller.activeFilter != ActiveFilter.allChats,
+          filterActive: effectiveFilter != ActiveFilter.allChats,
           scrollController: controller.scrollController,
           onTap: controller.onChatTap,
           onContextAction: (room, ctx) => controller.chatContextAction(
@@ -156,17 +163,40 @@ class ChatListViewBody extends StatelessWidget {
         client.onRoomState.stream,
       ]).rateLimit(const Duration(seconds: 1)),
       builder: (context, _) {
-        final rooms = controller.filteredRooms;
-        final showNewRequestRow = shouldShowNewRequestRow(
-          controller.activeFilter,
-          isSearchMode: controller.isSearchMode,
-          synced: client.prevBatch != null,
-        );
+        final rooms = controller.roomsForFilter(effectiveFilter);
+        final publicChildren = activeSpaceRoom == null
+            ? const <SpaceRoomsChunk$2>[]
+            : publicSpaceChildren(
+                activeSpaceRoom,
+                controller.publicChildren.data ?? const [],
+              ).where((child) {
+                final channel = child.roomType == lizaChannelRoomType;
+                if (channel && !ownIsDeveloper(client)) return false;
+                if (controller.isSearchMode) {
+                  return (child.name ?? child.canonicalAlias ?? '')
+                      .toLowerCase()
+                      .contains(filter);
+                }
+                return effectiveFilter == ActiveFilter.allChats ||
+                    (effectiveFilter == ActiveFilter.groups &&
+                        !channel &&
+                        child.roomType != 'm.space') ||
+                    (effectiveFilter == ActiveFilter.channels && channel);
+              }).toList();
+        final showNewRequestRow =
+            controller.canRequestLiza &&
+            shouldShowNewRequestRow(
+              effectiveFilter,
+              isSearchMode: controller.isSearchMode,
+              synced: client.prevBatch != null,
+            );
         // Плашка «Создать компанию» — последней строкой на чипе «Компании».
-        final showCreateCompanyRow = shouldShowCreateCompanyRow(
-          controller.activeFilter,
-          isSearchMode: controller.isSearchMode,
-        );
+        final showCreateCompanyRow =
+            activeSpace == null &&
+            shouldShowCreateCompanyRow(
+              effectiveFilter,
+              isSearchMode: controller.isSearchMode,
+            );
 
         return ValueListenableBuilder<String?>(
           // Плеер голосового — это MaterialBanner от app-level ScaffoldMessenger;
@@ -206,6 +236,40 @@ class ChatListViewBody extends StatelessWidget {
                 ChatListHeader(controller: controller),
                 SliverList(
                   delegate: SliverChildListDelegate([
+                    if (activeSpaceRoom != null)
+                      CompanyContextBar(
+                        space: activeSpaceRoom,
+                        showBackButton:
+                            !hasNavigationRail || controller.inSubspace,
+                        onBack: controller.leaveSpaceView,
+                        onAction: controller.onCompanyAction,
+                        memberCount: controller.inSubspace
+                            ? activeSpaceRoom.summary.mJoinedMemberCount
+                            : controller.activeSpaceMembers?.length,
+                      ),
+                    if (activeSpace != null && controller.activeSpaceScopeError)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        child: Card(
+                          key: const ValueKey('company_search_scope_error'),
+                          child: ListTile(
+                            leading: Icon(
+                              Icons.cloud_off_outlined,
+                              color: theme.colorScheme.error,
+                            ),
+                            title: Text(
+                              L10n.of(context).companyScopeLoadFailed,
+                            ),
+                            trailing: TextButton(
+                              onPressed: controller.reloadActiveSpaceScope,
+                              child: Text(L10n.of(context).retryAction),
+                            ),
+                          ),
+                        ),
+                      ),
                     if (controller.isSearchMode)
                       ...chatListSearchSections(
                         context,
@@ -214,77 +278,77 @@ class ChatListViewBody extends StatelessWidget {
                         companies: companies,
                         publicRooms: publicRooms,
                         publicChannels: publicChannels,
-                        hasChats: rooms.any(
-                          (room) => room
-                              .getLocalizedDisplayname(
-                                MatrixLocals(L10n.of(context)),
-                              )
-                              .toLowerCase()
-                              .contains(filter),
-                        ),
+                        hasChats:
+                            publicChildren.isNotEmpty ||
+                            rooms.any(
+                              (room) => room
+                                  .getLocalizedDisplayname(
+                                    MatrixLocals(L10n.of(context)),
+                                  )
+                                  .toLowerCase()
+                                  .contains(filter),
+                            ),
                         onUserTap: (userId) =>
                             _openDirectChat(context, client, userId),
                       ),
                     if (!controller.isSearchMode &&
                         AppSettings.showPresences.value)
-                      const StoriesBar(key: ValueKey('storiesBar')),
+                      StoriesBar(
+                        key: ValueKey('storiesBar:${activeSpace ?? 'hub'}'),
+                        allowedUserIds: activeSpace == null
+                            ? null
+                            : (controller.activeSpaceMembers ??
+                                  const <String>{}),
+                        allowedAgentIds: activeSpace == null
+                            ? null
+                            : (controller.activeSpaceAgents ??
+                                  const <String>{}),
+                        allowedChannelIds: activeSpace == null
+                            ? null
+                            : controller.activeSpaceSubtreeIds,
+                      ),
                     if (client.rooms.isNotEmpty && !controller.isSearchMode)
                       ChatListFilterRow(
-                        activeFilter: controller.activeFilter,
+                        activeFilter: effectiveFilter,
                         onSelected: controller.setActiveFilter,
                         store: Matrix.of(context).store,
                         userId: Matrix.of(context).client.userID,
                         showChannels: ownIsDeveloper(Matrix.of(context).client),
+                        showCompanies: showCompaniesChip,
                         developerMark: true,
                       ),
-                    // На пустых «Компаниях» заглушку «чатов больше нет» не
-                    // рисуем: пустое состояние заменяет плашка «Создать компанию».
+                    for (final child in publicChildren)
+                      ListTile(
+                        key: ValueKey('public_space_child_${child.roomId}'),
+                        leading: Icon(
+                          child.roomType == 'm.space'
+                              ? Icons.folder_outlined
+                              : Icons.forum_outlined,
+                        ),
+                        title: Text(
+                          child.name ??
+                              child.canonicalAlias ??
+                              L10n.of(context).group,
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => showAdaptiveDialog<bool>(
+                          context: context,
+                          builder: (_) => PublicRoomDialog(
+                            chunk: child,
+                            via: activeSpaceRoom?.spaceChildren
+                                .where((link) => link.roomId == child.roomId)
+                                .firstOrNull
+                                ?.via,
+                          ),
+                        ),
+                      ),
                     if (client.prevBatch != null &&
                         rooms.isEmpty &&
+                        publicChildren.isEmpty &&
                         !controller.isSearchMode &&
-                        !showCreateCompanyRow) ...[
-                      Column(
-                        mainAxisAlignment: .center,
-                        children: [
-                          Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              const Column(
-                                mainAxisSize: .min,
-                                children: [
-                                  DummyChatListItem(
-                                    opacity: 0.5,
-                                    animate: false,
-                                  ),
-                                  DummyChatListItem(
-                                    opacity: 0.3,
-                                    animate: false,
-                                  ),
-                                ],
-                              ),
-                              Icon(
-                                CupertinoIcons.chat_bubble_text_fill,
-                                size: 128,
-                                color: theme.colorScheme.secondary,
-                              ),
-                            ],
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.all(16.0),
-                            child: Text(
-                              client.rooms.isEmpty
-                                  ? L10n.of(context).noChatsFoundHere
-                                  : L10n.of(context).noMoreChatsFound,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 18,
-                                color: theme.colorScheme.secondary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
+                        !showCreateCompanyRow &&
+                        !controller.activeSpaceScopeError)
+                      _listStatus(context, client),
                   ]),
                 ),
                 if (client.prevBatch == null)
@@ -348,6 +412,44 @@ class ChatListViewBody extends StatelessWidget {
     return ValueListenableBuilder<int>(
       valueListenable: Matrix.of(context).userRoleService.rolesVersion,
       builder: (context, _, _) => buildList(),
+    );
+  }
+
+  Widget _listStatus(BuildContext context, Client client) {
+    final l10n = L10n.of(context);
+    if (controller.activeSpaceId != null) {
+      final hierarchy = controller.publicChildren;
+      if (hierarchy.hasError) {
+        return Center(
+          child: TextButton.icon(
+            onPressed: controller.reloadActiveSpaceScope,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: Text(l10n.retryAction),
+          ),
+        );
+      }
+      if (!hierarchy.hasData) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 14),
+          child: Center(
+            child: Semantics(
+              label: l10n.loadingPleaseWait,
+              child: const CupertinoActivityIndicator(radius: 8),
+            ),
+          ),
+        );
+      }
+    }
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Text(
+        client.rooms.isEmpty ? l10n.noChatsFoundHere : l10n.noMoreChatsFound,
+        textAlign: TextAlign.center,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
     );
   }
 }

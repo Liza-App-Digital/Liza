@@ -42,6 +42,7 @@ from ._company import (
 )
 from ._federation import FederatedUserSearchClient
 from ._federation_servlet import install_servlet
+from ._scope import CompanyScope
 from ._search import (
     MIN_FEDERATED_QUERY_LEN,
     deduplicate_users,
@@ -77,6 +78,7 @@ class UserSearchGuardModule:
         # (локальный стенд) фильтр работает только по deny_list.
         self.hidden_cache: Optional[HiddenBotsCache] = None
         registry_url = (config.get("registry_url") or "").strip()
+        secret = ""
         if registry_url:
             secret = config.get("registry_secret") or ""
             secret_path = config.get("registry_secret_path")
@@ -108,9 +110,8 @@ class UserSearchGuardModule:
         # Класс инстанса читаем из конфига single_space_guard (не свой флаг —
         # второй источник истины), id главного пространства кэшируем навсегда,
         # как и сам single_space_guard.
-        self._is_company = self.hide_company_members and is_company_instance(
-            self._loaded_modules()
-        )
+        self._is_company = is_company_instance(self._loaded_modules())
+        self.scope = CompanyScope(self, registry_url, secret)
         self._main_root_id: Optional[str] = None
         self._own_policy: Optional[CompanyPolicy] = None
         self._remote_policies: dict[str, CompanyPolicy] = {}
@@ -130,10 +131,22 @@ class UserSearchGuardModule:
             check_username_for_spam=self.check_username_for_spam,
         )
 
+        api.register_third_party_rules_callbacks(
+            check_event_allowed=self._check_event_allowed,
+            on_create_room=self.scope.check_initial_invites,
+        )
         install_servlet(api, self)
+        api.register_web_resource(
+            "/_synapse/client/user_search/v1/room_company",
+            _RoomCompanyResource(api, self),
+        )
         api.register_web_resource(
             "/_synapse/client/user_search/v1/search",
             _UserSearchResource(api, self),
+        )
+        api.register_web_resource(
+            "/_synapse/client/user_search/v1/company_members",
+            _CompanyMembersResource(api, self),
         )
         logger.info(
             "UserSearchGuardModule loaded (share_over_federation=%s, registry=%s, hidden_users=%d, hide_company_members=%s, company=%s)",
@@ -156,17 +169,21 @@ class UserSearchGuardModule:
             self._own_policy = await self._compute_own_policy()
         return self._own_policy
 
-    async def _compute_own_policy(self) -> CompanyPolicy:
+    async def company_root(self) -> Optional[str]:
         if not self._is_company:
-            return OPEN
+            return None
         if self._main_root_id is None:
             from ..single_space_guard import SingleSpaceGuardModule
 
             self._main_root_id = await self._api.run_db_interaction(
                 "user_search_guard_main_root",
                 SingleSpaceGuardModule._find_main_root_space_txn,
+                self._api._hs.hostname,
             )
-        if self._main_root_id is None:
+        return self._main_root_id
+
+    async def _compute_own_policy(self) -> CompanyPolicy:
+        if not self.hide_company_members or not await self.company_root():
             return OPEN
         # get_room -> (is_public, has_auth_chain_index) | None; тот же признак
         # приватности, что single_space_guard._own_company_entry.
@@ -298,11 +315,52 @@ class UserSearchGuardModule:
             })
         return out
 
-    async def search(self, query: str, requester_id: str) -> list[dict]:
-        """Свои + федеративные результаты, дедуп по user_id."""
+    async def _check_event_allowed(self, event, state_events):
+        # Решение принимает HS отправителя. Не блокируем доставку уже принятых
+        # федеративных событий и не трогаем выход из чата или обычную переписку.
+        if (event.type != "m.room.member" or event.content.get("membership") != "invite"
+                or not self._api.is_mine(event.sender)):
+            return True, None
+        try:
+            return await self.scope.allow_invite(event, state_events), None
+        except SynapseError as exc:
+            logger.info("Company invitation rejected (%s)", exc.code)
+        except Exception:
+            logger.exception("Could not verify company invitation")
+        return False, None
+
+    async def _company_search(self, space_id, directory, query, requester_id):
+        # Единственный источник имён — профили из join-событий этой компании.
+        # Ни текст, ни телефон не уходят в соседние каталоги, лимит ставится
+        # после проверки членства и видимости.
+        profiles = await self._api._store.get_users_in_room_with_profiles(space_id)
+        matches = [
+            {"user_id": uid, "display_name": profile.display_name,
+             "avatar_url": profile.avatar_url, "homeserver": domain_of(uid)}
+            for uid, profile in profiles.items()
+            if uid in directory.members and matches_prefix(profile.display_name, uid, query)
+        ]
+        return (await self.filter_hidden(matches, requester_id))[:_MAX_RESULTS]
+
+    async def search(
+        self,
+        query: str,
+        requester_id: str,
+        *,
+        space_id: Optional[str] = None,
+        exclude_space_members: bool = False,
+    ) -> list[dict]:
+        """Свои + федеративные результаты, дедуп по user_id и скоуп компании."""
         query = (query or "").strip()
+        if exclude_space_members and space_id is None:
+            raise SynapseError(400, "Missing space_id", errcode="M_INVALID_PARAM")
+        directory = None
+        if space_id is not None:
+            directory = await self.scope.directory(space_id, requester_id)
         if not query:
             return []
+        if directory is not None and not exclude_space_members:
+            return await self._company_search(space_id, directory, query, requester_id)
 
         results = await self.search_local_users(query, _MAX_RESULTS, requester_id)
 
@@ -314,11 +372,29 @@ class UserSearchGuardModule:
             # добиваем своим набором.
             results.extend(await self.filter_hidden(remote, requester_id))
 
-        return deduplicate_users(results)[:_MAX_RESULTS]
+        deduped = deduplicate_users(results)
+        if directory is not None:
+            deduped = [
+                u for u in deduped if u["user_id"] not in directory.members
+                and directory.human(u["user_id"])
+            ]
+        return deduped[:_MAX_RESULTS]
+
+
+def _arg(request, name):
+    values = request.args.get(name)
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise SynapseError(400, "Invalid argument", errcode="M_INVALID_PARAM")
+    try:
+        return values[0].decode("utf-8").strip()
+    except UnicodeError as exc:
+        raise SynapseError(400, "Invalid argument", errcode="M_INVALID_PARAM") from exc
 
 
 class _UserSearchResource(resource.Resource):
-    """GET /_synapse/client/user_search/v1/search?query= -> {results: [...]}."""
+    """GET /_synapse/client/user_search/v1/search?query=&space_id= -> {results: [...]}."""
 
     isLeaf = True
 
@@ -336,7 +412,17 @@ class _UserSearchResource(resource.Resource):
         requester = await self._api.get_user_by_req(request)  # требует валидный токен
         raw = request.args.get(b"query", [b""])[0]
         query = raw.decode("utf-8", "ignore").strip()
-        results = await self._module.search(query, requester.user.to_string())
+        space_id = _arg(request, b"space_id")
+        flag = (_arg(request, b"exclude_space_members") or "0").lower()
+        if flag not in ("0", "1", "true", "false"):
+            raise SynapseError(400, "Invalid exclusion", errcode="M_INVALID_PARAM")
+        exclude = flag in ("1", "true")
+        results = await self._module.search(
+            query,
+            requester.user.to_string(),
+            space_id=space_id,
+            exclude_space_members=exclude,
+        )
         self._json(request, {"results": results})
 
     def _json(self, request: server.Request, data: dict, status: int = 200) -> None:
@@ -352,7 +438,33 @@ class _UserSearchResource(resource.Resource):
         if isinstance(ex, AuthError):
             self._json(request, {"error": "unauthorized"}, 401)
         elif isinstance(ex, SynapseError):
-            self._json(request, {"error": ex.errcode}, ex.code)
+            self._json(request, {"errcode": ex.errcode, "error": ex.msg}, ex.code)
         else:
             logger.error("user_search_guard endpoint error: %s", failure)
             self._json(request, {"error": "internal_error"}, 500)
+
+
+class _CompanyMembersResource(_UserSearchResource):
+    """GET /_synapse/client/user_search/v1/company_members?space_id= -> {space_id, members}."""
+
+    isLeaf = True
+
+    async def _handle_get(self, request: server.Request) -> None:
+        requester = await self._api.get_user_by_req(request)
+        space_id = _arg(request, b"space_id")
+        directory = await self._module.scope.directory(space_id, requester.user.to_string())
+        self._json(request, {
+            "space_id": space_id,
+            "members": sorted(directory.members),
+            "agents": sorted(directory.agents),
+        })
+
+
+class _RoomCompanyResource(_UserSearchResource):
+    """Только подтверждённая комната без компании получает space_id = null."""
+
+    async def _handle_get(self, request: server.Request) -> None:
+        requester = await self._api.get_user_by_req(request)
+        room_id = _arg(request, b"room_id")
+        root = await self._module.scope.resolve(room_id, requester.user.to_string())
+        self._json(request, {"room_id": room_id, "space_id": root})

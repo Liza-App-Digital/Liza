@@ -24,6 +24,7 @@ import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
+import 'package:liza/utils/transcription_error_text.dart';
 import 'package:liza/utils/transcription_service.dart';
 import '../../../utils/matrix_sdk_extensions/event_extension.dart';
 import '../../../widgets/liza_app.dart';
@@ -546,31 +547,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       // сбросил спиннер новому событию).
       if (mounted && widget.event.eventId == event.eventId) {
         setState(() => _isTranscribing = false);
-        final l10n = L10n.of(context);
-        String message;
-        if (e is TranscriptionException) {
-          switch (e.kind) {
-            case TranscriptionErrorKind.network:
-              message = l10n.transcriptionNetworkFailed;
-            case TranscriptionErrorKind.timeout:
-              message = l10n.transcriptionTimeout;
-            case TranscriptionErrorKind.auth:
-              message = l10n.transcriptionAuthFailed;
-            case TranscriptionErrorKind.serviceBusy:
-              message = l10n.transcriptionServiceBusy;
-            case TranscriptionErrorKind.decrypt:
-              message = l10n.transcriptionDecryptFailed;
-            case TranscriptionErrorKind.emptyAudio:
-              message = l10n.transcriptionEmptyAudio;
-            case TranscriptionErrorKind.tooLong:
-              message = l10n.transcriptionTooLong;
-            case TranscriptionErrorKind.server:
-            case TranscriptionErrorKind.parse:
-              message = l10n.transcriptionServerError;
-          }
-        } else {
-          message = l10n.transcriptionFailed;
-        }
+        final message = transcriptionErrorText(L10n.of(context), e);
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(message)));

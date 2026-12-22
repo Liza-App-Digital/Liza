@@ -395,6 +395,7 @@ class ChatMembersController extends State<ChatMembersPage> {
         e,
         s,
       );
+      if (!mounted) return;
       setState(() {
         error = e;
       });

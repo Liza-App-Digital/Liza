@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:matrix/matrix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/pages/chat/mini_app_interactive.dart';
@@ -9,6 +11,9 @@ import 'package:liza/pages/chat/mini_app_permissions.dart';
 import 'package:liza/widgets/app_lock.dart';
 
 const capsuleUploadPath = '?room=1&upload=1';
+
+/// Ключ SharedPreferences: appId → true (окно ОС) / false (панель в Лизе).
+const kMiniAppPlacementKey = 'liza.miniapp.placement.v1';
 
 /// Можно ли сейчас открепить mini App в окно ОС: окна поддержаны и не включён
 /// пин-код (окно ОС живёт вне экрана блокировки Лизы).
@@ -237,6 +242,45 @@ class MiniAppManager extends ChangeNotifier {
   /// по умолчанию открывается окном, в шапке панели есть «Открепить».
   bool windowsSupported = false;
 
+  /// Последний выбор человека «Прикрепить/Открепить» по appId (true — окно
+  /// ОС). Переживает закрытие крестиком и перезапуск (LABA-3259): без него
+  /// каждое новое открытие снова шло окном. Только для [MiniAppKind.miniApp]
+  /// и только по кнопке: запасная панель при сбое окна — не выбор человека.
+  final Map<String, bool> _placement = {};
+  SharedPreferences? _placementStore;
+
+  /// Подхватить сохранённые выборы (вызывает `main` при старте).
+  void loadPlacement(SharedPreferences store) {
+    _placementStore = store;
+    _placement.clear();
+    final raw = store.getString(kMiniAppPlacementKey);
+    if (raw == null) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      decoded.forEach((key, value) {
+        if (key is String && value is bool) _placement[key] = value;
+      });
+    } catch (e) {
+      Logs().w('[MiniAppManager] битый $kMiniAppPlacementKey: $e');
+    }
+  }
+
+  @visibleForTesting
+  bool? placementOf(String appId) => _placement[appId];
+
+  void _rememberPlacement(MiniAppInstance app, {required bool detached}) {
+    if (app.kind != MiniAppKind.miniApp) return;
+    if (_placement[app.appId] == detached) return;
+    _placement[app.appId] = detached;
+    _placementStore
+        ?.setString(kMiniAppPlacementKey, jsonEncode(_placement))
+        .catchError((Object e) {
+          Logs().w('[MiniAppManager] не сохранён выбор окна: $e');
+          return false;
+        });
+  }
+
   final _focusRequests = StreamController<String>.broadcast();
 
   /// appId уже открепленного app, который открыли снова: его окно надо поднять.
@@ -341,7 +385,12 @@ class MiniAppManager extends ChangeNotifier {
       return;
     }
 
-    final detached = windowsSupported && allowDetach;
+    // mini App открывается там, где человек оставил его в прошлый раз;
+    // страница и виджет — всегда окном, если окна доступны.
+    final detached =
+        windowsSupported &&
+        allowDetach &&
+        (kind != MiniAppKind.miniApp || (_placement[appId] ?? true));
     _apps.add(
       MiniAppInstance(
         appUrl: appUrl,
@@ -384,19 +433,23 @@ class MiniAppManager extends ChangeNotifier {
   );
 
   /// Открепить app из панели в отдельное окно ОС. [startPath] — страница, на
-  /// которой он сейчас (окно откроется на ней же).
-  void detach(String appId, {String? startPath}) {
+  /// которой он сейчас (окно откроется на ней же). [byUser] — нажата кнопка:
+  /// выбор запоминается для следующих открытий.
+  void detach(String appId, {String? startPath, bool byUser = false}) {
     final index = _apps.indexWhere((a) => a.appId == appId && !a.detached);
     if (index < 0) return;
+    if (byUser) _rememberPlacement(_apps[index], detached: true);
     _apps[index] = _apps[index].moved(appStartPath: startPath, detached: true);
     _pickDockedActive();
     notifyListeners();
   }
 
-  /// Вернуть app из окна ОС панелью в окно Лизы.
-  void attach(String appId, {String? startPath}) {
+  /// Вернуть app из окна ОС панелью в окно Лизы. [byUser] — нажата кнопка
+  /// «Прикрепить к Лизе» (запомнить); без него — запасная панель при сбое окна.
+  void attach(String appId, {String? startPath, bool byUser = false}) {
     final index = _apps.indexWhere((a) => a.appId == appId && a.detached);
     if (index < 0) return;
+    if (byUser) _rememberPlacement(_apps[index], detached: false);
     _apps[index] = _apps[index].moved(appStartPath: startPath, detached: false);
     _activeAppId = appId;
     notifyListeners();

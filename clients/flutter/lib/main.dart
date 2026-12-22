@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import 'package:collection/collection.dart';
 import 'package:flutter_vodozemac/flutter_vodozemac.dart' as vod;
+import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:media_kit/media_kit.dart';
@@ -18,7 +19,9 @@ import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/utils/adaptive_orientation.dart';
 import 'package:liza/utils/client_manager.dart';
+import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/file_logger.dart';
+import 'package:liza/utils/http_stack.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/notification_background_handler.dart';
@@ -50,6 +53,15 @@ Future<void> _optional(String name, FutureOr<void> Function() init) async {
   }
 }
 
+/// Все `http.Client()` и `http.get` вне Matrix-клиента («Эталон»,
+/// version-gate, статус пушей…) идут тем же стеком, что и sync
+/// ([HttpStackState]): иначе при блокировке Dart-стека датчики молчат до
+/// возврата связи. Вне iOS/macOS — обычный клиент (фабрика вызывается во
+/// внешней зоне, рекурсии нет).
+http.Client _appHttpClient() => HttpStackState.nativeSupported
+    ? CustomHttpClient.appleOrDesktopTransport()
+    : http.Client();
+
 void main([List<String> args = const []]) async {
   // Движок отдельного окна mini App (desktop_multi_window): свой лёгкий
   // MaterialApp, а не вторая Лиза — до любой инициализации ниже.
@@ -58,7 +70,7 @@ void main([List<String> args = const []]) async {
     return;
   }
   runZonedGuarded(
-    () async {
+    () => http.runWithClient(() async {
       if (PlatformInfos.isAndroid) {
         final port = mainIsolateReceivePort = ReceivePort();
         IsolateNameServer.removePortNameMapping(AppConfig.mainIsolatePortName);
@@ -88,6 +100,8 @@ void main([List<String> args = const []]) async {
 
       // Initialize file logger early to capture all startup logs
       await _optional('FileLogger', FileLogger.instance.init);
+      // До первого HTTP-запроса: стек выбирается по прошлому удачному sync.
+      await _optional('http stack', HttpStackState.load);
 
       // Инициализируем libmpv-бэкенд для media_kit (видео-плеер в чате)
       // и регистрируем его же как backend для just_audio на Windows/Linux.
@@ -279,7 +293,7 @@ void main([List<String> args = const []]) async {
       } finally {
         slowBoot.cancel();
       }
-    },
+    }, _appHttpClient),
     (error, stackTrace) {
       debugPrint('[ZONE_ERROR] $error');
       debugPrint('[ZONE_ERROR] $stackTrace');
@@ -357,7 +371,10 @@ Future<void> startGui(List<Client> clients, SharedPreferences store) async {
   // flutter_inappwebview не работает).
   final miniApps = MiniAppManager.instance;
   miniApps.windowsSupported = PlatformInfos.isMacOS || PlatformInfos.isWindows;
-  if (miniApps.windowsSupported) MiniAppWindows.instance.start();
+  if (miniApps.windowsSupported) {
+    miniApps.loadPlacement(store);
+    MiniAppWindows.instance.start();
+  }
 
   runApp(LizaApp(clients: clients, pincode: pin, store: store));
 }

@@ -597,7 +597,11 @@ class MiniAppWindows {
           args,
         ).createInviteLink(args['start_path'] as String?);
       case 'attach':
-        _manager.attach(appId, startPath: args['start_path'] as String?);
+        _manager.attach(
+          appId,
+          startPath: args['start_path'] as String?,
+          byUser: true,
+        );
         // Окно Лизы могли закрыть (на macOS оно лишь скрыто) — панель
         // появится в нём, показываем его.
         if (defaultTargetPlatform == TargetPlatform.macOS) {

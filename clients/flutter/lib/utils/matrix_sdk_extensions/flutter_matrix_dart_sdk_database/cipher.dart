@@ -250,6 +250,15 @@ bool _lockedBootCounted = false;
 @visibleForTesting
 void resetLockedBootCountedForTest() => _lockedBootCounted = false;
 
+/// На macOS null-чтение — это `errSecItemNotFound`: элемент пропал или
+/// недоступен новой подписи. Настоящая блокировка Мака приходит ошибкой
+/// `-25308` и до счётчика не доходит. Лизу на Маке не перезапускают сутками,
+/// поэтому там повторы внутри процесса засчитываются (с тем же разносом
+/// ≥10 минут). Иначе экран сбоя держался 3 дня до неизбежного пересоздания
+/// (GlitchTip #2416/#2425, 18–21.12, сборка 3835).
+@visibleForTesting
+bool countInProcessLockedRetries = PlatformInfos.isMacOS;
+
 /// Persist and return the consecutive count of launches where the Keychain
 /// returned null while a DB existed. Stored in SharedPreferences (a plist,
 /// not the Keychain) so it stays readable even when the Keychain does not.
@@ -257,7 +266,9 @@ Future<int> _incrementKeychainLockedBootCount() async {
   try {
     final prefs = await SharedPreferences.getInstance();
     final current = prefs.getInt(_keychainLockedBootCountKey) ?? 0;
-    if (_lockedBootCounted) return current < 1 ? 1 : current;
+    if (_lockedBootCounted && !countInProcessLockedRetries) {
+      return current < 1 ? 1 : current;
+    }
     _lockedBootCounted = true;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final next = nextLaunchCount(

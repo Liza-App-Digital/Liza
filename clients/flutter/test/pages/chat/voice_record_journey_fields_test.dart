@@ -206,7 +206,7 @@ void main() {
       _Recorder recorder, {
       required Future<void> Function() during,
     }) async {
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       await tester.pump();
       await tester.runAsync(during);
       await tester.runAsync(() async {
@@ -227,7 +227,7 @@ void main() {
     ) async {
       final recorder = _Recorder(-35);
       final state = await pumpModel(tester, recorder);
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       var attempts = 0;
       late Future<void> firstSend;
       await tester.runAsync(() async {
@@ -318,7 +318,7 @@ void main() {
       final state = await pumpModel(tester, recorder);
       state.didChangeAppLifecycleState(AppLifecycleState.paused);
 
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       await tester.pump();
       state.didChangeAppLifecycleState(AppLifecycleState.paused);
       state.cancel();

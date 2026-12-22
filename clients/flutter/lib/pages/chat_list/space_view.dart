@@ -570,22 +570,10 @@ class _SpaceViewState extends State<SpaceView> {
                   children: [
                     const Icon(Icons.info_outline),
                     const SizedBox(width: 12),
-                    Text(L10n.of(context).details),
+                    Flexible(child: Text(L10n.of(context).details)),
                   ],
                 ),
               ),
-              if (isAdmin)
-                PopupMenuItem(
-                  value: SpaceActions.newSubspace,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      const Icon(Icons.workspaces_outlined),
-                      const SizedBox(width: 12),
-                      Text(L10n.of(context).newSubSpace),
-                    ],
-                  ),
-                ),
               if (isAdmin)
                 PopupMenuItem(
                   value: SpaceActions.settings,
@@ -594,7 +582,7 @@ class _SpaceViewState extends State<SpaceView> {
                     children: [
                       const Icon(Icons.settings_outlined),
                       const SizedBox(width: 12),
-                      Text(L10n.of(context).settings),
+                      Flexible(child: Text(L10n.of(context).settings)),
                     ],
                   ),
                 ),
@@ -610,7 +598,7 @@ class _SpaceViewState extends State<SpaceView> {
                     children: [
                       const Icon(Icons.person_add_outlined),
                       const SizedBox(width: 12),
-                      Text(L10n.of(context).invite),
+                      Flexible(child: Text(L10n.of(context).invite)),
                     ],
                   ),
                 ),
@@ -625,9 +613,11 @@ class _SpaceViewState extends State<SpaceView> {
                     children: [
                       const Icon(Icons.group_outlined),
                       const SizedBox(width: 12),
-                      Text(
-                        L10n.of(context).countParticipants(
-                          room?.summary.mJoinedMemberCount ?? 1,
+                      Flexible(
+                        child: Text(
+                          L10n.of(context).countParticipants(
+                            room?.summary.mJoinedMemberCount ?? 1,
+                          ),
                         ),
                       ),
                     ],
@@ -641,7 +631,11 @@ class _SpaceViewState extends State<SpaceView> {
                     children: [
                       const Icon(Icons.support_agent_outlined),
                       const SizedBox(width: 12),
-                      Text(leaveActionLabel(L10n.of(context), leaveKind)),
+                      Flexible(
+                        child: Text(
+                          leaveActionLabel(L10n.of(context), leaveKind),
+                        ),
+                      ),
                     ],
                   ),
                 )
@@ -657,7 +651,11 @@ class _SpaceViewState extends State<SpaceView> {
                             : Icons.logout_outlined,
                       ),
                       const SizedBox(width: 12),
-                      Text(leaveActionLabel(L10n.of(context), leaveKind)),
+                      Flexible(
+                        child: Text(
+                          leaveActionLabel(L10n.of(context), leaveKind),
+                        ),
+                      ),
                     ],
                   ),
                 ),

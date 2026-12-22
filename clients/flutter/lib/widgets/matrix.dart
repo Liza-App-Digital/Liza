@@ -48,6 +48,7 @@ import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/network_recovery_trigger.dart';
+import 'package:liza/utils/sync_stall_watch.dart';
 import 'package:liza/utils/failed_send_retry_service.dart';
 import 'package:liza/utils/ghost_room_prune.dart';
 import 'package:liza/utils/platform_infos.dart';
@@ -573,6 +574,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   final onDmHydrateSub = <String, StreamSubscription>{};
   final _dmHeroHydrators = <String, DmHeroHydrator>{};
   NetworkRecoveryTrigger? _networkRecoveryTrigger;
+  SyncStallWatch? _syncStallWatch;
   FailedSendRetryService? _failedSendRetryService;
 
   String? _cachedPassword;
@@ -1124,6 +1126,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     // созданием новых.
     _failedSendRetryService?.dispose();
     _networkRecoveryTrigger?.dispose();
+    _syncStallWatch?.dispose();
 
     for (final c in widget.clients) {
       _registerSubs(c.clientName);
@@ -1204,6 +1207,16 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       stream: Connectivity().onConnectivityChanged,
       onRefresh: _refreshHttpClients,
       isMobile: PlatformInfos.isMobile,
+    )..start();
+
+    // Sync стоит на экране дольше минуты — честный статус, переключение
+    // HTTP-стека и событие «Эталона» `sync_stall` (инцидент 18.12: ~5 ч
+    // «Ожидание сервера» на LTE, пока Dart-соединения не доходили).
+    _syncStallWatch = SyncStallWatch(
+      statuses: client.onSyncStatus.stream,
+      isActive: () => client.isLogged(),
+      isForeground: () => _appForeground,
+      onSwitchStack: _refreshHttpClients,
     )..start();
 
     // Авто-досыл упавших голосовых/медиа при возврате связи (флап без VPN):
@@ -1305,6 +1318,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
               state != AppLifecycleState.detached)
         : (state != AppLifecycleState.inactive &&
               state != AppLifecycleState.paused);
+    if (foreground != _appForeground) {
+      foreground
+          ? _syncStallWatch?.onForeground()
+          : _syncStallWatch?.onBackground();
+    }
     _appForeground = foreground;
     _syncActiveRoomToNative();
     for (final client in widget.clients) {
@@ -1656,6 +1674,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _pushReportTimer?.cancel();
     _pushIncidentExporter?.dispose();
     _networkRecoveryTrigger?.dispose();
+    _syncStallWatch?.dispose();
     _failedSendRetryService?.dispose();
     client.httpClient.close();
     // Сначала обрываем автозапуск (in-flight подготовку), затем гасим активный

@@ -313,7 +313,7 @@ void main() {
         final recorder = _FakeRecorder(stopPath: null);
         final state = await pumpModel(tester, recorder);
 
-        await tester.runAsync(() => state.startRecording(room));
+        await tester.runAsync(() => state.startRecording(room.client));
         await tester.pump();
         expect(find.text('recording'), findsOneWidget);
         expect(VoiceRecordingGuard.notifier.value, isNotNull);
@@ -347,7 +347,7 @@ void main() {
         final recorder = _FailingStartRecorder();
         final state = await pumpModel(tester, recorder, isWindows: true);
 
-        await tester.runAsync(() => state.startRecording(room));
+        await tester.runAsync(() => state.startRecording(room.client));
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
@@ -373,7 +373,7 @@ void main() {
         isWindows: false,
       );
 
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       await tester.pumpAndSettle();
 
       expect(find.textContaining('0x80070005'), findsOneWidget);
@@ -386,7 +386,7 @@ void main() {
         final recorder = _PendingPermissionRecorder();
         final state = await pumpModel(tester, recorder);
 
-        final started = state.startRecording(room);
+        final started = state.startRecording(room.client);
         await tester.pumpWidget(const SizedBox());
         recorder.permission.complete(false);
         await tester.runAsync(() => started);
@@ -403,7 +403,7 @@ void main() {
       final recorder = _FakeRecorder(stopPath: '/tmp/recording1.ogg');
       final state = await pumpModel(tester, recorder);
 
-      await tester.runAsync(() => state.startRecording(room));
+      await tester.runAsync(() => state.startRecording(room.client));
       await tester.pump();
       state.duration = const Duration(seconds: 3);
 
