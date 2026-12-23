@@ -17,7 +17,6 @@ import 'package:liza/pages/login/login.dart';
 import '../../test/utils/test_client.dart';
 import 'package:liza/pages/homeserver_picker/login_entry_actions.dart';
 import 'package:liza/pages/homeserver_picker/login_entry_description.dart';
-import 'package:liza/pages/homeserver_picker/reviewer_login_link.dart';
 import 'package:liza/utils/phone_country_resolver.dart';
 
 import 'e2e_shots.dart';
@@ -85,7 +84,6 @@ void main() {
                         countryResolver: const NoopPhoneCountryResolver(),
                       ),
                     ),
-                    ReviewerLoginLink(onPressed: () {}),
                     const SizedBox(height: 16),
                   ],
                 ),

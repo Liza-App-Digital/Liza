@@ -119,11 +119,20 @@ abstract class AppRoutes {
     ),
     GoRoute(
       path: '/home',
-      pageBuilder: (context, state) => defaultPageBuilder(
-        context,
-        state,
-        const HomeserverPicker(addMultiAccount: false),
-      ),
+      pageBuilder: (context, state) {
+        final seed =
+            LoginEntrySeed.fromExtra(state.extra) ??
+            DemoAuthFlow.takeLastEnteredSeed();
+        return defaultPageBuilder(
+          context,
+          state,
+          HomeserverPicker(
+            addMultiAccount: false,
+            initialPhone: seed?.phone,
+            initialPhoneError: seed?.phoneError,
+          ),
+        );
+      },
       redirect: loggedInRedirect,
       routes: [
         GoRoute(
@@ -500,11 +509,19 @@ abstract class AppRoutes {
                     GoRoute(
                       path: 'addaccount',
                       redirect: loggedOutRedirect,
-                      pageBuilder: (context, state) => defaultPageBuilder(
-                        context,
-                        state,
-                        const HomeserverPicker(addMultiAccount: true),
-                      ),
+                      pageBuilder: (context, state) {
+                        final seed = LoginEntrySeed.fromExtra(state.extra);
+                        return defaultPageBuilder(
+                          context,
+                          state,
+                          HomeserverPicker(
+                            addMultiAccount: true,
+                            initialPhone: seed?.phone,
+                            initialPhoneError: seed?.phoneError,
+                            returnTo: state.uri.queryParameters['from'],
+                          ),
+                        );
+                      },
                       routes: [
                         GoRoute(
                           path: 'login',

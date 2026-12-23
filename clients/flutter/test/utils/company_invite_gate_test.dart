@@ -1,25 +1,23 @@
-// Страж задачи 13 (спека 2026-10-14-search-sections-and-company-invite-admin-only):
-// в компании приглашают только те, кому разрешено настройкой (по умолчанию —
-// админы); кнопка видна всем, без права — плашка «У вас недостаточно прав для
-// приглашения пользователей». На общем инстансе (users.liza.ru) и на старом
-// сервере без поля `company` — поведение прежнее.
+// В компании приглашают только те, кому разрешено настройкой (по умолчанию —
+// админы). С 22.12 (звонок с Надеждой) у остальных входов «Пригласить» и
+// «Получить ссылку-приглашение» нет вовсе; правило 14.10 «кнопка видна всем,
+// без права плашка» отменено. Плашка осталась у ссылок «в Лизу» и QR профиля и
+// у экрана, открытого до смены прав. Право считается по корню компании, в том
+// числе чужой; общий инстанс и комнаты вне компании — поведение прежнее.
 //
-// Входы проверяются на РЕАЛЬНЫХ функциях/виджетах: LizaShare.shareInvitePeople
-// и shareInviteLink («Пригласить людей», ссылка в Лизу), реальный SpaceView (⋮
-// → «Пригласить»), гейт ensureCanInviteToSpace, через который идут оба входа
-// деталей пространства (chat_details_view.dart — экран требует полного
-// контроллера, поэтому его проводка закреплена source-ассертом ниже).
+// Входы проверяются на РЕАЛЬНЫХ виджетах: детали (ChatDetailsView), ⋮
+// пространства (SpaceView), полоса компании (CompanyContextBar), QR экрана
+// «Новый чат» и деталей лички, LizaShare.*.
 //
-// Red-proof: убрать `if (!ensureCanInviteToLiza(context)) return;` из
-// liza_share.dart → падают кейсы «участник компании» обоих входов (плашки нет,
-// открывается загрузка); заменить `showInvite` на `canSeeMembers` в
-// space_view.dart → падает «участник компании видит Пригласить»; вернуть
-// `company` → false в SingleSpaceService → падает разбор поля.
+// Red-proof: до правки 22.12 кейсы «входа нет» красные (пункты видны всем);
+// убрать ensureCanInviteToLiza у QR → красные «QR…: участник».
 //
 // ledger:RL-space-invite-admin-only
 // AC:RL-space-invite-admin-only/1 AC:RL-space-invite-admin-only/2
 // AC:RL-space-invite-admin-only/3 AC:RL-space-invite-admin-only/4
 // AC:RL-space-invite-admin-only/5 AC:RL-space-invite-admin-only/6
+// AC:RL-space-invite-admin-only/11 AC:RL-space-invite-admin-only/12
+// AC:RL-space-invite-admin-only/13
 // guard.render:real-widget
 
 import 'dart:io';
@@ -32,12 +30,21 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
+import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/config/setting_keys.dart';
+import 'package:liza/pages/chat_details/chat_details.dart';
+import 'package:liza/pages/chat_details/chat_details_view.dart';
+import 'package:liza/pages/chat_members/chat_members.dart';
+import 'package:liza/pages/chat_members/chat_members_view.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
+import 'package:liza/pages/chat_list/chat_list_header.dart';
+import 'package:liza/pages/chat_list/company_context_bar.dart';
+import 'package:liza/pages/chat_list/create_menu_sections.dart';
+import 'package:liza/pages/new_private_chat/new_private_chat.dart';
 import 'package:liza/pages/chat_list/chat_list_item.dart';
 import 'package:liza/utils/composer_draft.dart';
 import 'package:liza/pages/chat_list/space_view.dart';
@@ -47,6 +54,7 @@ import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/knock_requests.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/single_space_service.dart';
+import 'package:liza/widgets/chat_settings_popup_menu.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
 import 'test_client.dart';
@@ -85,6 +93,31 @@ class _TestMatrixState extends liza_matrix.MatrixState {
 
   @override
   SharedPreferences get store => _store;
+
+  @override
+  liza_matrix.Matrix get widget =>
+      liza_matrix.Matrix(clients: [_client], store: _store);
+}
+
+class _Header extends ChatListController {
+  _Header(this._space);
+  final Room? _space;
+  @override
+  Room? get activeSpaceRoom => _space;
+}
+
+class _Members extends ChatMembersController {
+  _Members(this._id);
+  final String _id;
+  @override
+  ChatMembersPage get widget => ChatMembersPage(roomId: _id);
+}
+
+class _Details extends ChatDetailsController {
+  _Details(this._id);
+  final String _id;
+  @override
+  ChatDetails get widget => ChatDetails(roomId: _id);
 }
 
 class _ChatListActions extends ChatListController {
@@ -519,7 +552,8 @@ void main() {
   // Реальный SpaceView: ⋮ → «Пригласить».
   const spaceRoles = <(String, bool, int, bool, String)>[
     // (кейс, company, ownLevel, пункт виден, результат тапа)
-    ('компания, участник PL0', true, 0, true, _notAllowed),
+    ('компания, участник PL0', true, 0, false, ''),
+    ('компания, модератор PL50', true, 50, false, ''),
     ('компания, админ PL99', true, 99, true, 'INVITE'),
     ('общий инстанс, участник PL0', false, 0, false, ''),
     ('общий инстанс, модератор PL50', false, 50, true, 'INVITE'),
@@ -598,18 +632,310 @@ void main() {
     expect(find.text(_notAllowed), findsOneWidget);
   });
 
-  test('детали пространства: оба входа видны в компании и гейтятся '
-      'ensureCanInviteToSpace (source)', () {
-    final src = File(
-      'lib/pages/chat_details/chat_details_view.dart',
-    ).readAsStringSync().replaceAll(RegExp(r'\s+'), ' ');
-    expect(src, contains('(room.canInvite || companySpace)'));
-    expect(src, contains('(canManageInviteLink || companySpace)'));
-    expect(
-      RegExp(r'ensureCanInviteToSpace\(context, room\)').allMatches(src).length,
-      2,
+  // ── детали: ссылка и «Пригласить контакт» ──────────────────────────────
+
+  /// Группа/канал [id], пользователь в ней модератор: порога комнаты хватает,
+  /// решает только право компании.
+  Room addChat(String id, {bool channel = false, int own = 50}) {
+    final room = Room(id: id, client: client, membership: Membership.join);
+    state(room, EventTypes.RoomCreate, {
+      if (channel) 'com.liza.chat.type': channelChatType,
+    });
+    state(room, EventTypes.RoomName, {'name': 'Рабочий'});
+    state(room, EventTypes.RoomPowerLevels, {
+      'users': {client.userID!: own},
+      'users_default': 0,
+      'invite': 50,
+    });
+    client.rooms.add(room);
+    return room;
+  }
+
+  Future<void> pumpDetails(
+    WidgetTester tester,
+    Room room, {
+    required bool company,
+    String? mainId,
+  }) async {
+    tester.view.physicalSize = const Size(900, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      app(
+        ChatDetailsView(_Details(room.id), capsulesLoader: (_) async => null),
+        company: company,
+        mainId: mainId,
+      ),
     );
+    await settle(tester);
+    expect(find.byType(ChatSettingsPopupMenu), findsOneWidget);
+  }
+
+  const linkText = 'Получить ссылку-приглашение';
+  const contactText = 'Пригласить контакт';
+
+  // (кейс, домен корня, company, порог invite компании, уровень в компании,
+  //  ссылка видна)
+  final rights = <(String, String?, bool, int?, int, bool)>[
+    ('участник, приглашают админы', null, true, 99, 0, false),
+    ('модератор, приглашают админы', null, true, 99, 50, false),
+    ('админ, приглашают админы', null, true, 99, 99, true),
+    ('участник, приглашают модераторы', null, true, 50, 0, false),
+    ('модератор, приглашают модераторы', null, true, 50, 50, true),
+    ('участник, приглашают все', null, true, 0, 0, true),
+    ('участник, порог не задан', null, true, null, 0, true),
+    ('гость чужой компании', 'other.invalid', true, 99, 0, false),
+    ('гость с общего сервера', 'other.invalid', false, 99, 0, false),
+    ('общий сервер, участник', null, false, 99, 0, true),
+    ('место на user.liza.ru', 'user.liza.ru', true, 99, 0, true),
+    ('место на bots.liza.ru', 'bots.liza.ru', true, 99, 0, true),
+  ];
+  for (final place in ['группа', 'канал', 'подпространство', 'компания']) {
+    for (final (label, domain, company, invite, own, visible) in rights) {
+      testWidgets('детали, $place: $label → ${visible ? 'ссылка есть' : 'нет'} '
+          '(AC:RL-space-invite-admin-only/11)', (tester) async {
+        final d = domain ?? userDomain();
+        final rootId = '!root:$d';
+        const childId = '!child:third.invalid';
+        final root = addSpace(
+          rootId,
+          ownLevel: own,
+          invite: invite,
+          children: [if (place != 'компания') childId],
+        );
+        final room = switch (place) {
+          'группа' => addChat(childId),
+          'канал' => addChat(childId, channel: true),
+          'подпространство' => addSpace(childId, ownLevel: 50, invite: 50),
+          _ => root,
+        };
+        await pumpDetails(tester, room, company: company, mainId: rootId);
+        // Порог самого места действует как раньше: в компании он же и есть
+        // порог корня (без поля ссылке нужен 50, приглашению — 0).
+        final isRoot = place == 'компания';
+        final isChat = place == 'группа' || place == 'канал';
+        expect(
+          find.text(linkText),
+          visible && (!isRoot || own >= (invite ?? 50))
+              ? findsOneWidget
+              : findsNothing,
+        );
+        // «Пригласить контакт» в чате — прежнее правило самого чата.
+        expect(
+          find.text(contactText),
+          isChat || (visible && (!isRoot || own >= (invite ?? 0)))
+              ? findsOneWidget
+              : findsNothing,
+        );
+      });
+    }
+  }
+
+  testWidgets('детали: группа вне компании и группа, корень которой клиенту '
+      'не виден, — правило самой группы', (tester) async {
+    final d = userDomain();
+    addSpace('!main:$d', ownLevel: 0, invite: 99);
+    final outside = addChat('!outside:$d');
+    await pumpDetails(tester, outside, company: true, mainId: '!main:$d');
+    expect(find.text(linkText), findsOneWidget);
+    final member = addChat('!member:$d', own: 0);
+    await pumpDetails(tester, member, company: true, mainId: '!main:$d');
+    expect(find.text(linkText), findsNothing);
+    expect(find.text(contactText), findsNothing);
   });
+
+  for (final (label, own, visible) in const [
+    ('без права компании', 0, false),
+    ('с правом компании', 99, true),
+  ]) {
+    testWidgets('участники подпространства, $label: иконка приглашения '
+        '${visible ? 'есть' : 'скрыта'} (AC:RL-space-invite-admin-only/11)', (
+      tester,
+    ) async {
+      final id = '!root:${userDomain()}';
+      addSpace(id, ownLevel: own, invite: 99, children: ['!sub:x.y']);
+      final sub = addSpace('!sub:x.y', ownLevel: 50, invite: 50);
+      await tester.pumpWidget(
+        app(
+          ChatMembersView(_Members(sub.id)..error = Exception('x')),
+          company: true,
+          mainId: id,
+        ),
+      );
+      await settle(tester);
+      expect(
+        find.byIcon(Icons.person_add_outlined),
+        visible ? findsOneWidget : findsNothing,
+      );
+    });
+  }
+
+  testWidgets('чат mini App в компании: ссылка по правилу самого чата, право '
+      'компании не нужно (AC:RL-space-invite-admin-only/11)', (tester) async {
+    final id = '!root:${userDomain()}';
+    addSpace(id, ownLevel: 0, invite: 99, children: ['!app:x.y']);
+    final launcher = addChat('!app:x.y');
+    await pumpDetails(tester, launcher, company: true, mainId: id);
+    expect(find.text(linkText), findsNothing);
+    state(launcher, 'com.liza.miniapp.config', {
+      'app_url': 'https://app.example.invalid',
+    });
+    await pumpDetails(tester, launcher, company: true, mainId: id);
+    expect(find.text(linkText), findsOneWidget);
+  });
+
+  testWidgets('экран открыт до смены прав: тап по ссылке — плашка, диалога '
+      'нет (AC:RL-space-invite-admin-only/11)', (tester) async {
+    final id = '!root:${userDomain()}';
+    final root = addSpace(id, ownLevel: 99, invite: 99, children: ['!g:x.y']);
+    final group = addChat('!g:x.y');
+    await pumpDetails(tester, group, company: true, mainId: id);
+    state(root, EventTypes.RoomPowerLevels, {
+      'users': {client.userID!: 0},
+      'invite': 99,
+    });
+    await tester.tap(find.text(linkText));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(_notAllowed), findsOneWidget);
+    expect(find.byType(Dialog), findsNothing);
+    await settle(tester);
+  });
+
+  // ── полоса компании и «+» ──────────────────────────────────────────────
+
+  for (final (label, own, visible) in [
+    ('участник', 0, false),
+    ('модератор', 50, false),
+    ('админ', 99, true),
+  ]) {
+    for (final inSubspace in [false, true]) {
+      testWidgets('полоса компании, $label, подпространство: $inSubspace → '
+          '${visible ? 'есть' : 'нет'} «Пригласить» '
+          '(AC:RL-space-invite-admin-only/12)', (tester) async {
+        final d = userDomain();
+        final root = addSpace(
+          '!root:$d',
+          ownLevel: own,
+          invite: 99,
+          children: ['!sub:$d'],
+        );
+        // В подпространстве пользователь — создатель: решает право компании.
+        final sub = addSpace('!sub:$d', ownLevel: 100, invite: 50);
+        await tester.pumpWidget(
+          app(
+            Scaffold(
+              body: CompanyContextBar(
+                space: inSubspace ? sub : root,
+                showBackButton: false,
+                onBack: () {},
+                onAction: (_) {},
+              ),
+            ),
+            company: true,
+            mainId: root.id,
+          ),
+        );
+        await settle(tester);
+        await tester.tap(find.byType(PopupMenuButton<SpaceActions>));
+        await settle(tester);
+        expect(find.byType(PopupMenuItem<SpaceActions>), findsWidgets);
+        expect(
+          find.text('Пригласить в компанию'),
+          visible ? findsOneWidget : findsNothing,
+        );
+      });
+    }
+  }
+
+  for (final (label, active, own, visible) in [
+    ('участник, компания выбрана', true, 0, false),
+    ('админ, компания выбрана', true, 99, true),
+    ('участник, компания не выбрана', false, 0, true),
+  ]) {
+    testWidgets('«+» в шапке: $label → ${visible ? 'есть' : 'нет'} приглашения '
+        '(AC:RL-space-invite-admin-only/12)', (tester) async {
+      await AppSettings.init(loadWebConfigFile: false);
+      final root = addSpace('!root:${userDomain()}', ownLevel: own, invite: 99);
+      final controller = _Header(active ? root : null);
+      addTearDown(controller.searchController.dispose);
+      addTearDown(controller.searchFocusNode.dispose);
+      await tester.pumpWidget(
+        app(
+          Scaffold(
+            body: CustomScrollView(
+              slivers: [ChatListHeader(controller: controller)],
+            ),
+          ),
+          company: true,
+          mainId: root.id,
+        ),
+      );
+      await settle(tester);
+      final finder = find.byType(PopupMenuButton<CreateMenuAction>);
+      final items = tester
+          .widget<PopupMenuButton<CreateMenuAction>>(finder)
+          .itemBuilder(tester.element(finder))
+          .whereType<PopupMenuItem<CreateMenuAction>>()
+          .map((item) => item.value);
+      expect(items, contains(CreateMenuAction.group));
+      expect(items.contains(CreateMenuAction.invite), visible);
+    });
+  }
+
+  // ── QR профиля ─────────────────────────────────────────────────────────
+
+  for (final (label, company, own, blocked) in roles) {
+    testWidgets('QR «Новый чат»: $label → ${blocked ? 'плашка' : 'поток'} '
+        '(AC:RL-space-invite-admin-only/13)', (tester) async {
+      final mainId = '!main:${userDomain()}';
+      addSpace(mainId, ownLevel: own, invite: 99);
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        app(const NewPrivateChat(), company: company, mainId: mainId),
+      );
+      await settle(tester);
+      await tester.tap(find.byType(PrettyQrView));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(_notAllowed), blocked ? findsOneWidget : findsNothing);
+      expect(find.byType(Dialog), blocked ? findsNothing : findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await settle(tester);
+    });
+
+    testWidgets('QR в деталях лички: $label → '
+        '${blocked ? 'плашка' : 'поток'} '
+        '(AC:RL-space-invite-admin-only/13)', (tester) async {
+      final mainId = '!main:${userDomain()}';
+      addSpace(mainId, ownLevel: own, invite: 99);
+      final dm = addChat('!dm:${userDomain()}');
+      client.accountData['m.direct'] = BasicEvent(
+        type: 'm.direct',
+        content: {
+          '@ira:example.invalid': [dm.id],
+        },
+      );
+      expect(dm.isDirectChat, isTrue);
+      await tester.pumpWidget(
+        app(
+          ChatDetailsView(_Details(dm.id), capsulesLoader: (_) async => null),
+          company: company,
+          mainId: mainId,
+        ),
+      );
+      await settle(tester);
+      await tester.tap(find.byIcon(Icons.qr_code_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(_notAllowed), blocked ? findsOneWidget : findsNothing);
+      expect(find.byType(Dialog), blocked ? findsNothing : findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await settle(tester);
+    });
+  }
 
   test(
     'поиск людей не зависит от права приглашать — рядовой участник '

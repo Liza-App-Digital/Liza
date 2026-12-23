@@ -46,10 +46,13 @@ Future<String?> showRoomNameInputDialog(
   BuildContext context, {
   required String currentName,
   required String computedName,
+  bool isCompany = false,
 }) async {
   final name = await showTextInputDialog(
     context: context,
-    title: L10n.of(context).changeTheNameOfTheGroup,
+    title: isCompany
+        ? L10n.of(context).changeTheNameOfTheCompany
+        : L10n.of(context).changeTheNameOfTheGroup,
     okLabel: L10n.of(context).ok,
     cancelLabel: L10n.of(context).cancel,
     initialText: currentName,
@@ -235,6 +238,7 @@ class ChatDetailsController extends State<ChatDetails> {
       computedName: room.getLocalizedDisplayname(
         MatrixLocals(L10n.of(context)),
       ),
+      isCompany: room.isSpace,
     );
     final name = roomRenameTarget(input, currentName: room.name);
     if (name == null || !mounted) return;
@@ -662,11 +666,15 @@ class ChatDetailsController extends State<ChatDetails> {
       context: context,
       title: room.isChannel
           ? L10n.of(context).setChannelDescription
+          : room.isSpace
+          ? L10n.of(context).setCompanyDescription
           : L10n.of(context).setChatDescription,
       okLabel: L10n.of(context).ok,
       cancelLabel: L10n.of(context).cancel,
       hintText: room.isChannel
           ? L10n.of(context).noChannelDescriptionYet
+          : room.isSpace
+          ? L10n.of(context).noCompanyDescriptionYet
           : L10n.of(context).noChatDescriptionYet,
       initialText: room.topic,
       minLines: 4,
@@ -683,6 +691,8 @@ class ChatDetailsController extends State<ChatDetails> {
           content: Text(
             room.isChannel
                 ? L10n.of(context).channelDescriptionHasBeenChanged
+                : room.isSpace
+                ? L10n.of(context).companyDescriptionHasBeenChanged
                 : L10n.of(context).chatDescriptionHasBeenChanged,
           ),
         ),
@@ -717,7 +727,9 @@ class ChatDetailsController extends State<ChatDetails> {
         ? actions.single.value
         : await showModalActionPopup<AvatarAction>(
             context: context,
-            title: L10n.of(context).editRoomAvatar,
+            title: room?.isSpace == true
+                ? L10n.of(context).editCompanyAvatar
+                : L10n.of(context).editRoomAvatar,
             cancelLabel: L10n.of(context).cancel,
             actions: actions,
           );

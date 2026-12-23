@@ -10,6 +10,10 @@ import 'package:liza/utils/composer_draft.dart';
 import 'package:liza/utils/journey_bot_wait.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/new_request_transition.dart';
+import 'package:liza/utils/pending_send_echo.dart';
+import 'package:liza/utils/upload_error_classifier.dart';
+import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/utils/wait_for_room_in_sync.dart';
 import 'package:liza/widgets/matrix.dart';
 
 /// Сколько ждём вступления Лизы в созданный чат запроса.
@@ -92,6 +96,93 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     }
     messenger.showSnackBar(SnackBar(content: Text(errorText)));
   }
+  NewRequestTransition.arm(roomId);
+  router.go('/rooms/$roomId');
+  return true;
+}
+
+/// Голос с «Нового запроса» (LABA-3257) — как голосовое в чате: открывается чат
+/// запроса, первым сообщением в нём голосовое. Лиза отвечает по его расшифровке:
+/// пикап вопроса в liza-memory принимает и голосовое.
+///
+/// Голосовое в черновик не положить, поэтому комнату ждём в sync. Вступления Лизы
+/// ждём, чтобы голосовое пришло ей апдейтом; не вступила — найдёт его в истории.
+/// Отправка не ждёт загрузки: сбой оставляет пузырь с повтором, как в чате.
+Future<bool> sendNewLizaVoiceRequest(
+  BuildContext context,
+  MatrixAudioFile file, {
+  required int duration,
+  required List<int> waveform,
+  // Повтор после сбоя идёт в уже созданный чат, а не плодит новый.
+  String? roomId,
+  ValueChanged<String>? onRoomCreated,
+}) async {
+  final client = Matrix.of(context).client;
+  final title = L10n.of(context).newLizaRequest;
+  final errorText = L10n.of(context).oopsSomethingWentWrong;
+  final router = GoRouter.of(context);
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    // Чат прошлой попытки удалили — повтор идёт в новый, иначе вечный сбой.
+    if (roomId != null && !(await client.getJoinedRooms()).contains(roomId)) {
+      roomId = null;
+    }
+    if (roomId == null) {
+      roomId = await createLizaRequestRoom(
+        client,
+        MatrixState.lizaMxid,
+        title: title,
+        firstMessage: true,
+      );
+      onRoomCreated?.call(roomId);
+    }
+  } catch (e, s) {
+    Logs().w('[LizaRequest] чат-запрос для голосового не создан', e, s);
+    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    return false;
+  }
+  final room = await waitForRoomInSync(client, roomId, timeout: lizaJoinTimeout)
+      ? client.getRoomById(roomId)
+      : null;
+  if (room == null) {
+    Logs().w('[LizaRequest] чат-запрос $roomId не пришёл в sync');
+    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    return false;
+  }
+  if (!await waitForMemberJoin(
+    client,
+    roomId,
+    MatrixState.lizaMxid,
+    timeout: lizaJoinTimeout,
+  )) {
+    JourneyBotWait.requestNoJoin(lizaJoinTimeout);
+  }
+  final txid = client.generateUniqueTransactionId();
+  // Как onVoiceMessageSend в чате: при сбое байты возвращаются для повтора (LABA-2239).
+  sendFileEventWithPendingBytes(
+        room,
+        file,
+        txid: txid,
+        extraContent: {
+          'info': {...file.info, 'duration': duration},
+          'org.matrix.msc3245.voice': {},
+          'org.matrix.msc1767.audio': {
+            'duration': duration,
+            'waveform': waveform,
+          },
+        },
+      )
+      .then((eventId) {
+        if (eventId == null) room.pendingSendFiles[txid] = file;
+      })
+      .catchError((Object e) {
+        room.pendingSendFiles[txid] = file;
+        UploadProgressTracker.instance.reportErrorKind(
+          txid,
+          classifyUploadError(e),
+        );
+        Logs().w('[LizaRequest] голосовое в $roomId не отправлено', e);
+      });
   NewRequestTransition.arm(roomId);
   router.go('/rooms/$roomId');
   return true;

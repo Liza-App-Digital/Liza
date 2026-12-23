@@ -153,6 +153,72 @@ void main() {
     expect(completed, isEmpty);
   });
 
+  testWidgets('правка цифры в заполненной ячейке не стирает соседние', (
+    tester,
+  ) async {
+    final completed = await pump(tester);
+    await tester.enterText(cellFinder().first, '12345');
+    await tester.pump();
+    // Имитируем ввод «9» в уже заполненную 2-ю ячейку («2» -> «29»).
+    await tester.enterText(cellFinder().at(1), '29');
+    await tester.pump();
+
+    expect(
+      tester
+          .widgetList<TextField>(cellFinder())
+          .map((f) => f.controller!.text)
+          .toList(),
+      ['1', '9', '3', '4', '5', ''],
+    );
+    expect(completed, isEmpty);
+  });
+
+  testWidgets('вставка 6-значного кода в уже заполненную ячейку не сдвигает код', (
+    tester,
+  ) async {
+    final completed = await pump(tester);
+    await tester.enterText(cellFinder().first, '9');
+    await tester.pump();
+    // В ячейке стояла «9», пользователь вставил «123456» -> «9123456».
+    await tester.enterText(cellFinder().first, '9123456');
+    await tester.pump();
+
+    expect(completed, ['123456']);
+  });
+
+  testWidgets('на узких экранах 320px и 360px все 6 ячеек помещаются без overflow', (
+    tester,
+  ) async {
+    for (final viewport in const [Size(320, 568), Size(360, 640)]) {
+      tester.view.physicalSize = viewport;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: CodeInput(length: 6, onCompleted: (_) {}),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull, reason: 'overflow on $viewport');
+      for (var i = 0; i < 6; i++) {
+        final rect = tester.getRect(cellFinder().at(i));
+        expect(rect.left, greaterThanOrEqualTo(0), reason: 'cell $i $viewport');
+        expect(
+          rect.right,
+          lessThanOrEqualTo(viewport.width),
+          reason: 'cell $i $viewport',
+        );
+      }
+    }
+  });
+
   group('шаг СМС + источник кода', () {
     http.Response json(Map<String, Object?> body, [int status = 200]) =>
         http.Response(jsonEncode(body), status);

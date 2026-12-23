@@ -501,7 +501,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
           } else {
             await room.inviteWithTimeout(id);
           }
-          if (scope.mode == CompanyInviteMode.toCompany) {
+          if (scope.mode == CompanyInviteMode.toCompany || room.isSpace) {
             return l10n.companyInvitationSent;
           }
           return room.isChannel

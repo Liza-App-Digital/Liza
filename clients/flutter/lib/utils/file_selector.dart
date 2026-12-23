@@ -157,17 +157,17 @@ Future<List<XFile>> selectGalleryMedia(BuildContext context) async {
   return picked.result ?? const [];
 }
 
-/// Добор изображений к уже собранному набору — плитка «+» в `SendFileDialog`
-/// (LABA-2619). Только изображения: лента превью с «+» существует лишь у
-/// набора из одних изображений, видео или pdf её бы убрали.
+/// Добор файлов/изображений к уже собранному набору — кнопка «+ Добавить» в
+/// `SendFileDialog` (LABA-2619).
 ///
 /// [limit] — сколько ещё влезает в кап набора. Mobile: `pickMultiImage`
 /// бросает `ArgumentError` при `limit < 2`, поэтому на последнее место —
-/// одиночный `pickImage`. Desktop/Web: у FilePicker лимита нет, лишнее срежет
-/// кап конструктора `SendFileDialog` (со строкой «Лишние N»).
+/// одиночный `pickImage`. Desktop/Web: открывает системный выбор любых файлов
+/// (`FileType.any`), чтобы к фото можно было добрать и фото, и видео, и PDF
+/// в то же открытое окно.
 Future<List<XFile>> selectMoreImages(BuildContext context, int limit) async {
   if (!PlatformInfos.isMobile) {
-    return selectFiles(context, type: FileType.image, allowMultiple: true);
+    return selectFiles(context, type: FileType.any, allowMultiple: true);
   }
   final picked = await AppLock.of(context).pauseWhile(
     showFutureLoadingDialog(
@@ -178,6 +178,13 @@ Future<List<XFile>> selectMoreImages(BuildContext context, int limit) async {
     ),
   );
   return picked.result ?? const [];
+}
+
+/// Добор произвольных файлов любого типа к уже собранному набору (документы,
+/// видео, аудио, фото, архивы). Лимит набора режет вызывающий композер.
+Future<List<XFile>> selectMoreAnyFiles(BuildContext context, int limit) async {
+  if (limit <= 0) return const [];
+  return selectFiles(context, type: FileType.any, allowMultiple: limit > 1);
 }
 
 /// Выбор ОДНОГО медиа для сториса — фото ИЛИ видео.

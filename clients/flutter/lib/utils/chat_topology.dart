@@ -2,6 +2,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/miniapp_room.dart' show botsHomeserver;
 import 'package:liza/utils/news_audience.dart';
+import 'package:liza/utils/personal_archive.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
 const _legacyStoriesKey = 'com.liza.stories';
@@ -958,8 +959,13 @@ extension LizaChatTopology on Room {
       roomVisibleForRole(this, isDeveloper: ownIsDeveloper(client));
 
   /// Тот же фильтр для read-only снимка с уже существующим overlay.
+  ///
+  /// Личный архив исключается здесь, а не в [visibleInChatList]: в списке чатов
+  /// его строки нет, но на экране «Архив» и в поиске индикатор строки остаётся.
   bool countsTowardBadgeWith([bool Function()? unseen]) =>
-      visibleInChatList && _isUnreadForBadge(unseen);
+      visibleInChatList &&
+      !isPersonallyArchived(this) &&
+      _isUnreadForBadge(unseen);
 
   /// Число в яркой «пилюле» строки списка: то, что комната вносит в иконку,
   /// выраженное в сообщениях. `null` — комната в иконку не идёт, яркого
@@ -973,7 +979,7 @@ extension LizaChatTopology on Room {
   bool get unreadForBanner => !isHiddenChat && _isUnreadForBadge(null);
 
   int? get badgeRowCount {
-    if (!countsTowardAppBadge) return null;
+    if (!visibleInChatList || !_isUnreadForBadge(null)) return null;
     if (pushRuleState == PushRuleState.mentionsOnly) return highlightCount;
     return notificationCount;
   }

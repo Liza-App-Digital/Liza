@@ -25,6 +25,8 @@ class OtpActionsRow extends StatelessWidget {
     this.channels = const [],
     this.currentChannel,
     this.onSelectChannel,
+    this.onChangeNumber,
+    this.showSupport = true,
   });
 
   /// Шаг флоу — уходит в обращение поддержки вместе с тикетом.
@@ -41,6 +43,13 @@ class OtpActionsRow extends StatelessWidget {
 
   /// `null` — альтернативного канала нет, кнопка не рисуется.
   final ValueChanged<DemoAuthChannel>? onSelectChannel;
+
+  /// Возврат к редактированию номера телефона (`null` — кнопку не рисуем).
+  final VoidCallback? onChangeNumber;
+
+  /// Показывать ли кнопку поддержки в этом ряду. Выключается, когда на экране
+  /// уже показана крупная кнопка поддержки по тупиковой ошибке — без дубля.
+  final bool showSupport;
 
   /// Меню выбора способа — штатный [showModalActionPopup]: он сам разводит
   /// bottom sheet на Android и action sheet на iOS.
@@ -114,17 +123,25 @@ class OtpActionsRow extends StatelessWidget {
             label: Text(l10n.demoAuthOtherChannel),
             onPressed: () => _pickChannel(context),
           ),
-        TextButton.icon(
-          style: buttonStyle,
-          icon: const Icon(Icons.support_agent, size: iconSize),
-          label: Text(l10n.supportContactButton),
-          onPressed: () => showSupportDialog(
-            context,
-            ticket: ticket,
-            step: step,
-            errorCode: errorCode,
+        if (onChangeNumber != null)
+          TextButton.icon(
+            style: buttonStyle,
+            icon: const Icon(Icons.edit_outlined, size: iconSize),
+            label: Text(l10n.demoAuthChangeNumber),
+            onPressed: onChangeNumber,
           ),
-        ),
+        if (showSupport)
+          TextButton.icon(
+            style: buttonStyle,
+            icon: const Icon(Icons.support_agent, size: iconSize),
+            label: Text(l10n.supportContactButton),
+            onPressed: () => showSupportDialog(
+              context,
+              ticket: ticket,
+              step: step,
+              errorCode: errorCode,
+            ),
+          ),
       ],
     );
   }

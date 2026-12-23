@@ -281,6 +281,10 @@ class ChatController extends State<ChatPageWithRoom>
       );
       return;
     }
+    if (await SendFileDialog.tryAppendToActive(room.id, details.files)) {
+      return;
+    }
+    if (!mounted) return;
     final outerContext = context;
     await showAdaptiveDialog(
       context: context,
@@ -750,11 +754,25 @@ class ChatController extends State<ChatPageWithRoom>
     setState(() => replyEvent = event);
   }
 
+  List<ShareItem>? _lastHandledShareItems;
+
+  @override
+  void didUpdateWidget(covariant ChatPageWithRoom oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.shareItems != null &&
+        widget.shareItems!.isNotEmpty &&
+        !identical(widget.shareItems, _lastHandledShareItems)) {
+      WidgetsBinding.instance.addPostFrameCallback(_shareItems);
+    }
+  }
+
   void _shareItems([dynamic _]) {
     final shareItems = widget.shareItems;
     if (shareItems == null || shareItems.isEmpty) return;
     // Проверка ПОСЛЕ пустого списка: метод зовётся на каждом входе в чат.
     if (_blockedByUpdate()) return;
+    if (identical(shareItems, _lastHandledShareItems)) return;
+    _lastHandledShareItems = shareItems;
     // LABA-2242: удалённому боту не шлём и через системный share-sheet (этот путь
     // в обход скрытого композера; otherPartyCanReceiveMessages для бот-DM = true).
     final deletedBot = isDeletedBotDm(room);
@@ -775,6 +793,47 @@ class ChatController extends State<ChatPageWithRoom>
       );
       return;
     }
+
+    final confirmed = shareItems.whereType<ConfirmedShareSubmission>().toList();
+    if (confirmed.isNotEmpty) {
+      for (final submission in confirmed) {
+        for (final text in submission.texts) {
+          room.sendTextEvent(text);
+        }
+        for (final content in submission.contents) {
+          room.sendEvent(content);
+        }
+        if (submission.files.isNotEmpty) {
+          if (!mounted) return;
+          unawaited(
+            executeAttachmentSend(
+              room: room,
+              files: submission.files,
+              compress: submission.compress,
+              groupMedia: submission.groupMedia,
+              captionText: submission.caption,
+              scaffoldMessenger: ScaffoldMessenger.of(context),
+              l10n: L10n.of(context),
+              theme: Theme.of(context),
+              inReplyTo: replyEvent,
+              threadRootEventId: activeThreadId,
+              threadLastEventId: threadLastEventId,
+              onUnsentText: restoreUnsentText,
+            ),
+          );
+        } else if (submission.caption.isNotEmpty) {
+          room.sendTextEvent(
+            submission.caption,
+            parseCommands: false,
+            parseMarkdown: false,
+            threadRootEventId: activeThreadId,
+            threadLastEventId: threadLastEventId,
+          );
+        }
+      }
+      return;
+    }
+
     for (final item in shareItems) {
       if (item is FileShareItem) continue;
       if (item is TextShareItem) room.sendTextEvent(item.value);
@@ -2844,7 +2903,19 @@ class ChatController extends State<ChatPageWithRoom>
   void _loadBotCommands() {
     final dmPartner = room.directChatMatrixID;
     if (dmPartner != null) {
-      BotCommandsRegistry.instance.ensureLoaded(room.client, dmPartner);
+      BotCommandsRegistry.instance.ensureLoaded(
+        room.client,
+        dmPartner,
+        scope: 'private',
+      );
+      return;
+    }
+    for (final botMxid in roomBotParticipants(room)) {
+      BotCommandsRegistry.instance.ensureLoaded(
+        room.client,
+        botMxid,
+        scope: 'group',
+      );
     }
   }
 
@@ -3007,7 +3078,7 @@ class ChatController extends State<ChatPageWithRoom>
     if (commandMatch != null &&
         !addressedBotCommand &&
         !startsWithWhitespace &&
-        !isBotSlashMenuRoom(context, room)) {
+        !isBotDmRoom(context, room)) {
       final trimmed = rawText.trim().toLowerCase();
       if (trimmed == '/avatar' || trimmed == '/capsule') {
         sendController.clear();
@@ -3033,12 +3104,14 @@ class ChatController extends State<ChatPageWithRoom>
               room.id,
               rawText,
             ) ||
-            dmPartner != null &&
-                BotCommandsRegistry.instance.hasCommand(
-                  room.client,
-                  dmPartner,
-                  commandMatch[1]!,
-                ),
+            (dmPartner != null
+                ? BotCommandsRegistry.instance.hasCommand(
+                    room.client,
+                    dmPartner,
+                    commandMatch[1]!,
+                    scope: 'private',
+                  )
+                : roomHasBotCommand(context, room, commandMatch[1]!)),
       );
       switch (route) {
         case ComposerCommandRoute.bot:
@@ -3202,6 +3275,8 @@ class ChatController extends State<ChatPageWithRoom>
     if (files.isEmpty) return;
     HumanInputTracker.mark(roomId);
     if (!mounted) return;
+    if (await SendFileDialog.tryAppendToActive(room.id, files)) return;
+    if (!mounted) return;
     final outerContext = context;
     await showAdaptiveDialog(
       context: context,
@@ -3258,6 +3333,7 @@ class ChatController extends State<ChatPageWithRoom>
         final files = await selectGalleryMedia(context);
         if (files.isEmpty) return;
         if (!mounted) return;
+        if (await SendFileDialog.tryAppendToActive(room.id, files)) return;
         final outerContext = context;
         await showAdaptiveDialog(
           context: context,
@@ -3320,6 +3396,10 @@ class ChatController extends State<ChatPageWithRoom>
       // распознали, поэтому возвращаем true (текстовую вставку НЕ делаем), но
       // диалог на мёртвом контексте не открываем.
       if (!mounted) return true;
+      if (await SendFileDialog.tryAppendToActive(room.id, result.files)) {
+        return true;
+      }
+      if (!mounted) return true;
       final outerContext = context;
       await showAdaptiveDialog(
         context: context,
@@ -3350,6 +3430,8 @@ class ChatController extends State<ChatPageWithRoom>
     // на desktop не перекодируется, но при отправке получает faststart.
     final files = await selectGalleryMedia(context);
     if (files.isEmpty) return;
+    if (!mounted) return;
+    if (await SendFileDialog.tryAppendToActive(room.id, files)) return;
     if (!mounted) return;
     final outerContext = context;
     await showAdaptiveDialog(

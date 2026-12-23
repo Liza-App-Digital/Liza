@@ -34,6 +34,7 @@ class CodeInput extends StatefulWidget {
 class _CodeInputState extends State<CodeInput> {
   late final List<TextEditingController> _controllers;
   late final List<FocusNode> _nodes;
+  late final List<String> _prevValues;
 
   /// Последний отданный наружу код: повторная доставка ТОГО ЖЕ кода
   /// (автозаполнение iOS + системный диалог Android) не шлёт второй запрос
@@ -47,6 +48,20 @@ class _CodeInputState extends State<CodeInput> {
     widget.feed?._sink = _applyPasted;
     _controllers = List.generate(widget.length, (_) => TextEditingController());
     _nodes = List.generate(widget.length, (_) => FocusNode());
+    _prevValues = List.filled(widget.length, '');
+    for (var i = 0; i < widget.length; i++) {
+      final index = i;
+      _nodes[index].addListener(() {
+        if (_nodes[index].hasFocus) {
+          final text = _controllers[index].text;
+          if (text.isNotEmpty) {
+            _controllers[index].selection = TextSelection.collapsed(
+              offset: text.length,
+            );
+          }
+        }
+      });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && widget.enabled && widget.autofocus) {
         _nodes.first.requestFocus();
@@ -69,13 +84,54 @@ class _CodeInputState extends State<CodeInput> {
   String get _code => _controllers.map((c) => c.text).join();
 
   void _onChanged(int index, String value) {
-    // Вставка целого кода из буфера/автозаполнения СМС.
-    if (value.length > 1) {
-      _applyPasted(value);
+    final digits = value.replaceAll(RegExp(r'\D'), '');
+    final prev = _prevValues[index];
+
+    // Правка одной цифры в УЖЕ заполненной ячейке: заменяем только её и
+    // переходим в следующую, не стирая остальные 5 ячеек.
+    if (digits.length == 2 && prev.length == 1) {
+      final nextDigit = digits[0] == prev
+          ? digits[1]
+          : digits[1] == prev
+          ? digits[0]
+          : digits[1];
+      _controllers[index].value = TextEditingValue(
+        text: nextDigit,
+        selection: const TextSelection.collapsed(offset: 1),
+      );
+      _prevValues[index] = nextDigit;
+      if (index < widget.length - 1) {
+        _nodes[index + 1].requestFocus();
+      }
+      if (_code.length == widget.length) {
+        _complete(_nodes[index]);
+      } else {
+        _lastSubmitted = null;
+      }
+      setState(() {});
       return;
     }
 
-    if (value.isNotEmpty && index < widget.length - 1) {
+    // Вставка полного 6-значного кода в ячейку, где уже стояла 1 цифра
+    // (получается 7 цифр): снимаем прежнюю цифру, чтобы не отправить сдвиг.
+    if (digits.length == widget.length + 1 && prev.length == 1) {
+      final cleaned = digits.startsWith(prev)
+          ? digits.substring(1)
+          : digits.endsWith(prev)
+          ? digits.substring(0, widget.length)
+          : digits.substring(0, widget.length);
+      _applyPasted(cleaned);
+      return;
+    }
+
+    // Вставка целого кода из буфера/автозаполнения СМС.
+    if (digits.length > 1) {
+      _applyPasted(digits);
+      return;
+    }
+
+    _prevValues[index] = digits;
+    if (digits.isNotEmpty && index < widget.length - 1) {
       _nodes[index + 1].requestFocus();
     }
     if (_code.length == widget.length) {
@@ -90,7 +146,9 @@ class _CodeInputState extends State<CodeInput> {
     if (!mounted) return;
     final digits = value.replaceAll(RegExp(r'\D'), '');
     for (var i = 0; i < widget.length; i++) {
-      _controllers[i].text = i < digits.length ? digits[i] : '';
+      final ch = i < digits.length ? digits[i] : '';
+      _controllers[i].text = ch;
+      _prevValues[i] = ch;
     }
     final filled = digits.length.clamp(0, widget.length);
     if (filled >= widget.length) {
@@ -117,6 +175,8 @@ class _CodeInputState extends State<CodeInput> {
         _controllers[index].text.isEmpty &&
         index > 0) {
       _controllers[index - 1].clear();
+      _prevValues[index - 1] = '';
+      _lastSubmitted = null;
       _nodes[index - 1].requestFocus();
       setState(() {});
       return KeyEventResult.handled;
@@ -129,42 +189,63 @@ class _CodeInputState extends State<CodeInput> {
     final theme = Theme.of(context);
 
     return AutofillGroup(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: List.generate(widget.length, (index) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: SizedBox(
-              width: 48,
-              child: Focus(
-                onKeyEvent: (_, event) => _onKey(index, event),
-                child: TextField(
-                  controller: _controllers[index],
-                  focusNode: _nodes[index],
-                  enabled: widget.enabled,
-                  textAlign: TextAlign.center,
-                  keyboardType: TextInputType.number,
-                  // Подсказка кода из СМС (iOS «Из сообщений») — только у
-                  // первой ячейки: на всех шести система предлагала бы код
-                  // на каждой.
-                  autofillHints: index == 0
-                      ? const [AutofillHints.oneTimeCode]
-                      : null,
-                  style: theme.textTheme.headlineSmall,
-                  decoration: InputDecoration(
-                    counterText: '',
-                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          const maxCellWidth = 48.0;
+          const minCellWidth = 34.0;
+          final available = constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : (maxCellWidth + 8) * widget.length;
+          final gap = available < 320 ? 4.0 : 8.0;
+          final cellWidth =
+              ((available - gap * (widget.length - 1)) / widget.length).clamp(
+                minCellWidth,
+                maxCellWidth,
+              );
+
+          return Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: List.generate(widget.length, (index) {
+              return Padding(
+                padding: EdgeInsets.only(
+                  left: index == 0 ? 0 : gap / 2,
+                  right: index == widget.length - 1 ? 0 : gap / 2,
+                ),
+                child: SizedBox(
+                  width: cellWidth,
+                  child: Focus(
+                    onKeyEvent: (_, event) => _onKey(index, event),
+                    child: TextField(
+                      controller: _controllers[index],
+                      focusNode: _nodes[index],
+                      enabled: widget.enabled,
+                      textAlign: TextAlign.center,
+                      keyboardType: TextInputType.number,
+                      // Подсказка кода из СМС (iOS «Из сообщений») — только у
+                      // первой ячейки: на всех шести система предлагала бы код
+                      // на каждой.
+                      autofillHints: index == 0
+                          ? const [AutofillHints.oneTimeCode]
+                          : null,
+                      style: theme.textTheme.headlineSmall,
+                      decoration: InputDecoration(
+                        counterText: '',
+                        contentPadding: const EdgeInsets.symmetric(
+                          vertical: 12,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      onChanged: (value) => _onChanged(index, value),
                     ),
                   ),
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  onChanged: (value) => _onChanged(index, value),
                 ),
-              ),
-            ),
+              );
+            }),
           );
-        }),
+        },
       ),
     );
   }

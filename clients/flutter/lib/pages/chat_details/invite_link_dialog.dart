@@ -23,11 +23,15 @@ class InviteLinkDialog extends StatefulWidget {
   /// ScaffoldMessenger.of(context) внутри диалога падает на _scaffolds.isNotEmpty.
   final ScaffoldMessengerState scaffoldMessenger;
 
+  @visibleForTesting
+  final AuthProxyService? authProxy;
+
   const InviteLinkDialog({
     super.key,
     required this.room,
     required this.client,
     required this.scaffoldMessenger,
+    this.authProxy,
   });
 
   /// server_name для invite-операции — домен хостящего комнату HS (из room.id),
@@ -64,7 +68,7 @@ class _InviteLinkDialogState extends State<InviteLinkDialog> {
       if (accessToken == null) {
         throw StateError('No access_token in Matrix client');
       }
-      final info = await AuthProxyService().createInvite(
+      final info = await (widget.authProxy ?? AuthProxyService()).createInvite(
         serverName: serverName,
         roomId: widget.room.id,
         accessToken: accessToken,
@@ -180,7 +184,9 @@ class _InviteLinkDialogState extends State<InviteLinkDialog> {
         ),
         const SizedBox(height: 8),
         Text(
-          L10n.of(context).inviteLinkShareHint,
+          widget.room.isSpace
+              ? L10n.of(context).inviteLinkShareHintCompany
+              : L10n.of(context).inviteLinkShareHint,
           style: Theme.of(context).textTheme.bodySmall,
         ),
       ],

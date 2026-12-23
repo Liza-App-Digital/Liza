@@ -24,7 +24,9 @@ enum HttpStack { native, dart }
 /// выбор должен это пережить. Сборщики клиентов читают [current] при каждом
 /// создании, поэтому смена стека вступает в силу с ближайшего пересоздания.
 abstract final class HttpStackState {
-  static const prefsKey = 'liza.http_stack.last_ok';
+  /// `.v2`: до 22.12 стек менялся вслепую при любом простое, и в прежнем ключе
+  /// мог застрять `dart`, на котором просто вернулась сеть.
+  static const prefsKey = 'liza.http_stack.last_ok.v2';
 
   /// Аварийное отключение нативного стека на этапе сборки:
   /// `--dart-define=LIZA_HTTP_STACK=dart`.
@@ -82,12 +84,16 @@ abstract final class HttpStackState {
     } catch (_) {}
   }
 
+  /// Другой стек. null — переключаться не на что.
+  static HttpStack? get other {
+    if (!nativeSupported) return null;
+    return current == HttpStack.native ? HttpStack.dart : HttpStack.native;
+  }
+
   /// Переключиться на другой стек. null — переключаться не на что.
   static HttpStack? toggle() {
-    if (!nativeSupported) return null;
-    final next = current == HttpStack.native
-        ? HttpStack.dart
-        : HttpStack.native;
+    final next = other;
+    if (next == null) return null;
     Logs().w(
       '[http-stack] sync стоит — переключаю ${current.name} → ${next.name}',
     );

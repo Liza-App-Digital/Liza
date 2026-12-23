@@ -39,20 +39,35 @@ class BotCommandsRegistry {
   final Map<String, DateTime> _fetchedAt = {};
   final Map<String, Future<void>> _inFlight = {};
 
-  String _key(Client client, String botMxid) =>
-      '${client.homeserver?.host ?? ''}|$botMxid';
+  String _key(Client client, String botMxid, [String? scope]) =>
+      '${client.homeserver?.host ?? ''}|$botMxid|${scope ?? 'default'}';
 
-  /// Команды бота (пусто, если не загружены или их нет).
-  List<BotCommand> commandsFor(Client client, String botMxid) =>
-      _commands[_key(client, botMxid)] ?? const [];
+  /// Команды бота (пусто, если не загружены или их нет). При запросе с [scope]
+  /// сначала берём scoped-кэш; если его ещё не грузили — откатываемся на default.
+  List<BotCommand> commandsFor(Client client, String botMxid, {String? scope}) {
+    final scoped = _commands[_key(client, botMxid, scope)];
+    if (scoped != null) return scoped;
+    if (scope != null) {
+      return _commands[_key(client, botMxid)] ?? const [];
+    }
+    return const [];
+  }
 
-  bool hasCommand(Client client, String botMxid, String name) =>
-      commandsFor(client, botMxid).any((c) => c.command == name.toLowerCase());
+  bool hasCommand(
+    Client client,
+    String botMxid,
+    String name, {
+    String? scope,
+  }) => commandsFor(
+    client,
+    botMxid,
+    scope: scope,
+  ).any((c) => c.command == name.toLowerCase());
 
   /// Загрузить команды, если кэш устарел. Повторные вызовы во время загрузки
   /// получают тот же Future — подсказки «/» могут его дождаться.
-  Future<void> ensureLoaded(Client client, String botMxid) {
-    final key = _key(client, botMxid);
+  Future<void> ensureLoaded(Client client, String botMxid, {String? scope}) {
+    final key = _key(client, botMxid, scope);
     final running = _inFlight[key];
     if (running != null) return running;
     final last = _fetchedAt[key];
@@ -61,7 +76,7 @@ class BotCommandsRegistry {
     }
     // Блок, а не стрелка: remove() вернул бы сам этот Future, и whenComplete
     // ждал бы его же — вечное ожидание.
-    final future = load(client, botMxid).whenComplete(() {
+    final future = load(client, botMxid, scope: scope).whenComplete(() {
       _inFlight.remove(key);
     });
     _inFlight[key] = future;
@@ -71,16 +86,20 @@ class BotCommandsRegistry {
   /// Идущая загрузка команд бота (null — не идёт). Подсказки «/» ждут её, чтобы
   /// команды появились, как только приедут, без ввода следующего символа:
   /// `Autocomplete` пересчитывает варианты только на изменение текста.
-  Future<void>? loading(Client client, String botMxid) =>
-      _inFlight[_key(client, botMxid)];
+  Future<void>? loading(Client client, String botMxid, {String? scope}) =>
+      _inFlight[_key(client, botMxid, scope)];
 
   @visibleForTesting
-  Future<void> load(Client client, String botMxid) async {
-    final key = _key(client, botMxid);
+  Future<void> load(Client client, String botMxid, {String? scope}) async {
+    final key = _key(client, botMxid, scope);
     final base = AppConfig.lizaBotApiBaseForHomeserver(client.homeserver?.host);
+    final query = <String, String>{
+      'mxid': botMxid,
+      if (scope != null && scope.isNotEmpty) 'scope': scope,
+    };
     final url = Uri.parse(
       '$base/liza/v1/bot-commands',
-    ).replace(queryParameters: {'mxid': botMxid});
+    ).replace(queryParameters: query);
     try {
       final resp = await httpClient
           .get(url)

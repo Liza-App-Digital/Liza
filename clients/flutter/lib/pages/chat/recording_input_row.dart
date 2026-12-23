@@ -27,7 +27,8 @@ class RecordingInputRow extends StatelessWidget {
           tooltip: L10n.of(context).cancel,
           icon: const Icon(Icons.delete_outlined),
           color: theme.colorScheme.error,
-          onPressed: state.cancel,
+          // Пока голосовое уходит, отменить его уже нельзя — корзина не делает вид.
+          onPressed: state.isSending ? null : state.cancel,
         ),
         if (state.isPaused)
           IconButton(

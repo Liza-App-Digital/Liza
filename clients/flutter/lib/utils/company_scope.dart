@@ -145,8 +145,7 @@ bool shouldShowCompaniesFilterChip({
   required String? activeSpaceId,
 }) => !hasNavigationRail && activeSpaceId == null;
 
-/// Сохранить активный фильтр при переключении контекста (№17), сбросив на «Все»
-/// только если текущий чип недоступен в новом контексте.
+/// Если чип скрыт из-за ширины панели или роли, показываем «Все».
 ActiveFilter normalizeFilterForScope({
   required ActiveFilter current,
   required bool showCompanies,

@@ -9,6 +9,7 @@ import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/pages/chat_list/create_menu_item_label.dart';
 import 'package:liza/pages/chat_list/create_menu_sections.dart';
 import 'package:liza/pages/chat_list/space_view.dart';
+import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/direct_chat_ensure.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/liza_new_request.dart';
@@ -16,7 +17,6 @@ import 'package:liza/pages/chat_list/client_chooser_button.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/net_error_class.dart';
-import 'package:liza/utils/sync_stall_watch.dart';
 import 'package:liza/utils/sync_status_localization.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../../widgets/matrix.dart';
@@ -47,189 +47,174 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
       scrolledUnderElevation: 0,
       backgroundColor: Colors.transparent,
       automaticallyImplyLeading: false,
-      title: ValueListenableBuilder<bool>(
-        valueListenable: SyncStallWatch.stalled,
-        builder: (context, stalled, _) => StreamBuilder(
-          stream: client.onSyncStatus.stream,
-          builder: (context, snapshot) {
-            final status =
-                client.onSyncStatus.value ??
-                const SyncStatusUpdate(SyncStatus.waitingForResponse);
-            final hide =
-                client.onSync.value != null &&
-                status.status != SyncStatus.error &&
-                client.prevBatch != null;
-            final connecting =
-                status.status == SyncStatus.error && isSyncNetworkError(status);
-            // Sync стоит дольше минуты: прямо говорим, что связи с сервером
-            // нет, и что делать — даже если раньше sync проходил (иначе тут
-            // «Поиск», а лента молча стоит).
-            final unreachable = stalled;
-            return Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: controller.searchController,
-                    focusNode: controller.searchFocusNode,
-                    textInputAction: TextInputAction.search,
-                    onChanged: (text) => controller.onSearchEnter(
-                      text,
-                      globalSearch: globalSearch,
+      title: StreamBuilder(
+        stream: client.onSyncStatus.stream,
+        builder: (context, snapshot) {
+          final status =
+              client.onSyncStatus.value ??
+              const SyncStatusUpdate(SyncStatus.waitingForResponse);
+          final hide =
+              client.onSync.value != null &&
+              status.status != SyncStatus.error &&
+              client.prevBatch != null;
+          final connecting =
+              status.status == SyncStatus.error && isSyncNetworkError(status);
+          return Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: controller.searchController,
+                  focusNode: controller.searchFocusNode,
+                  textInputAction: TextInputAction.search,
+                  onChanged: (text) => controller.onSearchEnter(
+                    text,
+                    globalSearch: globalSearch,
+                  ),
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: theme.colorScheme.secondaryContainer,
+                    border: OutlineInputBorder(
+                      borderSide: BorderSide.none,
+                      borderRadius: BorderRadius.circular(99),
                     ),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: theme.colorScheme.secondaryContainer,
-                      border: OutlineInputBorder(
-                        borderSide: BorderSide.none,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                      ),
-                      hint: unreachable
-                          ? FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Text(
-                                L10n.of(context).chatListServerUnreachable,
-                                style: theme.textTheme.bodyLarge?.copyWith(
-                                  color: Colors.orange,
-                                  fontWeight: FontWeight.normal,
-                                ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                    hint: connecting
+                        ? FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(
+                              L10n.of(context).chatListConnecting,
+                              style: theme.textTheme.bodyLarge?.copyWith(
+                                color: Colors.orange,
+                                fontWeight: FontWeight.normal,
                               ),
-                            )
-                          : connecting
-                          ? FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Text(
-                                L10n.of(context).chatListConnecting,
-                                style: theme.textTheme.bodyLarge?.copyWith(
-                                  color: Colors.orange,
-                                  fontWeight: FontWeight.normal,
-                                ),
-                              ),
-                            )
-                          : null,
-                      hintText: unreachable || connecting
-                          ? null
-                          : hide
-                          ? (activeSpaceName == null
-                                ? L10n.of(context).search
-                                : L10n.of(
-                                    context,
-                                  ).searchInCompany(activeSpaceName))
-                          : status.calcLocalizedString(context),
-                      hintStyle: TextStyle(
-                        color: status.error != null
-                            ? Colors.orange
-                            : theme.colorScheme.onPrimaryContainer,
-                        fontWeight: FontWeight.normal,
-                      ),
-                      prefixIcon: hide
-                          ? controller.isSearchMode
-                                ? IconButton(
-                                    tooltip: L10n.of(context).cancel,
-                                    icon: const Icon(Icons.close_outlined),
-                                    onPressed: controller.cancelSearch,
+                            ),
+                          )
+                        : null,
+                    hintText: connecting
+                        ? null
+                        : hide
+                        ? (activeSpaceName == null
+                              ? L10n.of(context).search
+                              : L10n.of(
+                                  context,
+                                ).searchInCompany(activeSpaceName))
+                        : status.calcLocalizedString(context),
+                    hintStyle: TextStyle(
+                      color: status.error != null
+                          ? Colors.orange
+                          : theme.colorScheme.onPrimaryContainer,
+                      fontWeight: FontWeight.normal,
+                    ),
+                    prefixIcon: hide
+                        ? controller.isSearchMode
+                              ? IconButton(
+                                  tooltip: L10n.of(context).cancel,
+                                  icon: const Icon(Icons.close_outlined),
+                                  onPressed: controller.cancelSearch,
+                                  color: theme.colorScheme.onPrimaryContainer,
+                                )
+                              : IconButton(
+                                  onPressed: controller.startSearch,
+                                  icon: Icon(
+                                    Icons.search_outlined,
                                     color: theme.colorScheme.onPrimaryContainer,
-                                  )
-                                : IconButton(
-                                    onPressed: controller.startSearch,
-                                    icon: Icon(
-                                      Icons.search_outlined,
-                                      color:
-                                          theme.colorScheme.onPrimaryContainer,
-                                    ),
-                                  )
-                          : Container(
-                              margin: const EdgeInsets.all(12),
-                              width: 8,
-                              height: 8,
-                              child: Center(
-                                child: CircularProgressIndicator.adaptive(
-                                  strokeWidth: 2,
-                                  value: status.progress,
-                                  valueColor: status.error != null
-                                      ? const AlwaysStoppedAnimation<Color>(
-                                          Colors.orange,
-                                        )
-                                      : null,
-                                ),
+                                  ),
+                                )
+                        : Container(
+                            margin: const EdgeInsets.all(12),
+                            width: 8,
+                            height: 8,
+                            child: Center(
+                              child: CircularProgressIndicator.adaptive(
+                                strokeWidth: 2,
+                                value: status.progress,
+                                valueColor: status.error != null
+                                    ? const AlwaysStoppedAnimation<Color>(
+                                        Colors.orange,
+                                      )
+                                    : null,
                               ),
                             ),
-                      suffixIcon: controller.isSearchMode && globalSearch
-                          ? controller.isSearching
-                                ? const Padding(
-                                    padding: EdgeInsets.symmetric(
-                                      vertical: 10.0,
-                                      horizontal: 12,
+                          ),
+                    suffixIcon: controller.isSearchMode && globalSearch
+                        ? controller.isSearching
+                              ? const Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    vertical: 10.0,
+                                    horizontal: 12,
+                                  ),
+                                  child: SizedBox.square(
+                                    dimension: 24,
+                                    child: CircularProgressIndicator.adaptive(
+                                      strokeWidth: 2,
                                     ),
-                                    child: SizedBox.square(
-                                      dimension: 24,
-                                      child: CircularProgressIndicator.adaptive(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                  )
-                                : const SizedBox.shrink()
-                          : SizedBox(
-                              width: 48,
-                              child: ClientChooserButton(controller),
-                            ),
+                                  ),
+                                )
+                              : const SizedBox.shrink()
+                        : SizedBox(
+                            width: 48,
+                            child: ClientChooserButton(controller),
+                          ),
+                  ),
+                ),
+              ),
+              if (!controller.isSearchMode) ...[
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 48,
+                  width: 48,
+                  child: Material(
+                    color: theme.colorScheme.secondaryContainer,
+                    shape: const CircleBorder(),
+                    child: PopupMenuButton<CreateMenuAction>(
+                      tooltip: L10n.of(context).create,
+                      icon: Icon(
+                        Icons.add_outlined,
+                        color: theme.colorScheme.onPrimaryContainer,
+                      ),
+                      onSelected: (action) => _onCreateAction(context, action),
+                      itemBuilder: (context) {
+                        final roles = Matrix.of(context).userRoleService;
+                        final sections = createMenuSections(
+                          isDeveloper: roles.isCurrentUserDeveloper,
+                          showNewRequest: controller.canRequestLiza,
+                          showInvite:
+                              activeSpace == null ||
+                              companyInviteEntryVisible(
+                                context,
+                                companyRootOf(activeSpace),
+                                legacyVisible: true,
+                              ),
+                        );
+                        return [
+                          for (final (i, section) in sections.indexed) ...[
+                            if (i > 0) const PopupMenuDivider(),
+                            for (final action in section)
+                              PopupMenuItem(
+                                value: action,
+                                child: CreateMenuItemLabel(
+                                  label: _createMenuLabel(
+                                    context,
+                                    action,
+                                    inCompany: activeSpace != null,
+                                  ),
+                                  action: action,
+                                  developerMark: developerOnlyActions.contains(
+                                    action,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ];
+                      },
                     ),
                   ),
                 ),
-                if (!controller.isSearchMode) ...[
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    height: 48,
-                    width: 48,
-                    child: Material(
-                      color: theme.colorScheme.secondaryContainer,
-                      shape: const CircleBorder(),
-                      child: PopupMenuButton<CreateMenuAction>(
-                        tooltip: L10n.of(context).create,
-                        icon: Icon(
-                          Icons.add_outlined,
-                          color: theme.colorScheme.onPrimaryContainer,
-                        ),
-                        onSelected: (action) =>
-                            _onCreateAction(context, action),
-                        itemBuilder: (context) {
-                          final roles = Matrix.of(context).userRoleService;
-                          final sections = createMenuSections(
-                            isDeveloper: roles.isCurrentUserDeveloper,
-                            showNewRequest: controller.canRequestLiza,
-                          );
-                          return [
-                            for (final (i, section) in sections.indexed) ...[
-                              if (i > 0) const PopupMenuDivider(),
-                              for (final action in section)
-                                PopupMenuItem(
-                                  value: action,
-                                  child: CreateMenuItemLabel(
-                                    label: _createMenuLabel(
-                                      context,
-                                      action,
-                                      inCompany: activeSpace != null,
-                                    ),
-                                    action: action,
-                                    developerMark: developerOnlyActions
-                                        .contains(action),
-                                  ),
-                                ),
-                            ],
-                          ];
-                        },
-                      ),
-                    ),
-                  ),
-                ],
               ],
-            );
-          },
-        ),
+            ],
+          );
+        },
       ),
     );
   }

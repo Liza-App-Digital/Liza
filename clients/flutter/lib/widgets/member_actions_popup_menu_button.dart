@@ -419,9 +419,12 @@ void showMemberActionsPopupMenu({
             title: L10n.of(context).areYouSure,
             okLabel: L10n.of(context).yes,
             cancelLabel: L10n.of(context).no,
-            message: user.room.isChannel
-                ? L10n.of(context).kickUserDescriptionChannel
-                : L10n.of(context).kickUserDescription,
+            message: scoped(
+              L10n.of(context).kickUserDescription,
+              L10n.of(context).kickUserDescriptionChannel,
+              L10n.of(context).kickUserDescriptionCompany,
+              L10n.of(context).kickUserDescriptionSpace,
+            ),
           ) ==
           OkCancelResult.ok) {
         if (!context.mounted) return;
@@ -437,9 +440,12 @@ void showMemberActionsPopupMenu({
             title: L10n.of(context).areYouSure,
             okLabel: L10n.of(context).yes,
             cancelLabel: L10n.of(context).no,
-            message: user.room.isChannel
-                ? L10n.of(context).banUserDescriptionChannel
-                : L10n.of(context).banUserDescription,
+            message: scoped(
+              L10n.of(context).banUserDescription,
+              L10n.of(context).banUserDescriptionChannel,
+              L10n.of(context).banUserDescriptionCompany,
+              L10n.of(context).banUserDescriptionSpace,
+            ),
           ) ==
           OkCancelResult.ok) {
         if (!context.mounted) return;
@@ -536,9 +542,12 @@ void showMemberActionsPopupMenu({
             title: L10n.of(context).areYouSure,
             okLabel: L10n.of(context).yes,
             cancelLabel: L10n.of(context).no,
-            message: user.room.isChannel
-                ? L10n.of(context).unbanUserDescriptionChannel
-                : L10n.of(context).unbanUserDescription,
+            message: scoped(
+              L10n.of(context).unbanUserDescription,
+              L10n.of(context).unbanUserDescriptionChannel,
+              L10n.of(context).unbanUserDescriptionCompany,
+              L10n.of(context).unbanUserDescriptionSpace,
+            ),
           ) ==
           OkCancelResult.ok) {
         if (!context.mounted) return;

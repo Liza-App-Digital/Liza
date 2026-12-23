@@ -203,6 +203,8 @@ class ChatAccessSettingsPageView extends StatelessWidget {
                   title: Text(
                     room.isChannel
                         ? L10n.of(context).visibilityOfTheChannelHistory
+                        : room.isSpace
+                        ? L10n.of(context).visibilityOfTheCompanyHistory
                         : L10n.of(context).visibilityOfTheChatHistory,
                     style: TextStyle(
                       color: theme.colorScheme.secondary,
@@ -249,6 +251,8 @@ class ChatAccessSettingsPageView extends StatelessWidget {
                     title: Text(
                       room.isChannel
                           ? L10n.of(context).whoIsAllowedToJoinThisChannel
+                          : room.isSpace
+                          ? L10n.of(context).whoIsAllowedToJoinThisCompany
                           : L10n.of(context).whoIsAllowedToJoinThisGroup,
                       style: TextStyle(
                         color: theme.colorScheme.secondary,
@@ -299,7 +303,9 @@ class ChatAccessSettingsPageView extends StatelessWidget {
                   Divider(color: theme.dividerColor),
                   ListTile(
                     title: Text(
-                      L10n.of(context).publicChatAddresses,
+                      room.isSpace
+                          ? L10n.of(context).publicCompanyAddresses
+                          : L10n.of(context).publicChatAddresses,
                       style: TextStyle(
                         color: theme.colorScheme.secondary,
                         fontWeight: FontWeight.bold,
@@ -363,9 +369,17 @@ class ChatAccessSettingsPageView extends StatelessWidget {
                     builder: (context, snapshot) => SwitchListTile.adaptive(
                       value: snapshot.data == Visibility.public,
                       title: Text(
-                        L10n.of(context).chatCanBeDiscoveredViaSearchOnServer(
-                          room.client.userID!.domain!,
-                        ),
+                        room.isSpace
+                            ? L10n.of(
+                                context,
+                              ).companyCanBeDiscoveredViaSearchOnServer(
+                                room.client.userID!.domain!,
+                              )
+                            : L10n.of(
+                                context,
+                              ).chatCanBeDiscoveredViaSearchOnServer(
+                                room.client.userID!.domain!,
+                              ),
                       ),
                       onChanged: controller.setChatVisibilityOnDirectory,
                     ),
@@ -421,7 +435,9 @@ class ChatAccessSettingsPageView extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                       child: Text(
-                        L10n.of(context).protectContentExemptHint,
+                        room.isSpace
+                            ? L10n.of(context).protectContentExemptHintCompany
+                            : L10n.of(context).protectContentExemptHint,
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.primary,
                         ),

@@ -124,6 +124,7 @@ void main() {
         if (developer) ...[
           null,
           SettingsAction.apps,
+          null,
           SettingsAction.addAccount,
         ],
       ]);

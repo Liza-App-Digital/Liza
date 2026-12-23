@@ -18,6 +18,7 @@ import 'package:provider/provider.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/input_bar.dart';
 import 'package:liza/utils/bot_commands_registry.dart';
+import 'package:liza/utils/client_manager.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/test_client.dart';
 
@@ -190,4 +191,213 @@ void main() {
       );
     },
   );
+
+  group('единый allowlist меню «/» для ботов и групп с агентами', () {
+    Future<void> openSlash(
+      WidgetTester tester,
+      Client client,
+      Room room,
+    ) async {
+      final controller = TextEditingController();
+      final focus = FocusNode();
+      addTearDown(controller.dispose);
+      addTearDown(focus.dispose);
+      await tester.pumpWidget(
+        app(
+          InputBar(
+            room: room,
+            controller: controller,
+            focusNode: focus,
+            minLines: 1,
+            maxLines: 4,
+            keyboardType: TextInputType.multiline,
+            autofocus: true,
+            onSubmitted: (_) {},
+            onChanged: (_) {},
+            decoration: const InputDecoration(),
+            suggestionEmojis: const [],
+          ),
+          matrix: _MatrixWithClient(client),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.enterText(find.byType(TextField), '/');
+      await settle(tester);
+    }
+
+    testWidgets(
+      // AC:RL-bot-commands-composer-menu/7
+      'DM с ботом без команд: меню «/» пустое, системных Matrix-команд нет',
+      (tester) async {
+        late final Client client;
+        await tester.runAsync(() async {
+          client = await prepareTestClient(loggedIn: true);
+          ClientManager.registerLizaCommands(client);
+        });
+        addTearDown(() => client.dispose(closeDatabase: true));
+        const reportsBot = '@reports:bots.liza.ru';
+        const roomId = '!reports:x';
+        client.rooms.clear();
+        client.rooms.add(Room(id: roomId, client: client));
+        client.accountData['m.direct'] = BasicEvent(
+          type: 'm.direct',
+          content: {
+            reportsBot: [roomId],
+          },
+        );
+        BotCommandsRegistry.instance.httpClient = MockClient(
+          (_) async => http.Response(jsonEncode({'commands': []}), 200),
+        );
+
+        await openSlash(tester, client, client.getRoomById(roomId)!);
+
+        expect(find.byType(ListTile), findsNothing);
+        for (final forbidden in const [
+          '/logoutall',
+          '/discardsession',
+          '/roomupgrade',
+          '/ban',
+          '/me',
+          '/hug',
+          '/myapps',
+          '/newapp',
+          '/capsule',
+        ]) {
+          expect(find.text(forbidden), findsNothing, reason: forbidden);
+        }
+      },
+    );
+
+    testWidgets(
+      'DM с BotFather: /menu первой без дубля + его команды, без Matrix SDK',
+      (tester) async {
+        late final Client client;
+        await tester.runAsync(() async {
+          client = await prepareTestClient(loggedIn: true);
+          ClientManager.registerLizaCommands(client);
+        });
+        addTearDown(() => client.dispose(closeDatabase: true));
+        const bf = '@botfather:bots.liza.ru';
+        const roomId = '!bf:x';
+        client.rooms.clear();
+        client.rooms.add(Room(id: roomId, client: client));
+        client.accountData['m.direct'] = BasicEvent(
+          type: 'm.direct',
+          content: {
+            bf: [roomId],
+          },
+        );
+        BotCommandsRegistry.instance.httpClient = MockClient(
+          (_) async => http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'commands': [
+                  {'command': 'menu', 'description': 'Меню'},
+                  {'command': 'newbot', 'description': 'Создать бота'},
+                  {'command': 'mybots', 'description': 'Мои боты'},
+                  {'command': 'newapp', 'description': 'Подключить mini app'},
+                  {'command': 'myapps', 'description': 'Мои приложения'},
+                  {'command': 'cancel', 'description': 'Отмена'},
+                ],
+              }),
+            ),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          ),
+        );
+
+        await openSlash(tester, client, client.getRoomById(roomId)!);
+
+        expect(find.text('/menu'), findsOneWidget);
+        expect(find.text('/newbot'), findsOneWidget);
+        expect(find.text('/mybots'), findsOneWidget);
+        expect(find.text('/newapp'), findsOneWidget);
+        // Остальные пункты в списке (ListView maxHeight: 280) доступны по скроллу.
+        await tester.drag(find.byType(ListView), const Offset(0, -300));
+        await tester.pump();
+        expect(find.text('/myapps'), findsOneWidget);
+        expect(find.text('/cancel'), findsOneWidget);
+        expect(find.text('/logoutall'), findsNothing);
+        expect(find.text('/clearcache'), findsNothing);
+        expect(find.text('/send'), findsNothing);
+        expect(find.text('/capsule'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Группа с Лизой: /avatar, /capsule и групповые команды Лизы без /keys и Matrix SDK',
+      (tester) async {
+        late final Client client;
+        await tester.runAsync(() async {
+          client = await prepareTestClient(loggedIn: true);
+          ClientManager.registerLizaCommands(client);
+        });
+        addTearDown(() => client.dispose(closeDatabase: true));
+        const liza = '@liza:bots.liza.ru';
+        const roomId = '!grp:x';
+        client.rooms.clear();
+        final room = Room(id: roomId, client: client);
+        room.setState(
+          Event(
+            type: EventTypes.RoomPowerLevels,
+            stateKey: '',
+            eventId: 'pl',
+            originServerTs: DateTime(2026),
+            senderId: client.userID!,
+            room: room,
+            content: {
+              'users': {client.userID!: 100},
+              'state_default': 50,
+            },
+          ),
+        );
+        room.setState(
+          Event(
+            type: EventTypes.RoomMember,
+            stateKey: liza,
+            eventId: 'mem-liza',
+            originServerTs: DateTime(2026),
+            senderId: liza,
+            room: room,
+            content: {'membership': 'join', 'displayname': 'Liza'},
+          ),
+        );
+        client.rooms.add(room);
+        BotCommandsRegistry.instance.httpClient = MockClient((req) async {
+          final scope = req.url.queryParameters['scope'];
+          final cmds = scope == 'group'
+              ? [
+                  {'command': 'clear', 'description': 'Заново'},
+                  {'command': 'page', 'description': 'Страница'},
+                  {'command': 'help', 'description': 'Помощь'},
+                ]
+              : [
+                  {'command': 'clear', 'description': 'Заново'},
+                  {'command': 'keys', 'description': 'Ключи'},
+                  {'command': 'page', 'description': 'Страница'},
+                  {'command': 'help', 'description': 'Помощь'},
+                ];
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'commands': cmds})),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        });
+
+        await openSlash(tester, client, room);
+
+        expect(find.text('/avatar'), findsOneWidget);
+        expect(find.text('/capsule'), findsOneWidget);
+        expect(find.text('/clear'), findsOneWidget);
+        expect(find.text('/page'), findsOneWidget);
+        await tester.drag(find.byType(ListView), const Offset(0, -300));
+        await tester.pump();
+        expect(find.text('/help'), findsOneWidget);
+        expect(find.text('/keys'), findsNothing);
+        expect(find.text('/logoutall'), findsNothing);
+        expect(find.text('/ban'), findsNothing);
+      },
+    );
+  });
 }

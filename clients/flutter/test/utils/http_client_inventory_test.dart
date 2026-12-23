@@ -26,8 +26,8 @@ final _ctor = RegExp(
 /// файл → (сколько вызовов, причина одной строкой).
 const _allowed = <String, (int, String)>{
   'lib/utils/custom_http_client.dart': (
-    4,
-    'единая политика: HttpClient с connect/idle 15 с, IOClient, Web — BrowserClient',
+    6,
+    'единая политика: HttpClient с connect/idle 15 с, IOClient, Web — BrowserClient; пробы доступности тем же стеком',
   ),
   'lib/main.dart': (
     1,
@@ -42,12 +42,8 @@ const _allowed = <String, (int, String)>{
     'скачивание видео со своим idle-таймаутом 60 с и swap; клиент подменяем в тестах',
   ),
   'lib/utils/reach_probe.dart': (
-    2,
-    'пробы доступности и фазы соединения: свой connect-таймаут, закрываются сразу',
-  ),
-  'lib/utils/failover_routing_http_client.dart': (
     1,
-    'проба возврата на основной хост: GET /versions с connect 5 с, закрывается сразу',
+    'проба фаз соединения: свой connect-таймаут, закрывается сразу',
   ),
   'lib/utils/phone_country_resolver.dart': (
     1,

@@ -367,6 +367,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "changeTheNameOfTheCompany": "Изменить название компании",
+  "@changeTheNameOfTheCompany": {
+    "type": "String",
+    "placeholders": {}
+  },
   "changeTheNameOfTheGroup": "Изменить название группы",
   "@changeTheNameOfTheGroup": {
     "type": "String",
@@ -525,6 +530,11 @@
   },
   "compareNumbersMatch": "Сравните числа",
   "@compareNumbersMatch": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "configureCompany": "Настроить компанию",
+  "@configureCompany": {
     "type": "String",
     "placeholders": {}
   },
@@ -910,8 +920,18 @@
     "type": "String",
     "placeholders": {}
   },
+  "editCompanyAliases": "Псевдонимы компании",
+  "@editCompanyAliases": {
+    "type": "String",
+    "placeholders": {}
+  },
   "editRoomAliases": "Псевдонимы чата",
   "@editRoomAliases": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "editCompanyAvatar": "Изменить аватар компании",
+  "@editCompanyAvatar": {
     "type": "String",
     "placeholders": {}
   },
@@ -1423,10 +1443,6 @@
     "placeholders": {}
   },
   "chatListConnecting": "Идёт соединение",
-  "chatListServerUnreachable": "Нет связи с сервером · попробуйте Wi‑Fi",
-  "@chatListServerUnreachable": {
-    "description": "Шапка списка чатов: sync не проходит дольше минуты на экране"
-  },
   "noConnectionToTheServer": "Нет соединения с сервером",
   "@noConnectionToTheServer": {
     "type": "String",
@@ -1620,7 +1636,6 @@
     "placeholders": {}
   },
   "password": "Пароль",
-  "reviewerLogin": "Вход для проверяющих",
   "@password": {
     "type": "String",
     "placeholders": {}
@@ -2331,6 +2346,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "visibilityOfTheCompanyHistory": "Видимость истории компании",
+  "@visibilityOfTheCompanyHistory": {
+    "type": "String",
+    "placeholders": {}
+  },
   "visibilityOfTheChatHistory": "Видимость истории чата",
   "@visibilityOfTheChatHistory": {
     "type": "String",
@@ -2383,6 +2403,11 @@
   },
   "whoCanPerformWhichAction": "Кто и какое действие может выполнять",
   "@whoCanPerformWhichAction": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "whoIsAllowedToJoinThisCompany": "Кому разрешено вступать в эту компанию",
+  "@whoIsAllowedToJoinThisCompany": {
     "type": "String",
     "placeholders": {}
   },
@@ -2957,12 +2982,18 @@
   "@companyPermissions": {},
   "spacePermissions": "Права в пространстве",
   "@spacePermissions": {},
+  "companyDescription": "Описание компании",
+  "@companyDescription": {},
   "chatDescription": "Описание чата",
   "@chatDescription": {},
   "description": "Описание",
   "@description": {},
+  "companyDescriptionHasBeenChanged": "Описание компании изменено",
+  "@companyDescriptionHasBeenChanged": {},
   "chatDescriptionHasBeenChanged": "Описание чата изменено",
   "@chatDescriptionHasBeenChanged": {},
+  "noCompanyDescriptionYet": "Описание компании не создано.",
+  "@noCompanyDescriptionYet": {},
   "noChatDescriptionYet": "Описание чата не создано.",
   "@noChatDescriptionYet": {},
   "invalidServerName": "Недопустимое имя сервера",
@@ -3002,6 +3033,8 @@
       }
     }
   },
+  "setCompanyDescription": "Установить описание компании",
+  "@setCompanyDescription": {},
   "setChatDescription": "Установить описание чата",
   "@setChatDescription": {},
   "setColorTheme": "Цветовая тема:",
@@ -3030,12 +3063,20 @@
   },
   "banUserDescription": "Заблокированные в чате пользователи не смогут перезайти в чат, пока они не будут разблокированы.",
   "@banUserDescription": {},
+  "banUserDescriptionCompany": "Заблокированные в компании пользователи не смогут вернуться в компанию, пока они не будут разблокированы.",
+  "@banUserDescriptionCompany": {},
+  "banUserDescriptionSpace": "Заблокированные в пространстве пользователи не смогут вернуться в пространство, пока они не будут разблокированы.",
+  "@banUserDescriptionSpace": {},
   "banUserDescriptionChannel": "Заблокированные в канале пользователи не смогут перезайти в канал, пока они не будут разблокированы.",
   "@banUserDescriptionChannel": {},
   "removeDevicesDescription": "Вы завершите этот сеанс и больше не будете получать сообщения.",
   "@removeDevicesDescription": {},
   "unbanUserDescription": "Пользователь сможет при желании зайти в чат снова.",
   "@unbanUserDescription": {},
+  "unbanUserDescriptionCompany": "Пользователь сможет при желании войти в компанию снова.",
+  "@unbanUserDescriptionCompany": {},
+  "unbanUserDescriptionSpace": "Пользователь сможет при желании войти в пространство снова.",
+  "@unbanUserDescriptionSpace": {},
   "unbanUserDescriptionChannel": "Пользователь сможет при желании зайти в канал снова.",
   "@unbanUserDescriptionChannel": {},
   "pushNotificationsNotAvailable": "Push-уведомления недоступны",
@@ -3069,6 +3110,10 @@
   "@pleaseEnterANumber": {},
   "kickUserDescription": "Пользователь исключён из чата, но не заблокирован. В публичных чатах он может вернуться в любой момент.",
   "@kickUserDescription": {},
+  "kickUserDescriptionCompany": "Пользователь исключён из компании, но не заблокирован. В публичную компанию он может вернуться в любой момент.",
+  "@kickUserDescriptionCompany": {},
+  "kickUserDescriptionSpace": "Пользователь исключён из пространства, но не заблокирован. В публичное пространство он может вернуться в любой момент.",
+  "@kickUserDescriptionSpace": {},
   "kickUserDescriptionChannel": "Пользователь исключён из канала, но не заблокирован. В публичных каналах он может вернуться в любой момент.",
   "@kickUserDescriptionChannel": {},
   "blockListDescription": "Вы можете игнорировать тревожащих вас пользователей. Вы не будете получать сообщения или приглашения в чат от пользователей из вашего личного чёрного списка.",
@@ -3311,6 +3356,8 @@
   "@knocking": {},
   "accessAndVisibility": "Доступность и видимость",
   "@accessAndVisibility": {},
+  "publicCompanyAddresses": "Адреса публичной компании",
+  "@publicCompanyAddresses": {},
   "publicChatAddresses": "Адресы публичного чата",
   "@publicChatAddresses": {},
   "channelType": "Тип канала",
@@ -3351,6 +3398,8 @@
   "@groupProtectContent": {},
   "groupProtectContentDescription": "Участники не смогут пересылать, копировать и сохранять сообщения. Скриншоты запрещает только Android — на iPhone, компьютере и в браузере снимок экрана остаётся возможен. Не действует на модераторов и администраторов.",
   "@groupProtectContentDescription": {},
+  "protectContentExemptHintCompany": "Запрет включён, но на вас он не действует: у вас права модератора или администратора. Чтобы проверить, откройте компанию под обычным участником.",
+  "@protectContentExemptHintCompany": {},
   "protectContentExemptHint": "Запрет включён, но на вас он не действует: у вас права модератора или администратора. Чтобы проверить, откройте чат под обычным участником.",
   "@protectContentExemptHint": {},
   "channelLink": "Ссылка на канал",
@@ -3391,6 +3440,8 @@
       }
     }
   },
+  "accessAndVisibilityDescriptionCompany": "Кому разрешено войти в эту компанию и как эта компания может быть обнаружена.",
+  "@accessAndVisibilityDescriptionCompany": {},
   "accessAndVisibilityDescription": "Кому разрешено войти в этот чат и как этот чат может быть обнаружен.",
   "@accessAndVisibilityDescription": {},
   "accessAndVisibilityDescriptionChannel": "Кому разрешено войти в этот канал и как этот канал может быть обнаружен.",
@@ -3435,6 +3486,15 @@
   "@noOneCanJoin": {},
   "noPublicLinkHasBeenCreatedYet": "Публичная ссылка ещё не была создана",
   "@noPublicLinkHasBeenCreatedYet": {},
+  "companyCanBeDiscoveredViaSearchOnServer": "Компания может быть обнаружена через поиск в {server}",
+  "@companyCanBeDiscoveredViaSearchOnServer": {
+    "type": "String",
+    "placeholders": {
+      "server": {
+        "type": "String"
+      }
+    }
+  },
   "chatCanBeDiscoveredViaSearchOnServer": "Чат может быть обнаружен через поиск в {server}",
   "@chatCanBeDiscoveredViaSearchOnServer": {
     "type": "String",
@@ -3486,14 +3546,24 @@
   "@moderatorLevel": {},
   "adminLevel": "Администратор",
   "@adminLevel": {},
+  "changeGeneralCompanySettings": "Изменить общие настройки компании",
+  "@changeGeneralCompanySettings": {},
   "changeGeneralChatSettings": "Изменить общие настройки чата",
   "@changeGeneralChatSettings": {},
+  "changeTheCompanyPermissions": "Изменить права доступа к компании",
+  "@changeTheCompanyPermissions": {},
   "changeTheChatPermissions": "Изменить права доступа к чату",
   "@changeTheChatPermissions": {},
+  "changeTheDescriptionOfTheCompany": "Изменить описание компании",
+  "@changeTheDescriptionOfTheCompany": {},
   "changeTheDescriptionOfTheGroup": "Изменить описание чата",
   "@changeTheDescriptionOfTheGroup": {},
+  "inviteOtherUsersToCompany": "Пригласить других пользователей в эту компанию",
+  "@inviteOtherUsersToCompany": {},
   "inviteOtherUsers": "Пригласить других пользователей в этот чат",
   "@inviteOtherUsers": {},
+  "changeTheVisibilityOfCompanyHistory": "Изменить видимость истории компании",
+  "@changeTheVisibilityOfCompanyHistory": {},
   "changeTheVisibilityOfChatHistory": "Изменить видимость истории чата",
   "@changeTheVisibilityOfChatHistory": {},
   "unread": "Новые",
@@ -3598,6 +3668,8 @@
   "@generatingVideoThumbnail": {},
   "noticeChatBackupDeviceVerification": "Примечание: Если вы подключите все свои сеансы к резервному копированию чатов, то они автоматически станут подтверждёнными.",
   "@noticeChatBackupDeviceVerification": {},
+  "changeTheCanonicalCompanyAlias": "Изменить основной общедоступный адрес компании",
+  "@changeTheCanonicalCompanyAlias": {},
   "changeTheCanonicalRoomAlias": "Изменить основной общедоступный адрес чата",
   "@changeTheCanonicalRoomAlias": {},
   "changeTheCanonicalChannelAlias": "Изменить основной общедоступный адрес канала",
@@ -4323,6 +4395,8 @@
   },
   "inviteLinkShareHint": "Любой, у кого есть эта ссылка, может вступить в чат. Можно отозвать и выпустить новую.",
   "@inviteLinkShareHint": {},
+  "inviteLinkShareHintCompany": "Любой, у кого есть эта ссылка, может вступить в компанию. Можно отозвать и выпустить новую.",
+  "@inviteLinkShareHintCompany": {},
   "revokeInviteLink": "Отозвать ссылку",
   "@revokeInviteLink": {},
   "newVersionAvailable": "Доступна новая версия Liza",
@@ -4464,6 +4538,8 @@
   "@channelCommentsEnabled": {},
   "channelCommentsDisabled": "Комментарии отключены",
   "@channelCommentsDisabled": {},
+  "companyDetails": "Детали компании",
+  "@companyDetails": {},
   "channelDetails": "Детали канала",
   "@channelDetails": {},
   "openChannelDiscussion": "Обсуждение",
@@ -5175,6 +5251,10 @@
   "@channelPermissions": {},
   "channelPermissionsDescription": "Задайте уровень доступа для выполнения определённых действий. Доступны три уровня:\n• Пользователь — базовый уровень доступа.\n• Модератор — включает все права пользователя, а также дополнительные права модератора.\n• Администратор — наивысший уровень, включает все права пользователя и модератора, а также дополнительные права администратора.",
   "@channelPermissionsDescription": {},
+  "leftTheCompany": "Покинул компанию",
+  "@leftTheCompany": {},
+  "leftTheSpace": "Покинул пространство",
+  "@leftTheSpace": {},
   "leftTheChannel": "Покинул канал",
   "@leftTheChannel": {},
   "memberViaChildRoomsOnly": "Только в дочерних чатах",
@@ -5210,9 +5290,11 @@
   "roleBadgeBot": "Бот",
   "demoAuthContinue": "Продолжить",
   "@demoAuthContinue": {},
+  "demoAuthChangeNumber": "Изменить номер",
+  "@demoAuthChangeNumber": {},
   "demoAuthSmsTitle": "Введите код",
   "@demoAuthSmsTitle": {},
-  "demoAuthSmsHint": "Мы отправили СМС на номер {phone}.",
+  "demoAuthSmsHint": "Запросили СМС с кодом на номер {phone}. Если код не приходит, проверьте номер.",
   "@demoAuthSmsHint": {
     "placeholders": {
       "phone": {
@@ -5369,6 +5451,8 @@
   "@demoAuthResendAgain": {},
   "demoAuthStartingTitle": "Отправляем код",
   "@demoAuthStartingTitle": {},
+  "demoAuthStartingErrorTitle": "Не удалось отправить код",
+  "@demoAuthStartingErrorTitle": {},
   "demoAuthStartingHint": "Подождите, выбираем способ доставки",
   "@demoAuthStartingHint": {},
   "demoAuthChannelPickerTitle": "Как отправить код",
@@ -5530,11 +5614,6 @@
   "newRequestHint": "Например: сгенерируй 5 идей постов для блога",
   "@newRequestHint": {"description": "Подсказка в поле ввода пустой правой панели"},
   "newRequestSubtitleVoice": "Напишите или скажите голосом, что нужно сделать.",
-  "newRequestDictate": "Удерживайте и говорите",
-  "newRequestHoldToRecord": "Удерживайте микрофон и говорите. Отпустите — запрос уйдёт Лизе.",
-  "newRequestHoldHint": "‹ Влево — отмена · вверх — без рук",
-  "newRequestTranscribing": "Превращаю речь в текст…",
-  "newRequestDictationEmpty": "Не получилось разобрать речь. Попробуйте ещё раз чуть громче.",
   "newRequestExample1": "Закажи стиральный порошок для всех типов белья",
   "@newRequestExample1": {"description": "Пример запроса, который печатается и стирается в поле пустой правой панели. Без обращения к Лизе"},
   "newRequestExample2": "Закупи продукты на неделю для семьи из 3 человек",
@@ -6230,5 +6309,89 @@
   "retryAction": "Повторить",
   "companyInvitationSent": "Приглашение в компанию отправлено",
   "channelInvitationSent": "Приглашение в канал отправлено",
-  "inviteToCompany": "Пригласить в компанию"
+  "inviteToCompany": "Пригласить в компанию",
+  "shareSelectChat": "Выбрать чат",
+  "@shareSelectChat": {},
+  "shareReviewAndSend": "Проверить и отправить",
+  "@shareReviewAndSend": {},
+  "shareSearchChatsHint": "Поиск чатов",
+  "@shareSearchChatsHint": {},
+  "shareRecentChats": "Недавние",
+  "@shareRecentChats": {},
+  "shareSearchResults": "Результаты поиска",
+  "@shareSearchResults": {},
+  "shareRecipientLabel": "Кому",
+  "@shareRecipientLabel": {},
+  "shareChangeRecipient": "Изменить",
+  "@shareChangeRecipient": {},
+  "shareNoChatsAvailable": "Нет доступных чатов для отправки",
+  "@shareNoChatsAvailable": {},
+  "shareEmptyAttachments": "Нет выбранных файлов",
+  "@shareEmptyAttachments": {},
+  "shareEmptyAttachmentsHint": "Добавьте файлы или отмените отправку",
+  "@shareEmptyAttachmentsHint": {},
+  "removeAttachmentTooltip": "Убрать файл",
+  "@removeAttachmentTooltip": {},
+  "addMoreFiles": "Добавить файлы",
+  "@addMoreFiles": {},
+  "compressMediaOption": "Сжать фото и видео",
+  "@compressMediaOption": {},
+  "shareCancelAction": "Отменить",
+  "@shareCancelAction": {},
+  "shareSendAction": "Отправить",
+  "@shareSendAction": {},
+  "compressMediaHintOn": "Быстрее · оптимальный размер",
+  "@compressMediaHintOn": {},
+  "compressMediaHintOff": "Без сжатия · исходное качество",
+  "@compressMediaHintOff": {},
+  "sendAttachmentsCount": "{count, plural, one{Отправить {count} вложение} few{Отправить {count} вложения} many{Отправить {count} вложений} other{Отправить {count} вложения}}",
+  "@sendAttachmentsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sendFilesCount": "{count, plural, one{Отправить {count} файл} few{Отправить {count} файла} many{Отправить {count} файлов} other{Отправить {count} файла}}",
+  "@sendFilesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sendVideosCount": "{count, plural, one{Отправить {count} видео} few{Отправить {count} видео} many{Отправить {count} видео} other{Отправить {count} видео}}",
+  "@sendVideosCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "shareForwardedMessagesCount": "{count, plural, one{Пересылаемое сообщение} few{{count} пересылаемых сообщения} many{{count} пересылаемых сообщений} other{{count} пересылаемых сообщения}}",
+  "@shareForwardedMessagesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "shareSharedTextTitle": "Текст для отправки",
+  "@shareSharedTextTitle": {},
+  "shareAddCaptionHint": "Добавить подпись...",
+  "@shareAddCaptionHint": {},
+  "shareSummaryItems": "{count, plural, one{{count} вложение} few{{count} вложения} many{{count} вложений} other{{count} вложения}}",
+  "@shareSummaryItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupMediaOption": "Группировать",
+  "@groupMediaOption": {},
+  "sendAsFilesOption": "Отправить как файлы",
+  "@sendAsFilesOption": {},
+  "addMoreAction": "Добавить",
+  "@addMoreAction": {}
 }

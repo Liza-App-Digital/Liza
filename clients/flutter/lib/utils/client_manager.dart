@@ -293,24 +293,12 @@ abstract class ClientManager {
     return client;
   }
 
-  /// Кастомные slash-команды Liza, чтобы они появлялись в подсказках при вводе «/».
-  /// Команды обрабатывают боты (Лиза/BotFather) — регистрация лишь шлёт триггер
-  /// обычным текстом (parseCommands: false, иначе рекурсия), бот отвечает карточками.
-  /// Также закрывает `/invite` в личных чатах (добавление третьих лиц в DM
-  /// отключено до отдельной проработки).
+  /// Настройка slash-команд Liza на клиенте: закрывает `/invite` в личных чатах
+  /// (добавление третьих лиц в DM отключено до отдельной проработки). Команды
+  /// ботов (`/newapp`, `/myapps` и др.) больше не регистрируются глобально —
+  /// каждый бот отдаёт свои команды через `setMyCommands`.
   @visibleForTesting
   static void registerLizaCommands(Client client) {
-    client.addCommand('myapps', (args, stdout) async {
-      final room = args.room;
-      if (room == null) return null;
-      return room.sendTextEvent('/myapps', parseCommands: false);
-    });
-    // `/newapp` — создание mini App: BotFather отвечает карточкой «Внешний mini App».
-    client.addCommand('newapp', (args, stdout) async {
-      final room = args.room;
-      if (room == null) return null;
-      return room.sendTextEvent('/newapp', parseCommands: false);
-    });
     final originalInvite = client.commands['invite'];
     if (originalInvite != null) {
       client.addCommand('invite', (args, stdout) async {

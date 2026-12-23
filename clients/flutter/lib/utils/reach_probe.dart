@@ -4,16 +4,13 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'package:http/http.dart' as http;
-import 'package:http/io_client.dart';
 
-import 'package:liza/config/isrg_x1.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
-import 'package:liza/utils/platform_infos.dart';
 
 /// Двухточечная проба доступности после сетевого отказа (поле `reach`
 /// «Эталона»): наш сервер (`/_matrix/client/versions`) и чужая инфраструктура
-/// (`laba.pro` — другой хостинг). Отличает «у человека нет интернета / VPN
+/// ([external]). Отличает «у человека нет интернета / VPN
 /// режет всё» (`all_down`) от «недоступен именно наш сервер» (`home_down`).
 ///
 /// Результат кэшируется на 60 с и одна проба идёт за раз: при шторме отказов
@@ -22,10 +19,15 @@ import 'package:liza/utils/platform_infos.dart';
 abstract final class ReachProbe {
   static const timeout = Duration(seconds: 5);
   static const cacheFor = Duration(seconds: 60);
-  static final Uri external = Uri.parse('https://laba.pro/');
 
-  /// Подмена транспорта в тестах; по умолчанию — клиент с теми же сертификатами,
-  /// что у Matrix-клиента, но без повторов (проба должна быть быстрой).
+  /// Адрес ВНЕ нашей инфраструктуры. Наши имена не годятся: `laba.pro` с
+  /// переездом в k8s стоит на тех же двух IP, что и homeserver, и проба
+  /// отвечала `all_down` даже при живом интернете (22.12). Нужен адрес,
+  /// который открыт и при белых списках мобильных операторов.
+  static final Uri external = Uri.parse('https://ya.ru/');
+
+  /// Подмена транспорта в тестах; по умолчанию — тот же стек, что у
+  /// Matrix-клиента, но без повторов (проба должна быть быстрой).
   @visibleForTesting
   static http.Client Function()? clientFactory;
 
@@ -97,10 +99,7 @@ abstract final class ReachProbe {
     }
   }
 
-  static http.Client _defaultClient() => IOClient(
-    CustomHttpClient.customHttpClient(PlatformInfos.isAndroid ? ISRG_X1 : null)
-      ..connectionTimeout = timeout,
-  );
+  static http.Client _defaultClient() => CustomHttpClient.probeTransport();
 
   @visibleForTesting
   static void resetForTest() {

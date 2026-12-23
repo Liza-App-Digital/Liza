@@ -35,6 +35,7 @@ String permissionLabel(
   String permissionKey, {
   String? category,
   bool isChannel = false,
+  bool isCompany = false,
 }) {
   final l10n = L10n.of(context);
   if (category == null) {
@@ -46,16 +47,28 @@ String permissionLabel(
       case 'state_default':
         return isChannel
             ? l10n.changeGeneralChannelSettings
+            : isCompany
+            ? l10n.changeGeneralCompanySettings
             : l10n.changeGeneralChatSettings;
       case 'ban':
-        return isChannel ? l10n.banFromChannel : l10n.banFromChat;
+        return isChannel
+            ? l10n.banFromChannel
+            : isCompany
+            ? l10n.banFromCompany
+            : l10n.banFromChat;
       case 'kick':
-        return isChannel ? l10n.kickFromChannel : l10n.kickFromChat;
+        return isChannel
+            ? l10n.kickFromChannel
+            : isCompany
+            ? l10n.kickFromCompany
+            : l10n.kickFromChat;
       case 'redact':
         return isChannel ? l10n.deleteChannelPost : l10n.deleteMessage;
       case 'invite':
         return isChannel
             ? l10n.inviteOtherUsersToChannel
+            : isCompany
+            ? l10n.inviteOtherUsersToCompany
             : l10n.inviteOtherUsers;
     }
   } else if (category == 'notifications') {
@@ -70,25 +83,39 @@ String permissionLabel(
       case EventTypes.RoomName:
         return isChannel
             ? l10n.changeTheNameOfTheChannel
+            : isCompany
+            ? l10n.changeTheNameOfTheCompany
             : l10n.changeTheNameOfTheGroup;
       case EventTypes.RoomTopic:
         return isChannel
             ? l10n.changeTheDescriptionOfTheChannel
+            : isCompany
+            ? l10n.changeTheDescriptionOfTheCompany
             : l10n.changeTheDescriptionOfTheGroup;
       case EventTypes.RoomPowerLevels:
         return isChannel
             ? l10n.changeTheChannelPermissions
+            : isCompany
+            ? l10n.changeTheCompanyPermissions
             : l10n.changeTheChatPermissions;
       case EventTypes.HistoryVisibility:
         return isChannel
             ? l10n.changeTheVisibilityOfChannelHistory
+            : isCompany
+            ? l10n.changeTheVisibilityOfCompanyHistory
             : l10n.changeTheVisibilityOfChatHistory;
       case EventTypes.RoomCanonicalAlias:
         return isChannel
             ? l10n.changeTheCanonicalChannelAlias
+            : isCompany
+            ? l10n.changeTheCanonicalCompanyAlias
             : l10n.changeTheCanonicalRoomAlias;
       case EventTypes.RoomAvatar:
-        return isChannel ? l10n.editChannelAvatar : l10n.editRoomAvatar;
+        return isChannel
+            ? l10n.editChannelAvatar
+            : isCompany
+            ? l10n.editCompanyAvatar
+            : l10n.editRoomAvatar;
       case EventTypes.RoomTombstone:
         return l10n.replaceRoomWithNewerVersion;
       case EventTypes.Encryption:
@@ -119,6 +146,9 @@ class PermissionsListTile extends StatelessWidget {
   /// сохраняет прежние формулировки для обычных чатов.
   final bool isChannel;
 
+  /// В пространстве те же строки называются «компания».
+  final bool isCompany;
+
   /// Потолок выбора ([permissionThresholdMaxLevel]): пресеты выше него в
   /// списке не предлагаются (текущий остаётся, чтобы его было видно).
   final int maxLevel;
@@ -131,6 +161,7 @@ class PermissionsListTile extends StatelessWidget {
     required this.onChanged,
     required this.canEdit,
     this.isChannel = false,
+    this.isCompany = false,
     this.maxLevel = ownerPowerLevel,
   });
 
@@ -139,6 +170,7 @@ class PermissionsListTile extends StatelessWidget {
     permissionKey,
     category: category,
     isChannel: isChannel,
+    isCompany: isCompany,
   );
 
   @override

@@ -266,13 +266,13 @@ void main() {
       expect(
         viewNormalized.contains(
           _normalize(
-            'room.isChannel ? L10n.of(context).channelDetails : L10n.of(context).chatDetails',
+            'room.isChannel ? L10n.of(context).channelDetails : room.isSpace ? L10n.of(context).companyDetails : L10n.of(context).chatDetails',
           ),
         ),
         isTrue,
         reason:
-            'заголовок должен быть ровно '
-            'room.isChannel ? channelDetails : chatDetails, не наоборот',
+            'заголовок должен быть ровно room.isChannel ? channelDetails : '
+            'room.isSpace ? companyDetails : chatDetails, не наоборот',
       );
     });
   });

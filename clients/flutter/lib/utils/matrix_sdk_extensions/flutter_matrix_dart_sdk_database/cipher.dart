@@ -166,10 +166,20 @@ Future<String?> getDatabaseCipher({
     // Verify the write succeeded.
     password = await flutterSecureStorage.read(key: _passwordStorageKey);
     if (password == null) throw MissingPluginException();
+    // Запись молча не прошла и читается прежний пароль: базы живые, метить
+    // их нельзя. Повтор на следующем запуске.
+    if (password != newPassword) {
+      throw PlatformException(code: 'KeychainWriteMismatch');
+    }
 
     // New password persisted — clear the streak so the next launch starts fresh.
     await _resetKeychainLockedBootCount();
     await _recordWitness(password);
+    // Только после проверенной записи: иначе прежний пароль ещё мог бы
+    // вернуться, и базу увели бы зря.
+    if (databaseExists) {
+      await markDatabasesOrphaned(await _databaseDirectoryPath());
+    }
   } on MissingPluginException catch (e) {
     // Platform doesn't support secure storage — unrecoverable, delete orphaned
     // password and proceed without encryption

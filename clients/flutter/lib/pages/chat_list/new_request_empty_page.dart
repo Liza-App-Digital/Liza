@@ -1,24 +1,24 @@
 import 'dart:async';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:cross_file/cross_file.dart';
+import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart' hide Visibility;
 import 'package:record/record.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/chat/recording_input_row.dart';
 import 'package:liza/pages/chat/recording_view_model.dart';
+import 'package:liza/utils/voice_recording_guard.dart';
 import 'package:liza/utils/composer_enter_key.dart';
 import 'package:liza/utils/liza_new_request.dart';
 import 'package:liza/utils/new_request_texts.dart';
 import 'package:liza/utils/platform_infos.dart';
-import 'package:liza/utils/transcription_error_text.dart';
-import 'package:liza/utils/transcription_service.dart';
 import 'package:liza/utils/voice_file_probe.dart';
+import 'package:liza/utils/voice_recording_codec.dart';
 import 'package:liza/utils/update_policy.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/update_read_only_bar.dart';
@@ -28,11 +28,10 @@ import 'package:liza/widgets/update_read_only_bar.dart';
 /// «Какую задачу решим, Надежда?»). Отправка = «Новый запрос» с этим текстом
 /// первым сообщением (`sendNewLizaRequest`).
 ///
-/// Голосом (LABA-3257): при пустом поле вместо стрелки микрофон. Запись не
-/// уходит голосовым — она превращается в текст поля, человек его проверяет и
-/// отправляет тем же путём, что и набранный (название чата, подхват вопроса
-/// Лизой). Голосовое первым сообщением Лиза в истории не находит и шлёт
-/// приветствие поверх, а в черновик чата его не положить.
+/// Голосом (LABA-3257) — как в чатах: при пустом поле вместо стрелки микрофон,
+/// нажатие открывает ту же панель записи (корзина, пауза, таймер, стрелка).
+/// Стрелка создаёт чат запроса, голосовое уходит в него первым сообщением, Лиза
+/// отвечает по расшифровке (`sendNewLizaVoiceRequest`).
 class NewRequestEmptyPage extends StatefulWidget {
   const NewRequestEmptyPage({super.key, this.showBackButton = false});
 
@@ -49,10 +48,6 @@ class NewRequestEmptyPage extends StatefulWidget {
 
   static bool get canRecord =>
       debugCanRecord ?? PlatformInfos.platformCanRecord;
-
-  /// Удержание короче — это тап: запись выбрасывается, показывается подсказка.
-  @visibleForTesting
-  static Duration minHold = const Duration(milliseconds: 400);
 
   @override
   State<NewRequestEmptyPage> createState() => _NewRequestEmptyPageState();
@@ -102,24 +97,11 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
 
   bool _sending = false;
 
-  // Запись превращается в текст. Поколение отбрасывает устаревший итог:
-  // ответ сервиса может прийти после ухода панели или после новой записи.
-  bool _transcribing = false;
-  int _dictation = 0;
+  RecordingViewModelState? _recording;
 
-  // Голос как в Telegram: держишь микрофон — идёт запись, отпустил — запрос
-  // ушёл. Влево — отмена, вверх — запись «без рук» до кнопки отправки.
-  _Dictation _mode = _Dictation.idle;
-  int? _holdPointer;
-  Offset _holdOrigin = Offset.zero;
-  double _holdSlide = 0;
-  final Stopwatch _held = Stopwatch();
-  // Рекордер ещё стартует (кодек, разрешение): отменять запись можно только
-  // после старта, иначе guard записи останется зарегистрированным.
-  bool _starting = false;
-  // Касание уже обработано Listener'ом — onPressed той же кнопки срабатывает
-  // на том же отпускании и не должен включать режим «без рук».
-  DateTime? _pointerUpAt;
+  // Чат, созданный под голосовое, которое ещё не отправлено.
+  String? _voiceRoomId;
+  Client? _voiceClient;
 
   NewRequestContent? _content;
 
@@ -131,7 +113,7 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
 
   // После успеха панель ещё ~300 мс на экране под кроссфейдом: свёрнутые
   // плашки и кнопка не должны принять второй запрос (Tab + Enter).
-  bool get _busy => _sending || _morphText != null || _transcribing;
+  bool get _busy => _sending || _morphText != null;
 
   // Профиль кэшируется на клиента: при смене аккаунта страница не
   // пересоздаётся, а запрос в build на каждый кадр недопустим.
@@ -180,7 +162,7 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
 
   Future<void> _send([String? preset]) async {
     final text = (preset ?? _controller.text).trim();
-    if (_busy || text.isEmpty) return;
+    if (_busy || text.isEmpty || (_recording?.isRecording ?? false)) return;
     if (blockedByUpdateReadOnly(context)) return;
     // Флаг — до первого await: Enter приходит в обход кнопки и раньше, чем
     // откроется барьер-диалог.
@@ -212,151 +194,68 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
     if (opened && mounted && preset == null) _controller.clear();
   }
 
-  static const double _cancelSlide = 100;
-  static const double _lockSlide = 60;
-
-  Future<void> _beginDictation(
-    RecordingViewModelState recording,
-    _Dictation mode,
-  ) async {
-    if (_busy || _mode != _Dictation.idle || recording.isRecording) return;
+  void _startVoice(RecordingViewModelState recording) {
+    if (_busy || recording.isRecording) return;
     if (blockedByUpdateReadOnly(context)) return;
-    setState(() {
-      _mode = mode;
-      _holdSlide = 0;
-    });
-    _starting = true;
-    await recording.startRecording(
+    _voiceRoomId = null;
+    recording.startRecording(
       Matrix.of(context).client,
-      onMaxDurationReached: _onDictationRecorded,
+      onMaxDurationReached: _sendVoice,
     );
-    _starting = false;
-    if (!mounted) return;
-    if (!recording.isRecording) {
-      // Нет доступа к микрофону или рекордер не стартовал — диалог уже показан.
-      setState(() => _mode = _Dictation.idle);
-    } else if (_mode == _Dictation.idle) {
-      // Отпустили или смахнули, пока рекордер стартовал.
-      recording.cancel();
-    }
   }
 
-  void _onMicDown(PointerDownEvent event, RecordingViewModelState recording) {
-    if (event.buttons & kPrimaryButton == 0) return;
-    if (_busy || _mode != _Dictation.idle || recording.isRecording) return;
-    _holdPointer = event.pointer;
-    _holdOrigin = event.position;
-    _held
-      ..reset()
-      ..start();
-    _beginDictation(recording, _Dictation.holding);
-  }
-
-  void _onMicMove(PointerMoveEvent event, RecordingViewModelState recording) {
-    if (event.pointer != _holdPointer || _mode != _Dictation.holding) return;
-    final delta = event.position - _holdOrigin;
-    if (delta.dx <= -_cancelSlide) {
-      _holdPointer = null;
-      HapticFeedback.lightImpact();
-      _dropDictation(recording);
-      return;
-    }
-    if (delta.dy <= -_lockSlide) {
-      _holdPointer = null;
-      HapticFeedback.mediumImpact();
-      setState(() => _mode = _Dictation.locked);
-      return;
-    }
-    setState(() => _holdSlide = delta.dx.clamp(-_cancelSlide, 0));
-  }
-
-  void _onMicUp(PointerEvent event, RecordingViewModelState recording) {
-    _pointerUpAt = DateTime.now();
-    if (event.pointer != _holdPointer) return;
-    _holdPointer = null;
-    if (_mode != _Dictation.holding) return;
-    _held.stop();
-    if (event is PointerCancelEvent) {
-      _dropDictation(recording);
-    } else if (_held.elapsed < NewRequestEmptyPage.minHold) {
-      // Короткий тап — как в Telegram: запись не нужна, нужна подсказка.
-      _dropDictation(recording);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).newRequestHoldToRecord)),
-      );
-    } else {
-      _finishDictation(recording);
-    }
-  }
-
-  /// Клавиатура и экранный диктор не умеют «держать» — для них запись сразу
-  /// без рук, отправка кнопкой.
-  void _onMicPressed(RecordingViewModelState recording) {
-    final up = _pointerUpAt;
-    if (_holdPointer != null ||
-        (up != null &&
-            DateTime.now().difference(up) < const Duration(seconds: 1))) {
-      return;
-    }
-    _beginDictation(recording, _Dictation.locked);
-  }
-
-  void _dropDictation(RecordingViewModelState recording) {
-    setState(() => _mode = _Dictation.idle);
-    if (!_starting && recording.isRecording) recording.cancel();
-  }
-
-  void _finishDictation(RecordingViewModelState recording) {
-    if (_starting) {
-      _dropDictation(recording);
-      return;
-    }
-    setState(() => _mode = _Dictation.idle);
-    recording.stopAndSend(_onDictationRecorded);
-  }
-
-  /// Запись закончена: байты читаются до возврата — после него модель записи
-  /// сбрасывается и на Web освобождает blob. Расшифровка идёт уже без панели
-  /// записи, со спиннером на кнопке, итог сразу уходит запросом.
-  Future<void> _onDictationRecorded(
+  /// Стрелка панели записи: байты читаются до возврата — после него модель
+  /// записи сбрасывается и на Web освобождает blob.
+  Future<void> _sendVoice(
     String path,
     int duration,
     List<int> waveform,
     String? fileName,
   ) async {
-    final file = XFile(path);
-    final bytes = await file.readAsBytes();
+    // Выход без исключения модель записи считает отправкой и стирает файл.
+    if (_busy) throw StateError('new request is busy');
+    final audio = XFile(path);
+    final bytes = await audio.readAsBytes();
     if (!mounted) return;
-    final dictation = ++_dictation;
-    setState(() => _transcribing = true);
-    unawaited(_transcribe(dictation, bytes, fileName ?? file.name));
-  }
-
-  Future<void> _transcribe(int dictation, Uint8List bytes, String name) async {
-    final service = Matrix.of(context).transcriptionService;
-    final messenger = ScaffoldMessenger.of(context);
-    final l10n = L10n.of(context);
-    String? message;
-    var heard = '';
+    // После смены аккаунта чужой чат повтору не годится.
+    final client = Matrix.of(context).client;
+    if (!identical(client, _voiceClient)) {
+      _voiceClient = client;
+      _voiceRoomId = null;
+    }
+    final name = fileName ?? audio.name;
+    final file = MatrixAudioFile(
+      bytes: bytes,
+      name: name,
+      mimeType: voiceMimeForFileName(
+        name,
+        isWeb: PlatformInfos.isWeb,
+        isWindows: PlatformInfos.isWindows,
+      ),
+    );
+    setState(() {
+      _sending = true;
+      _morphText = L10n.of(context).voiceMessage;
+    });
+    var opened = false;
     try {
-      heard = (await service.transcribeRecording(bytes, name)).trim();
-      if (heard.isEmpty) message = l10n.newRequestDictationEmpty;
-    } catch (e) {
-      message =
-          e is TranscriptionException &&
-              e.kind == TranscriptionErrorKind.emptyAudio
-          ? l10n.newRequestDictationEmpty
-          : transcriptionErrorText(l10n, e);
+      opened = await sendNewLizaVoiceRequest(
+        context,
+        file,
+        duration: duration,
+        waveform: waveform,
+        roomId: _voiceRoomId,
+        onRoomCreated: (id) => _voiceRoomId = id,
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          if (!opened) _morphText = null;
+        });
+      }
     }
-    if (!mounted || dictation != _dictation) return;
-    setState(() => _transcribing = false);
-    if (message != null) {
-      messenger.showSnackBar(SnackBar(content: Text(message)));
-      return;
-    }
-    // Как голосовое в Telegram: отпустил — ушло. Если запрос не создался,
-    // _send вернёт услышанное в пустое поле — сказанное не теряется.
-    await _send(heard);
+    if (!opened) throw StateError('voice request was not sent');
   }
 
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent evt) =>
@@ -390,7 +289,7 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
     final client = Matrix.of(context).client;
     final morphText = _morphText;
     final morphed = morphText != null;
-    return Scaffold(
+    final page = Scaffold(
       // Невидимый appbar, как у EmptyPage: светлый статус-бар на Android-планшетах.
       appBar: AppBar(
         automaticallyImplyLeading: widget.showBackButton,
@@ -500,6 +399,21 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
           },
         ),
       ),
+    );
+    // Узкий экран — отдельный маршрут: «назад» с идущей или неушедшей записью
+    // спрашивает, как в чате.
+    return ValueListenableBuilder<ActiveVoiceRecording?>(
+      valueListenable: VoiceRecordingGuard.notifier,
+      builder: (context, recording, child) => PopScope(
+        canPop: !widget.showBackButton || recording == null,
+        onPopInvokedWithResult: (pop, _) async {
+          if (pop) return;
+          final canLeave = await VoiceRecordingGuard.confirmLeave(context);
+          if (canLeave && context.mounted && context.canPop()) context.pop();
+        },
+        child: child!,
+      ),
+      child: page,
     );
   }
 
@@ -687,246 +601,124 @@ class _NewRequestEmptyPageState extends State<NewRequestEmptyPage> {
       child: RecordingViewModel(
         createRecorder: NewRequestEmptyPage.debugCreateRecorder,
         probeFile: NewRequestEmptyPage.debugProbeFile,
-        builder: (context, recording) => Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: Stack(
-                children: [
-                  // Поле остаётся в дереве под записью: фокус и набранный
-                  // текст переживают её, а высота поля не прыгает.
-                  Visibility(
-                    visible: !recording.isRecording,
-                    maintainState: true,
-                    maintainAnimation: true,
-                    maintainSize: true,
-                    child: Stack(
-                      children: [
-                        Semantics(
-                          hint: l10n.newRequestHint,
-                          child: TextField(
-                            key: const Key('new_request_field'),
-                            controller: _controller,
-                            focusNode: _focusNode,
-                            readOnly: _busy,
-                            autofocus: true,
-                            minLines: 2,
-                            maxLines: 8,
-                            keyboardType: TextInputType.multiline,
-                            textInputAction: TextInputAction.newline,
-                            style: fieldStyle,
-                            decoration: const InputDecoration(
-                              border: InputBorder.none,
-                              contentPadding: EdgeInsets.symmetric(
-                                vertical: 12,
+        builder: (context, state) {
+          // Плашки и Enter вне панели записи читают её состояние отсюда.
+          final recording = _recording = state;
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: Stack(
+                  children: [
+                    // Поле остаётся в дереве под записью: фокус и набранный
+                    // текст переживают её, а высота поля не прыгает.
+                    Visibility(
+                      visible: !recording.isRecording,
+                      maintainState: true,
+                      maintainAnimation: true,
+                      maintainSize: true,
+                      child: Stack(
+                        children: [
+                          Semantics(
+                            hint: l10n.newRequestHint,
+                            child: TextField(
+                              key: const Key('new_request_field'),
+                              controller: _controller,
+                              focusNode: _focusNode,
+                              readOnly: _busy,
+                              autofocus: true,
+                              minLines: 2,
+                              maxLines: 8,
+                              keyboardType: TextInputType.multiline,
+                              textInputAction: TextInputAction.newline,
+                              style: fieldStyle,
+                              decoration: const InputDecoration(
+                                border: InputBorder.none,
+                                contentPadding: EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        // Подсказка — оверлеем: hintText перестраивал бы поле на
-                        // каждый символ.
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: ExcludeSemantics(
-                              child: ValueListenableBuilder<TextEditingValue>(
-                                valueListenable: _controller,
-                                builder: (context, value, _) {
-                                  final empty = value.text.isEmpty;
-                                  return Opacity(
-                                    // Opacity, а не if: состояние кругов не сбрасывается от набора.
-                                    opacity: empty && !morphed ? 1 : 0,
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        vertical: 12,
-                                      ),
-                                      child: NewRequestTypewriter(
-                                        examples: newRequestExamples(
-                                          l10n,
-                                          _content,
+                          // Подсказка — оверлеем: hintText перестраивал бы поле на
+                          // каждый символ.
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: ExcludeSemantics(
+                                child: ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: _controller,
+                                  builder: (context, value, _) {
+                                    final empty = value.text.isEmpty;
+                                    return Opacity(
+                                      // Opacity, а не if: состояние кругов не сбрасывается от набора.
+                                      opacity: empty && !morphed ? 1 : 0,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 12,
                                         ),
-                                        active: empty && !_busy,
-                                        style: fieldStyle?.copyWith(
-                                          color: theme
-                                              .colorScheme
-                                              .onSurfaceVariant
-                                              .withValues(alpha: 0.6),
+                                        child: NewRequestTypewriter(
+                                          examples: newRequestExamples(
+                                            l10n,
+                                            _content,
+                                          ),
+                                          active: empty && !_busy,
+                                          style: fieldStyle?.copyWith(
+                                            color: theme
+                                                .colorScheme
+                                                .onSurfaceVariant
+                                                .withValues(alpha: 0.6),
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  );
-                                },
+                                    );
+                                  },
+                                ),
                               ),
                             ),
                           ),
+                        ],
+                      ),
+                    ),
+                    // Та же панель записи, что в чатах.
+                    if (recording.isRecording)
+                      Positioned.fill(
+                        child: Align(
+                          child: RecordingInputRow(
+                            key: const Key('new_request_recording'),
+                            state: recording,
+                            onSend: _sendVoice,
+                          ),
                         ),
-                      ],
-                    ),
-                  ),
-                  if (recording.isRecording)
-                    Positioned.fill(
-                      child: _recordingRow(theme, l10n, recording),
-                    ),
-                ],
+                      ),
+                  ],
+                ),
               ),
-            ),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _controller,
-              builder: (context, value, _) =>
-                  _actionButton(theme, l10n, recording, value),
-            ),
-          ],
-        ),
+              if (!recording.isRecording)
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _controller,
+                  builder: (context, value, _) =>
+                      _actionButton(l10n, recording, value),
+                ),
+            ],
+          );
+        },
       ),
     );
   }
 
-  Widget _recordingRow(
-    ThemeData theme,
-    L10n l10n,
-    RecordingViewModelState recording,
-  ) {
-    final locked = _mode == _Dictation.locked;
-    final seconds = recording.duration.inSeconds;
-    final time =
-        '${(seconds ~/ 60).toString().padLeft(2, '0')}:'
-        '${(seconds % 60).toString().padLeft(2, '0')}';
-    return Row(
-      key: const Key('new_request_recording'),
-      children: [
-        if (locked)
-          IconButton(
-            key: const Key('new_request_dictation_cancel'),
-            tooltip: l10n.cancel,
-            icon: const Icon(Icons.delete_outlined),
-            color: theme.colorScheme.error,
-            onPressed: recording.isSending
-                ? null
-                : () => _dropDictation(recording),
-          )
-        else
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Icon(Icons.circle, size: 10, color: theme.colorScheme.error),
-          ),
-        Text(time),
-        const SizedBox(width: 12),
-        Expanded(
-          child: locked
-              ? _waveform(theme, recording)
-              : Transform.translate(
-                  offset: Offset(_holdSlide, 0),
-                  child: Opacity(
-                    opacity: 1 - 0.7 * (-_holdSlide / _cancelSlide),
-                    child: Text(
-                      l10n.newRequestHoldHint,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.end,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ),
-        ),
-        const SizedBox(width: 8),
-      ],
-    );
-  }
-
-  Widget _waveform(ThemeData theme, RecordingViewModelState recording) =>
-      LayoutBuilder(
-        builder: (context, constraints) {
-          const width = 4.0;
-          return Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: recording.amplitudeTimeline.reversed
-                .take((constraints.maxWidth / (width + 2)).floor())
-                .toList()
-                .reversed
-                .map(
-                  (amplitude) => Container(
-                    margin: const EdgeInsets.only(left: 2),
-                    width: width,
-                    height: 36 * (amplitude / 100),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.primary,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                )
-                .toList(),
-          );
-        },
-      );
-
-  Widget _spinnerButton(Key key, String tooltip) => IconButton.filled(
-    key: key,
-    tooltip: tooltip,
-    icon: const SizedBox.square(
-      dimension: 20,
-      child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-    ),
-    onPressed: null,
-  );
-
   Widget _actionButton(
-    ThemeData theme,
     L10n l10n,
     RecordingViewModelState recording,
     TextEditingValue value,
   ) {
-    if (_mode == _Dictation.locked && recording.isRecording) {
+    if (value.text.trim().isEmpty &&
+        !_sending &&
+        NewRequestEmptyPage.canRecord) {
       return IconButton.filled(
-        key: const Key('new_request_dictation_send'),
-        tooltip: l10n.send,
-        icon: const Icon(Icons.arrow_upward),
-        onPressed: recording.isSending || _starting
-            ? null
-            : () => _finishDictation(recording),
-      );
-    }
-    // Запись отпущена: файл дочитывается, затем идёт расшифровка.
-    if (_transcribing || (recording.isRecording && _mode == _Dictation.idle)) {
-      return _spinnerButton(
-        const Key('new_request_transcribing'),
-        l10n.newRequestTranscribing,
-      );
-    }
-    final holding = _mode == _Dictation.holding;
-    if (holding ||
-        (value.text.trim().isEmpty &&
-            !_sending &&
-            NewRequestEmptyPage.canRecord)) {
-      return Listener(
-        onPointerDown: (e) => _onMicDown(e, recording),
-        onPointerMove: (e) => _onMicMove(e, recording),
-        onPointerUp: (e) => _onMicUp(e, recording),
-        onPointerCancel: (e) => _onMicUp(e, recording),
-        // Смахивание по микрофону — жест записи, а не прокрутка панели.
-        child: GestureDetector(
-          onPanStart: (_) {},
-          child: AnimatedScale(
-            scale: holding ? 1.3 : 1,
-            duration: const Duration(milliseconds: 150),
-            child: IconButton.filled(
-              key: const Key('new_request_mic'),
-              // На телефоне подсказка всплывает от долгого нажатия — во
-              // время удержания она закрывала бы запись.
-              tooltip: holding ? null : l10n.newRequestDictate,
-              style: holding
-                  ? IconButton.styleFrom(
-                      backgroundColor: theme.colorScheme.error,
-                      foregroundColor: theme.colorScheme.onError,
-                    )
-                  : null,
-              icon: Icon(holding ? Icons.mic : Icons.mic_none_outlined),
-              onPressed: _busy && !holding
-                  ? null
-                  : () => _onMicPressed(recording),
-            ),
-          ),
-        ),
+        key: const Key('new_request_mic'),
+        tooltip: l10n.voiceMessage,
+        icon: const Icon(Icons.mic_none_outlined),
+        onPressed: _busy ? null : () => _startVoice(recording),
       );
     }
     return IconButton.filled(
@@ -1082,5 +874,3 @@ class _NewRequestTypewriterState extends State<NewRequestTypewriter>
     ),
   );
 }
-
-enum _Dictation { idle, holding, locked }

@@ -171,4 +171,103 @@ void main() {
     expect(calls, 0);
     await client.dispose(closeDatabase: true);
   });
+
+  test(
+    // AC:RL-bot-commands-composer-menu/7
+    'scope private/group раздельно кэшируются; группа с ботами и коллизии имён',
+    () async {
+      final (client, botRoom, _, group) = await rooms();
+      const liza = '@liza:bots.liza.ru';
+      const shop = '@shop:bots.liza.ru';
+      final scopesSeen = <String>[];
+      BotCommandsRegistry.instance.httpClient = MockClient((req) async {
+        final mxid = req.url.queryParameters['mxid'];
+        final scope = req.url.queryParameters['scope'] ?? 'default';
+        scopesSeen.add('$mxid|$scope');
+        http.Response jsonUtf8(Map<String, Object?> payload) =>
+            http.Response.bytes(
+              utf8.encode(jsonEncode(payload)),
+              200,
+              headers: const {
+                'content-type': 'application/json; charset=utf-8',
+              },
+            );
+        if (mxid == liza && scope == 'private') {
+          return jsonUtf8({
+            'commands': [
+              {'command': 'clear', 'description': 'Заново'},
+              {'command': 'keys', 'description': 'Ключи'},
+              {'command': 'help', 'description': 'Помощь'},
+            ],
+          });
+        }
+        if (mxid == liza && scope == 'group') {
+          return jsonUtf8({
+            'commands': [
+              {'command': 'clear', 'description': 'Заново'},
+              {'command': 'help', 'description': 'Помощь'},
+            ],
+          });
+        }
+        if (mxid == shop && scope == 'group') {
+          return jsonUtf8({
+            'commands': [
+              {'command': 'help', 'description': 'Помощь магазина'},
+              {'command': 'capsule', 'description': 'Кофе в капсулах'},
+            ],
+          });
+        }
+        return jsonUtf8({'commands': []});
+      });
+
+      final reg = BotCommandsRegistry.instance;
+      await reg.ensureLoaded(client, liza, scope: 'private');
+      await reg.ensureLoaded(client, liza, scope: 'group');
+      await reg.ensureLoaded(client, shop, scope: 'group');
+
+      expect(
+        reg.commandsFor(client, liza, scope: 'private').map((c) => c.command),
+        ['clear', 'keys', 'help'],
+      );
+      expect(
+        reg.commandsFor(client, liza, scope: 'group').map((c) => c.command),
+        ['clear', 'help'],
+      );
+      expect(scopesSeen, ['$liza|private', '$liza|group', '$shop|group']);
+
+      // В группе с одним ботом: без адресации, без DM-команды keys.
+      expect(
+        botCommandSuggestions(
+          group,
+          '',
+          groupBots: const [liza],
+        ).map((s) => s['name']),
+        ['clear', 'help'],
+      );
+
+      // Два бота с общим именем /help и коллизия с локальной /capsule → @bot.
+      expect(
+        botCommandSuggestions(
+          group,
+          '',
+          groupBots: const [liza, shop],
+          reservedNames: const {'capsule'},
+        ).map((s) => s['name']),
+        ['clear', 'help@liza', 'help@shop', 'capsule@shop'],
+      );
+
+      // Дедуп skipNames (например /menu для BotFather).
+      await reg.load(client, _bot);
+      expect(
+        botCommandSuggestions(
+          botRoom,
+          '',
+          skipNames: const {'start'},
+        ).map((s) => s['name']),
+        isNot(contains('start')),
+      );
+
+      await client.dispose(closeDatabase: true);
+    },
+  );
 }

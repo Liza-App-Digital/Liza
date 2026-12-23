@@ -6,6 +6,13 @@ import 'package:http/http.dart' show ClientException, RequestAbortedException;
 import 'package:matrix/matrix.dart'
     show MatrixException, SyncConnectionException, SyncStatusUpdate;
 
+/// Соединение с сервером не установлено за отведённое время, и запрос заведомо
+/// безопасно повторить: он не ушёл либо ничего не меняет на сервере.
+class ConnectTimeoutException extends ClientException {
+  ConnectTimeoutException(Duration limit, Uri uri)
+    : super('Connection timed out after $limit', uri);
+}
+
 /// Закрытое перечисление `err_class` сервера «Эталона» (msg_send, transcribe).
 const netErrorClasses = {
   'timeout',

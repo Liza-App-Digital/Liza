@@ -380,24 +380,28 @@ Text(
       ? L10n.of(context).channelDescription
       : isAiDm
       ? L10n.of(context).description
+      : room.isSpace
+      ? L10n.of(context).companyDescription
       : L10n.of(context).chatDescription'''),
         ),
         isTrue,
         reason:
             'заголовок описания должен быть ровно '
-            'room.isChannel ? channelDescription : isAiDm ? description : chatDescription',
+            'room.isChannel ? channelDescription : isAiDm ? description : room.isSpace ? companyDescription : chatDescription',
       );
       expect(
         view.contains(
           _normalize('''
 tooltip: room.isChannel
     ? L10n.of(context).setChannelDescription
+    : room.isSpace
+    ? L10n.of(context).setCompanyDescription
     : L10n.of(context).setChatDescription'''),
         ),
         isTrue,
         reason:
             'tooltip кнопки правки должен быть ровно '
-            'room.isChannel ? setChannelDescription : setChatDescription',
+            'room.isChannel ? setChannelDescription : room.isSpace ? setCompanyDescription : setChatDescription',
       );
       expect(view, contains('room.topic.trim().isNotEmpty'));
       expect(view, contains(_normalize('if (hasTopic)')));
@@ -425,12 +429,14 @@ ListTile(
   title: Text(
     room.isChannel
         ? L10n.of(context).channelPermissions
+        : room.isSpace
+        ? L10n.of(context).companyPermissions
         : L10n.of(context).chatPermissions'''),
         ),
         isTrue,
         reason:
             'пункт прав в деталях должен быть ровно '
-            'room.isChannel ? channelPermissions : chatPermissions',
+            'room.isChannel ? channelPermissions : companyPermissions у компании : chatPermissions',
       );
     });
 
@@ -443,12 +449,16 @@ ListTile(
           _normalize('''
 Membership.leave => user.room.isChannel
     ? L10n.of(context).leftTheChannel
+    : isCompanySpace(space: user.room, allRooms: user.room.client.rooms,)
+    ? L10n.of(context).leftTheCompany
+    : user.room.isSpace
+    ? L10n.of(context).leftTheSpace
     : L10n.of(context).leftTheChat'''),
         ),
         isTrue,
         reason:
             'бейдж membership должен быть ровно '
-            'user.room.isChannel ? leftTheChannel : leftTheChat',
+            'канал → компания → пространство → чат',
       );
     });
 
@@ -462,12 +472,14 @@ Membership.leave => user.room.isChannel
 Text(
   widget.room.isChannel
       ? L10n.of(context).channelDetails
+      : widget.room.isSpace
+      ? L10n.of(context).companyDetails
       : L10n.of(context).chatDetails'''),
         ),
         isTrue,
         reason:
             'пункт меню «детали» должен быть ровно '
-            'widget.room.isChannel ? channelDetails : chatDetails',
+            'widget.room.isChannel ? channelDetails : widget.room.isSpace ? companyDetails : chatDetails',
       );
     });
 
@@ -483,12 +495,14 @@ Text(
 title: Text(
   appBarRoom != null && appBarRoom.isChannel
       ? L10n.of(context).channelPermissions
+      : appBarRoom != null && appBarRoom.isSpace
+      ? L10n.of(context).companyPermissions
       : L10n.of(context).chatPermissions'''),
         ),
         isTrue,
         reason:
             'заголовок AppBar должен быть ровно '
-            'appBarRoom != null && appBarRoom.isChannel ? channelPermissions : chatPermissions',
+            'appBarRoom != null && appBarRoom.isChannel ? channelPermissions : companyPermissions у компании : chatPermissions',
       );
       expect(
         view.contains(
@@ -497,12 +511,14 @@ ListTile(
   title: Text(
     room.isChannel
         ? L10n.of(context).channelPermissions
+        : room.isSpace
+        ? L10n.of(context).companyPermissions
         : L10n.of(context).chatPermissions'''),
         ),
         isTrue,
         reason:
             'заголовок секции должен быть ровно '
-            'room.isChannel ? channelPermissions : chatPermissions',
+            'room.isChannel ? channelPermissions : companyPermissions у компании : chatPermissions',
       );
       expect(
         view.contains(
@@ -558,12 +574,14 @@ scoped(
 child: Text(
   isChannel
       ? L10n.of(context).channelPermissions
+      : isSpace
+      ? L10n.of(context).companyPermissions
       : L10n.of(context).chatPermissions'''),
         ),
         isTrue,
         reason:
             'заголовок диалога должен быть ровно '
-            'isChannel ? channelPermissions : chatPermissions',
+            'isChannel ? channelPermissions : companyPermissions у компании : chatPermissions',
       );
     });
   });

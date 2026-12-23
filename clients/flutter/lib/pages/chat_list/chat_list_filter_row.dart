@@ -46,7 +46,11 @@ class ChatListFilterRow extends StatefulWidget {
 }
 
 class _ChatListFilterRowState extends State<ChatListFilterRow> {
-  final ScrollController _scrollController = ScrollController();
+  // При смене компании ряд начинается с «Все». Не восстанавливаем
+  // горизонтальную прокрутку из PageStorage общего списка чатов.
+  final ScrollController _scrollController = ScrollController(
+    keepScrollOffset: false,
+  );
   late List<ActiveFilter> _order;
 
   @override

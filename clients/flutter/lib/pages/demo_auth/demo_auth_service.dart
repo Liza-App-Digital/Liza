@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -10,9 +11,16 @@ import 'package:liza/config/app_config.dart';
 /// запросы (`Invalid origin`), а сервис OTP не отдаёт CORS. Секреты
 /// остаются на сервере.
 class DemoAuthService {
-  DemoAuthService({http.Client? client}) : _client = client ?? http.Client();
+  DemoAuthService({http.Client? client, Duration timeout = defaultTimeout})
+    : _client = client ?? http.Client(),
+      _timeout = timeout;
+
+  /// Максимальное ожидание ответа auth-proxy: без таймаута обрыв мобильной
+  /// сети мог бесконечно крутить спиннер на шаге отправки или проверки кода.
+  static const Duration defaultTimeout = Duration(seconds: 15);
 
   final http.Client _client;
+  final Duration _timeout;
 
   Uri _uri(String path, {bool absolutePath = false}) => Uri.https(
         AppConfig.authProxyBaseUrl,
@@ -159,11 +167,13 @@ class DemoAuthService {
   }) async {
     final http.Response response;
     try {
-      response = await _client.post(
-        _uri(path, absolutePath: absolutePath),
-        headers: const {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      );
+      response = await _client
+          .post(
+            _uri(path, absolutePath: absolutePath),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(_timeout);
     } catch (_) {
       throw const DemoAuthException('network_error');
     }

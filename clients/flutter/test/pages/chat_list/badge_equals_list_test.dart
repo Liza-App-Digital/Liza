@@ -22,6 +22,7 @@ import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/pages/chat_list/unread_bubble.dart';
 import 'package:liza/utils/app_badge.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/personal_archive.dart';
 import 'package:liza/utils/unread_dot.dart';
 
 import '../../utils/test_client.dart';
@@ -314,5 +315,77 @@ void main() {
     expect(b['x_role']! - base['x_role']!, 2);
     expect(b['x_hidden']! - base['x_hidden']!, 1);
     expect(b['x_read']! - base['x_read']!, 1);
+  });
+
+  // ledger:RL-personal-archive
+  testWidgets('AC:RL-personal-archive/14 чат в архиве не даёт числа на иконке и '
+      'компании, а строка в «Архиве» индикатор сохраняет', (tester) async {
+    const loud = '!group:example.invalid';
+    const muted = '!mention:example.invalid';
+    await tester.runAsync(() async {
+      await seed();
+      await client.handleSync(
+        SyncUpdate(
+          nextBatch: 'b-archive',
+          accountData: [
+            BasicEvent(
+              type: 'm.push_rules',
+              content: {
+                'global': {
+                  'room': [
+                    {
+                      'rule_id': muted,
+                      'default': false,
+                      'enabled': true,
+                      'actions': <Object?>[],
+                    },
+                  ],
+                },
+              },
+            ),
+          ],
+          rooms: RoomsUpdate(
+            join: {
+              for (final id in [loud, muted])
+                id: JoinedRoomUpdate(
+                  accountData: [
+                    BasicEvent(
+                      type: 'm.tag',
+                      content: {
+                        'tags': {
+                          personalArchiveTag: {'ts': 2000},
+                        },
+                      },
+                    ),
+                  ],
+                ),
+            },
+          ),
+        ),
+      );
+    });
+    final rooms = [for (final id in [loud, muted]) client.getRoomById(id)!];
+    expect(rooms.first.pushRuleState, PushRuleState.notify); // sanity
+    expect(rooms.last.pushRuleState, PushRuleState.mentionsOnly); // sanity
+    for (final room in rooms) {
+      expect(isPersonallyArchived(room), isTrue, reason: room.id);
+      expect(room.countsTowardAppBadge, isFalse, reason: room.id);
+    }
+    final rows = allChatsRows().where((r) => !isPersonallyArchived(r)).toList();
+    expect(
+      AppBadge.visibleUnreadCount(client),
+      await brightRendered(tester, rows),
+    );
+    // Экран «Архив» и поиск рисуют те же строки.
+    expect(await brightRendered(tester, rooms), 2);
+
+    final snapshot = AppBadge.badgeSnapshot(client);
+    expect(snapshot['rooms'], isNot(contains(loud)));
+    // Новое сообщение вернёт чат в список → NSE прибавит единицу.
+    expect(snapshot['excluded'], isNot(contains(loud)));
+    // Заглушённый останется в архиве → пуш число не меняет.
+    expect(snapshot['excluded'], contains(muted));
+    // Stories из набора и два архивных.
+    expect(AppBadge.excludedBreakdown(client)['x_hidden'], 3);
   });
 }

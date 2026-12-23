@@ -14,6 +14,7 @@ import 'package:liza/config/setting_keys.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/pages/chat_list/chat_list_body.dart';
 import 'package:liza/pages/chat_list/dummy_chat_list_item.dart';
+import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 
 import '../../utils/search_sections_stubs.dart';
@@ -87,10 +88,19 @@ class _Controller extends ChatListController {
   void setState(VoidCallback fn) => update(fn);
 }
 
+typedef _CompanyScenario =
+    Future<void> Function(
+      WidgetTester tester,
+      _Controller controller,
+      Client client,
+      _Api api,
+      _Directory directory,
+      Future<void> Function() pumpResponses,
+    );
+
 void main() {
-  testWidgets(
-    'Пустой список только после загрузки состава и последней страницы компании',
-    (tester) async {
+  void testCompanies(String description, _CompanyScenario verify) {
+    testWidgets(description, (tester) async {
       SharedPreferences.setMockInitialValues({
         AppSettings.showPresences.key: false,
       });
@@ -154,87 +164,161 @@ void main() {
         await tester.pump();
       }
 
-      final empty = find.text('Нет чатов');
-      final spinner = find.byType(CupertinoActivityIndicator);
-      final chat = find.byKey(const ValueKey('public_space_child_$_chat'));
       try {
-        final joined = Room(
-          id: _chat,
-          client: client,
-          membership: Membership.join,
-        )..partial = false;
-        client.rooms.add(joined);
-        c.setActiveSpace(_south);
-        await pumpResponses();
-        expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
-        expect(spinner, findsNothing);
-        expect(empty, findsNothing);
-
-        client.rooms.remove(joined);
-        c.setActiveSpace(_south);
-        await pumpResponses();
-        expect(empty, findsNothing);
-        expect(tester.getSize(spinner), const Size.square(16));
-        directory.gate.complete();
-        await pumpResponses();
-        expect(empty, findsNothing);
-        expect(spinner, findsOneWidget);
-
-        c.setActiveSpace(_north);
-        await pumpResponses();
-        expect(empty, findsOneWidget);
-        expect(tester.getSize(empty).height, lessThan(30));
-        expect(find.byType(DummyChatListItem), findsNothing);
-        api.lastPage.complete(
-          http.Response(
-            jsonEncode({
-              'rooms': [
-                {
-                  'room_id': _chat,
-                  'name': 'Team',
-                  'num_joined_members': 2,
-                  'join_rule': 'public',
-                  'guest_can_join': false,
-                  'world_readable': false,
-                  'children_state': [],
-                },
-              ],
-            }),
-            200,
-          ),
-        );
-        await pumpResponses();
-        expect(empty, findsOneWidget);
-        expect(chat, findsNothing);
-
-        api.fail = true;
-        c.setActiveSpace(_south);
-        await pumpResponses();
-        expect(empty, findsNothing);
-        expect(spinner, findsNothing);
-        api.fail = false;
-        await tester.tap(find.text('Повторить'));
-        await pumpResponses();
-        expect(chat, findsOneWidget);
-        expect(spinner, findsNothing);
-        expect(empty, findsNothing);
-
-        directory.fail = true;
-        c.setActiveSpace(_north);
-        await pumpResponses();
-        expect(chat, findsNothing);
-        expect(
-          find.byKey(const ValueKey('company_search_scope_error')),
-          findsOneWidget,
-        );
-        expect(empty, findsNothing);
-        expect(spinner, findsNothing);
+        await verify(tester, c, client, api, directory, pumpResponses);
       } finally {
         c.clearActiveSpace();
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 2));
         await tester.runAsync(() => client.dispose(closeDatabase: true));
       }
+    });
+  }
+
+  testCompanies(
+    'При переходе с «Каналов» в другую компанию видны «Все» и обычный чат',
+    (tester, c, client, api, directory, pumpResponses) async {
+      tester.view.physicalSize = const Size(340, 650);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      client.accountData[ownRoleAccountDataType] = BasicEvent(
+        type: ownRoleAccountDataType,
+        content: {'role': 'developer'},
+      );
+      client.rooms.add(
+        Room(id: _chat, client: client, membership: Membership.join)
+          ..partial = false,
+      );
+      directory.gate.complete();
+      api.lastPage.complete(http.Response('{"rooms":[]}', 200));
+      c.setActiveSpace(_north);
+      await pumpResponses();
+      await tester.drag(
+        find.byType(ReorderableListView),
+        const Offset(-350, 0),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Каналы'));
+      await tester.pumpAndSettle();
+      expect(c.activeFilter, ActiveFilter.channels);
+      expect(find.text('Все').hitTestable(), findsNothing);
+
+      c.setActiveSpace(_south);
+      await pumpResponses();
+      expect(c.activeFilter, ActiveFilter.allChats);
+      expect(find.text('Все').hitTestable(), findsOneWidget);
+      expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
+      expect(find.text('Нет чатов'), findsNothing);
+    },
+  );
+
+  testCompanies(
+    'Фильтр действует до смены раздела, поисковый запрос сохраняется',
+    (tester, c, client, api, directory, pumpResponses) async {
+      c.setActiveFilter(ActiveFilter.people);
+      c.setActiveSpace(_north);
+      await pumpResponses();
+      expect(c.activeFilter, ActiveFilter.allChats);
+
+      c.setActiveFilter(ActiveFilter.groups);
+      c.setActiveSpace(_north);
+      await pumpResponses();
+      expect(c.activeFilter, ActiveFilter.groups);
+      unawaited(c.reloadActiveSpaceScope());
+      await pumpResponses();
+      expect(c.activeFilter, ActiveFilter.groups);
+
+      c.searchController.text = 'команда';
+      c.onSearchEnter(c.searchController.text, globalSearch: false);
+      c.setActiveSpace(_south);
+      expect(c.activeFilter, ActiveFilter.allChats);
+      expect(c.isSearchMode, isTrue);
+      expect(c.searchController.text, 'команда');
+      c.cancelSearch(unfocus: false);
+
+      c.setActiveFilter(ActiveFilter.unread);
+      c.clearActiveSpace();
+      expect(c.activeFilter, ActiveFilter.allChats);
+    },
+  );
+
+  testCompanies(
+    'Пустой список только после загрузки состава и последней страницы компании',
+    (tester, c, client, api, directory, pumpResponses) async {
+      final empty = find.text('Нет чатов');
+      final spinner = find.byType(CupertinoActivityIndicator);
+      final chat = find.byKey(const ValueKey('public_space_child_$_chat'));
+      final joined = Room(
+        id: _chat,
+        client: client,
+        membership: Membership.join,
+      )..partial = false;
+      client.rooms.add(joined);
+      c.setActiveSpace(_south);
+      await pumpResponses();
+      expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
+      expect(spinner, findsNothing);
+      expect(empty, findsNothing);
+
+      client.rooms.remove(joined);
+      c.setActiveSpace(_south);
+      await pumpResponses();
+      expect(empty, findsNothing);
+      expect(tester.getSize(spinner), const Size.square(16));
+      directory.gate.complete();
+      await pumpResponses();
+      expect(empty, findsNothing);
+      expect(spinner, findsOneWidget);
+
+      c.setActiveSpace(_north);
+      await pumpResponses();
+      expect(empty, findsOneWidget);
+      expect(tester.getSize(empty).height, lessThan(30));
+      expect(find.byType(DummyChatListItem), findsNothing);
+      api.lastPage.complete(
+        http.Response(
+          jsonEncode({
+            'rooms': [
+              {
+                'room_id': _chat,
+                'name': 'Team',
+                'num_joined_members': 2,
+                'join_rule': 'public',
+                'guest_can_join': false,
+                'world_readable': false,
+                'children_state': [],
+              },
+            ],
+          }),
+          200,
+        ),
+      );
+      await pumpResponses();
+      expect(empty, findsOneWidget);
+      expect(chat, findsNothing);
+
+      api.fail = true;
+      c.setActiveSpace(_south);
+      await pumpResponses();
+      expect(empty, findsNothing);
+      expect(spinner, findsNothing);
+      api.fail = false;
+      await tester.tap(find.text('Повторить'));
+      await pumpResponses();
+      expect(chat, findsOneWidget);
+      expect(spinner, findsNothing);
+      expect(empty, findsNothing);
+
+      directory.fail = true;
+      c.setActiveSpace(_north);
+      await pumpResponses();
+      expect(chat, findsNothing);
+      expect(
+        find.byKey(const ValueKey('company_search_scope_error')),
+        findsOneWidget,
+      );
+      expect(empty, findsNothing);
+      expect(spinner, findsNothing);
     },
   );
 }

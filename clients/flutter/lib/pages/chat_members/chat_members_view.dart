@@ -7,6 +7,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_members/access_admin_panel.dart';
 import 'package:liza/utils/access_admin_service.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import '../../widgets/layouts/max_width_body.dart';
 import '../../widgets/matrix.dart';
@@ -91,7 +92,9 @@ class ChatMembersView extends StatelessWidget {
         leading: const Center(child: BackButton()),
         title: Text(L10n.of(context).countParticipants(roomCount)),
         actions: [
-          if (!room.isDirectChat && room.canInvite)
+          if (!room.isDirectChat &&
+              room.canInvite &&
+              (!room.isSpace || (companyInviteRight(context, room) ?? true)))
             IconButton(
               onPressed: () => context.go('/rooms/${room.id}/invite'),
               icon: const Icon(Icons.person_add_outlined),
@@ -212,9 +215,12 @@ class ChatMembersView extends StatelessWidget {
                                     Membership.knock => L10n.of(
                                       context,
                                     ).knocking,
-                                    Membership.leave => L10n.of(
-                                      context,
-                                    ).leftTheChat,
+                                    Membership.leave =>
+                                      controller.isCompanyRoom
+                                          ? L10n.of(context).leftTheCompany
+                                          : room.isSpace
+                                          ? L10n.of(context).leftTheSpace
+                                          : L10n.of(context).leftTheChat,
                                   }),
                                   selected:
                                       controller.membershipFilter ==

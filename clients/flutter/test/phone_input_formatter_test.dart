@@ -184,11 +184,11 @@ void main() {
     test('AC-3: всё, что принимает normalizeToE164, маска тоже принимает', () {
       const accepted = [
         // RL-login-phone-invalid-inline AC-5.
-        '+4512345678', '+4930901820', '+375251234567', '+972581234567',
+        '+4520123456', '+4930901820', '+375251234567', '+972581234567',
         '+972501234567', '+7 (999) 123-45-67', '+995 555 12-34-56',
         '+1 201 555-0123',
         // RL-login-phone-invalid-inline AC-6 — национальные формы.
-        '+7 891 512 345 67', '+7 880 055 535 35', '89151234567',
+        '+7 891 512 345 67', '+7 870 112 345 67', '89151234567',
         '9151234567', '007 999 123 45 67',
         // `00` не входит в лимит: 16 и 17 цифр в поле, 14 и 15 значимых.
         '0044 7911 123456', '00491511234567890',
@@ -295,6 +295,97 @@ void main() {
         final value = _paste(PhoneInputFormatter(), pasted, into: prefilledEnd);
         expect(normalizeToE164(value.text), '+79151234567', reason: pasted);
       }
+    });
+
+    test('умная международная вставка без «+», с транковым 0/8 и доб. номером', () {
+      // Вставка 7... и 8... без плюса поверх «+7 » даёт чистый `+7 999…`.
+      expect(
+        _paste(PhoneInputFormatter(), '79991234567', into: prefilledEnd).text,
+        '+7 999 123-45-67',
+      );
+      expect(
+        _paste(PhoneInputFormatter(), '89991234567', into: prefilledEnd).text,
+        '+7 999 123-45-67',
+      );
+      expect(
+        _paste(PhoneInputFormatter(), '8 (999) 123-45-67', into: prefilledEnd)
+            .text,
+        '+7 999 123-45-67',
+      );
+      // Европейский `00` поверх «+7 » перестраивает страну.
+      expect(
+        normalizeToE164(
+          _paste(PhoneInputFormatter(), '0049 151 12345678', into: prefilledEnd)
+              .text,
+        ),
+        '+4915112345678',
+      );
+      // Добавочный номер и `tel:` очищаются, а не приклеиваются к цифрам.
+      expect(
+        _paste(
+          PhoneInputFormatter(),
+          '+7 (999) 123-45-67 доб. 123',
+          into: prefilledEnd,
+        ).text,
+        '+7 999 123-45-67',
+      );
+      expect(
+        normalizeToE164(
+          _paste(
+            PhoneInputFormatter(),
+            'tel:+44 7400 123456 ext. 42',
+            into: prefilledEnd,
+          ).text,
+        ),
+        '+447400123456',
+      );
+      // Германия (+49) и Украина (+380): транковый `0` снимается, в Италии (+39) остаётся.
+      const prefilledDe = TextEditingValue(
+        text: '+49 ',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      expect(
+        normalizeToE164(
+          _paste(
+            PhoneInputFormatter(country: phoneCountryByIso('DE')!),
+            '0151 12345678',
+            into: prefilledDe,
+          ).text,
+        ),
+        '+4915112345678',
+      );
+      const prefilledIt = TextEditingValue(
+        text: '+39 ',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      expect(
+        normalizeToE164(
+          _paste(
+            PhoneInputFormatter(country: phoneCountryByIso('IT')!),
+            '02 1234 5678',
+            into: prefilledIt,
+          ).text,
+        ),
+        '+390212345678',
+      );
+    });
+
+    test('ведущий «+» можно стереть через Backspace или Ctrl+A -> Backspace', () {
+      final mask = PhoneInputFormatter();
+      const plusOnly = TextEditingValue(
+        text: '+',
+        selection: TextSelection.collapsed(offset: 1),
+      );
+      expect(_backspace(mask, plusOnly).text, '');
+
+      final clearedAll = mask.formatEditUpdate(
+        const TextEditingValue(
+          text: '+7 999 123-45-67',
+          selection: TextSelection(baseOffset: 0, extentOffset: 16),
+        ),
+        TextEditingValue.empty,
+      );
+      expect(clearedAll.text, '');
     });
 
     test('AC-9: плюс посреди начатого номера не стирает набранное', () {

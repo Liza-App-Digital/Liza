@@ -43,11 +43,14 @@ import 'package:liza/utils/dm_encryption_policy.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/init_with_restore.dart';
 import 'package:liza/utils/pending_media_ledger.dart';
+import 'package:liza/utils/personal_archive.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/network_recovery_trigger.dart';
+import 'package:liza/utils/net_snapshot.dart';
+import 'package:liza/utils/reach_probe.dart';
 import 'package:liza/utils/sync_stall_watch.dart';
 import 'package:liza/utils/failed_send_retry_service.dart';
 import 'package:liza/utils/ghost_room_prune.dart';
@@ -558,6 +561,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   final onNotification = <String, StreamSubscription>{};
   final onSyncBadgeUpdate = <String, StreamSubscription>{};
   final _unseenProjections = <String, UnseenProjectionSubscription>{};
+  final _archiveReturns = <String, ArchiveReturnWatcher>{};
   final onSyncGhostSeen = <String, StreamSubscription>{};
   final _ghostSeenRooms = <String, Set<String>>{};
   // Не сбрасывается в _cancelSubs: иначе повторный вход до первого sync
@@ -599,6 +603,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   }
 
   bool _appForeground = true;
+
   String? _nativeActiveRoomKey;
   // Создаётся в initState, а не инициализатором поля: конструктор State не должен
   // трогать WidgetsBinding.instance — иначе MatrixState не создать вне дерева
@@ -991,6 +996,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
     // Функциональная гидратация для всех аккаунтов и платформ, включая web.
     _unseenProjections[name] ??= UnseenProjectionSubscription(c);
+    _archiveReturns[name] ??= ArchiveReturnWatcher(c);
 
     // Keep badge count in sync after each sync cycle (rate-limited).
     if (PlatformInfos.isMobile || PlatformInfos.isMacOS) {
@@ -1037,6 +1043,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     JourneyClientPoints.detach(name);
     JourneyUnreadDot.detach(name);
     _unseenProjections.remove(name)?.dispose();
+    _archiveReturns.remove(name)?.dispose();
     onRoomKeyRequestSub[name]?.cancel();
     onRoomKeyRequestSub.remove(name);
     onKeyVerificationRequestSub[name]?.cancel();
@@ -1209,14 +1216,25 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       isMobile: PlatformInfos.isMobile,
     )..start();
 
-    // Sync стоит на экране дольше минуты — честный статус, переключение
-    // HTTP-стека и событие «Эталона» `sync_stall` (инцидент 18.12: ~5 ч
-    // «Ожидание сервера» на LTE, пока Dart-соединения не доходили).
+    // Sync стоит на экране дольше минуты — событие «Эталона» `sync_stall` с
+    // причиной и переход на другой HTTP-стек, если тот проходит (инцидент
+    // 18.12: ~5 ч «Ожидание сервера» на LTE, Dart-соединения не доходили).
     _syncStallWatch = SyncStallWatch(
       statuses: client.onSyncStatus.stream,
       isActive: () => client.isLogged(),
-      isForeground: () => _appForeground,
+      isOnScreen: () => isAppOnScreen(
+        WidgetsBinding.instance.lifecycleState,
+        isMobile: PlatformInfos.isMobile,
+        appForeground: _appForeground,
+      ),
       onSwitchStack: _refreshHttpClients,
+      probeStack: (stack) => probeHttpStack(stack, client.homeserver),
+      probeReach: () async {
+        final homeserver = client.homeserver;
+        return homeserver == null ? 'unknown' : ReachProbe.check(homeserver);
+      },
+      takeSnapshot: () => NetSnapshotProbe.take(client.homeserver),
+      netSignature: NetSnapshotProbe.signature,
     )..start();
 
     // Авто-досыл упавших голосовых/медиа при возврате связи (флап без VPN):
@@ -1318,12 +1336,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
               state != AppLifecycleState.detached)
         : (state != AppLifecycleState.inactive &&
               state != AppLifecycleState.paused);
-    if (foreground != _appForeground) {
-      foreground
-          ? _syncStallWatch?.onForeground()
-          : _syncStallWatch?.onBackground();
-    }
     _appForeground = foreground;
+    _syncStallWatch?.onLifecycle();
     _syncActiveRoomToNative();
     for (final client in widget.clients) {
       client.syncPresence = state == AppLifecycleState.resumed
@@ -1621,6 +1635,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       projection.dispose();
     }
     _unseenProjections.clear();
+    for (final watcher in _archiveReturns.values) {
+      watcher.dispose();
+    }
+    _archiveReturns.clear();
     DmEncryption.decider = null;
     _pushContract?.dispose();
     _badgeHealTimer?.cancel();

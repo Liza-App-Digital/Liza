@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io';
+import 'dart:io' show HttpException, SocketException, TlsException;
 
 import 'package:flutter/foundation.dart';
 
@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/net_error_class.dart';
 
 /// Откуда брать запасной адрес хоста. Сейчас — статичная таблица
@@ -42,6 +43,17 @@ abstract final class FailoverState {
   static final Map<String, int> _stickyUntil = {};
   static final Map<String, int> _lastProbe = {};
   static final Map<String, Future<bool>> _probing = {};
+  static final Set<String> _bothDown = {};
+
+  /// Не ответил ни основной, ни запасной: адрес ни при чём, это сеть. Где
+  /// ходят запросы, не меняем; в журнал — один раз на эпизод.
+  static void bothDown(String host) {
+    if (_bothDown.add(host)) {
+      Logs().w('[failover] $host: не соединяются оба адреса');
+    }
+  }
+
+  static void answered(String host) => _bothDown.remove(host);
 
   /// Запросы к [host] сейчас идут на запасной адрес.
   static bool onAlias(String host) {
@@ -81,18 +93,18 @@ abstract final class FailoverState {
   }
 
   static Future<bool> _probe(String host) async {
-    final client = HttpClient()..connectionTimeout = probeTimeout;
+    // Тем же стеком, что и запросы: на 18.12 Dart-соединения не проходили там,
+    // где нативные работали, и наоборот проба ничего бы не доказала.
+    final client = CustomHttpClient.probeTransport();
     try {
-      final request = await client
-          .getUrl(Uri.https(host, '/_matrix/client/versions'))
+      final response = await client
+          .get(Uri.https(host, '/_matrix/client/versions'))
           .timeout(probeTimeout);
-      final response = await request.close().timeout(probeTimeout);
-      await response.drain<void>();
       return response.statusCode < 500;
     } catch (_) {
       return false;
     } finally {
-      client.close(force: true);
+      client.close();
     }
   }
 
@@ -101,6 +113,7 @@ abstract final class FailoverState {
     _stickyUntil.clear();
     _lastProbe.clear();
     _probing.clear();
+    _bothDown.clear();
     clock = () => DateTime.now().millisecondsSinceEpoch;
     probePrimary = _probe;
   }
@@ -137,24 +150,27 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     if (viaAlias) FailoverState.maybeProbePrimary(host);
     final first = viaAlias ? alias : host;
     try {
-      return await _inner.send(_copy(request, first, body.attempt()));
+      final response = await _inner.send(_copy(request, first, body.attempt()));
+      FailoverState.answered(host);
+      return response;
     } catch (e) {
       if (!_safeToRetry(e, body)) {
         body.dispose();
         rethrow;
       }
-      // Соединения не было: пробуем другой адрес тем же телом.
-      if (viaAlias) {
-        FailoverState.unstick(host);
-      } else {
-        FailoverState.stick(host);
-      }
+      // Соединения не было: пробуем другой адрес тем же телом. Остаёмся на
+      // нём, только если он ответил: 22.12 при мёртвой сети запросы скакали
+      // между адресами, а журнал писал «снова доступен» про неживой.
       try {
-        return await _inner.send(
+        final response = await _inner.send(
           _copy(request, viaAlias ? host : alias, body.attempt()),
         );
-      } catch (_) {
+        viaAlias ? FailoverState.unstick(host) : FailoverState.stick(host);
+        FailoverState.answered(host);
+        return response;
+      } catch (e) {
         body.dispose();
+        if (isConnectFailure(e)) FailoverState.bothDown(host);
         rethrow;
       }
     }
@@ -169,12 +185,14 @@ class FailoverRoutingHttpClient extends http.BaseClient {
   static bool _safeToRetry(Object e, _ReplayableBody body) {
     if (!isConnectFailure(e)) return false;
     if (!body.listened) return true;
-    return isNativeNoConnect(e) && body.replayable;
+    return (e is ConnectTimeoutException || isNativeNoConnect(e)) &&
+        body.replayable;
   }
 
   /// Коды NSURLError, при которых соединение с сервером не установлено:
   /// хост не найден, DNS, отказ соединения, TLS-рукопожатие. `-1001`
-  /// (таймаут) и `-1005` (обрыв) сюда не входят: байты могли уйти.
+  /// (таймаут) и `-1005` (обрыв) сюда не входят: байты могли уйти. Немое
+  /// соединение даёт [ConnectTimeoutException] (`ConnectGuardClient`).
   static bool isNativeNoConnect(Object e) {
     final code = nsUrlErrorCode(e);
     if (code == null) return false;

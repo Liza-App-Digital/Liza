@@ -47,6 +47,7 @@ class ChatPermissionsSettingsController extends State<ChatPermissionsSettings> {
       currentLevel: currentLevel,
       maxLevel: maxLevel,
       isChannel: room.isChannel,
+      isSpace: room.isSpace,
     );
     if (newLevel == null) return;
     // Сервер пропустил бы users_default = 99 от админа (99 <= своего PL) —

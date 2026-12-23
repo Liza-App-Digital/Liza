@@ -5,19 +5,20 @@ import 'package:collection/collection.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/company_scope.dart';
+import 'package:liza/utils/miniapp_room.dart' show botsHomeserver, miniAppLaunchForRoom;
 import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/widgets/matrix.dart';
 
-/// Гейт приглашений на инстансе-компании (задача 13, спека
-/// 2026-10-14-search-sections-and-company-invite-admin-only).
+/// Гейт приглашений в компанию (задача 13, спека
+/// 2026-10-14-search-sections-and-company-invite-admin-only; звонок 22.12).
 ///
-/// Надежда: «если в настройках компании выбрано, что приглашать могут только
-/// админы — значит, только админы … кнопка Пригласить висит у всех … если у
-/// пользователя недостаточно прав — показывать плашку». Поэтому в пространствах
-/// компании входы «Пригласить» видны всем, а право проверяется по факту
-/// настройки — `Room.canInvite` (порог `invite` в power_levels), не по
-/// константе. На общем инстансе (users.liza.ru, «компания сама по себе общая»)
-/// и на старом сервере без поля `company` гейт молчит — поведение прежнее.
+/// Право — факт настройки компании: порог `invite` в power_levels её главного
+/// пространства, не константа. У кого права нет, у того входов «Пригласить» и
+/// «Получить ссылку-приглашение» нет вовсе (правило 14.10 «видно всем, без
+/// права плашка» отменено). Плашка осталась у ссылки «в Лизу» и QR профиля и на
+/// случай экрана, открытого до смены прав. На общих серверах, вне компании и на
+/// старом сервере без поля `company` гейт молчит — поведение прежнее.
 
 /// Top-level пространство, в иерархию которого входит [space] (среди комнат
 /// клиента). Подпространство может жить на чужом домене (его создал участник
@@ -66,32 +67,63 @@ void showInviteNotAllowed(BuildContext context) {
   ).showSnackBar(SnackBar(content: Text(L10n.of(context).inviteNotAllowed)));
 }
 
+/// Общие серверы: пространство там не компания (`auto_add_new` выключен).
+const _sharedServers = {'user.liza.ru', botsHomeserver};
+
+/// Главное пространство компании, в дереве которой лежит [room], либо null:
+/// [room] вне компании, чат mini App, на общем сервере или корень клиенту не виден. Класс
+/// чужого сервера клиенту неизвестен, поэтому чужой корень — компания, если это
+/// не общий сервер.
+Room? companyOf(Room room, {required bool companyInstance}) {
+  final rootId = resolveCompanySpaceIdForRoom(room, room.client);
+  final root = rootId == null ? null : room.client.getRoomById(rootId);
+  final domain = root == null ? null : _domainOf(root.id);
+  if (root == null || domain == null) return null;
+  // Ссылка чата mini App ведёт в приложение, а не в компанию — как на сервере.
+  if (miniAppLaunchForRoom(room) != null) return null;
+  final isCompany = domain == _domainOf(room.client.userID ?? '')
+      ? companyInstance
+      : !_sharedServers.contains(domain);
+  return isCompany ? root : null;
+}
+
+/// Можно ли приглашать в компанию, которой принадлежит [room]. null — [room]
+/// не в компании, решает прежнее правило самой комнаты.
+bool? companyInviteRight(BuildContext context, Room room) {
+  final root = companyOf(
+    room,
+    companyInstance: Matrix.of(context).singleSpaceService.isCompanyInstance,
+  );
+  if (root == null) return null;
+  return root.membership == Membership.join && root.canInvite;
+}
+
 /// Вход «Пригласить» в пространство [room]: показывать ли его. В компании —
-/// всем ([isOwnCompanySpace]); иначе решает прежний гейт [legacyVisible].
+/// только при праве компании и самого пространства; иначе [legacyVisible].
 bool companyInviteEntryVisible(
   BuildContext context,
   Room room, {
   required bool legacyVisible,
-}) =>
-    legacyVisible ||
-    isOwnCompanySpace(
-      room,
-      companyInstance: Matrix.of(context).singleSpaceService.isCompanyInstance,
-    );
+}) {
+  final right = companyInviteRight(context, room);
+  return right == null ? legacyVisible : right && room.canInvite;
+}
 
 /// Перед приглашением в пространство [room]: false + плашка, если это
-/// пространство компании и у пользователя нет права `invite`.
+/// пространство компании и права приглашать нет. Людей в чаты не касается.
 bool ensureCanInviteToSpace(BuildContext context, Room room) {
-  final companySpace = isOwnCompanySpace(
-    room,
-    companyInstance: Matrix.of(context).singleSpaceService.isCompanyInstance,
-  );
-  if (!companyInviteBlocked(
-    companySpace: companySpace,
-    canInvite: room.canInvite,
-  )) {
+  if (!room.isSpace ||
+      companyInviteEntryVisible(context, room, legacyVisible: true)) {
     return true;
   }
+  showInviteNotAllowed(context);
+  return false;
+}
+
+/// Перед созданием ссылки на [room] (чат, канал или пространство): ссылка
+/// вводит и в компанию, поэтому нужно право компании.
+bool ensureCanCreateInviteLink(BuildContext context, Room room) {
+  if (companyInviteRight(context, room) ?? true) return true;
   showInviteNotAllowed(context);
   return false;
 }

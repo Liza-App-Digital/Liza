@@ -1,12 +1,25 @@
+// ledger:RL-onboarding-simplification
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/demo_auth/demo_auth_service.dart';
 import 'package:liza/pages/demo_auth/widgets/demo_auth_scaffold.dart';
 import 'package:liza/pages/demo_auth/widgets/support_dialog.dart';
 
 void main() {
-  testWidgets('форма требует оба поля', (tester) async {
+  testWidgets('форма требует валидный email и локализует ошибки сервера', (
+    tester,
+  ) async {
+    final service = DemoAuthService(
+      client: MockClient(
+        (_) async => http.Response(jsonEncode({'error': 'invalid_email'}), 400),
+      ),
+    );
     await tester.pumpWidget(
       MaterialApp(
         localizationsDelegates: L10n.localizationsDelegates,
@@ -15,7 +28,7 @@ void main() {
         home: Scaffold(
           body: Builder(
             builder: (context) => TextButton(
-              onPressed: () => showSupportDialog(context),
+              onPressed: () => showSupportDialog(context, service: service),
               child: const Text('open'),
             ),
           ),
@@ -28,6 +41,28 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(TextField), findsNWidgets(2));
+
+    // Одиночная «@» или неполный домен не активируют «Отправить».
+    await tester.enterText(find.byType(TextField).first, '@');
+    await tester.enterText(find.byType(TextField).last, 'Нужна помощь');
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+      isNull,
+    );
+
+    await tester.enterText(find.byType(TextField).first, 'user@example.com');
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+      isNotNull,
+    );
+
+    // Ошибка сервера выводится по-русски, а не сырым snake_case-кодом.
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pumpAndSettle();
+    expect(find.text('invalid_email'), findsNothing);
+    expect(find.text('Введите корректный адрес почты'), findsOneWidget);
   });
 
   _deadEndCodesGroup();

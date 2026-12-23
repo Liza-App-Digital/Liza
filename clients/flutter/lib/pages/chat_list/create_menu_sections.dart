@@ -13,8 +13,9 @@ const highlightedActions = {CreateMenuAction.newRequest};
 List<List<CreateMenuAction>> createMenuSections({
   required bool isDeveloper,
   bool showNewRequest = true,
+  bool showInvite = true,
 }) => [
   [if (showNewRequest) CreateMenuAction.newRequest, CreateMenuAction.group],
-  [CreateMenuAction.invite, CreateMenuAction.developers],
+  [if (showInvite) CreateMenuAction.invite, CreateMenuAction.developers],
   if (isDeveloper) [CreateMenuAction.channel],
 ];

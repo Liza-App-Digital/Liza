@@ -22,7 +22,7 @@ pass() { echo "  ✓ $1"; }
 missing_ok() {
   [ -f "$1" ] && return 0
   case "$1" in
-    .claude/*) echo "  · $1 — owner-local, в этом чекауте нет: пропуск"; return 1 ;;
+    .claude/*|clients/flutter/scripts/ui-catalog/*) echo "  · $1 — owner-local, в этом чекауте нет: пропуск"; return 1 ;;
     *) fail "$1 — трекаемый лончер отсутствует"; return 1 ;;
   esac
 }
@@ -31,6 +31,7 @@ missing_ok() {
 # им же, поэтому в AC-12 не участвует, но trap обязан иметь и он).
 BOOTERS="clients/flutter/scripts/e2e/run-android.sh
 clients/flutter/scripts/e2e/run-ios.sh
+clients/flutter/scripts/ui-catalog/shoot.sh
 .claude/tools/prove-ui/run.sh"
 ALL="$BOOTERS
 clients/flutter/scripts/e2e/run-all.sh"

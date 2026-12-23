@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:liza/widgets/avatar.dart';
 
-// AC:RL-avatar-uppercase-letter — без фото буква на аватарке всегда заглавная.
+// ledger:RL-avatar-uppercase-letter — без фото буква на аватарке всегда заглавная.
 // MxcImage без uri крутит backoff-таймеры — прокачиваем.
 Future<void> _pump(WidgetTester tester, String? name) async {
   await tester.pumpWidget(

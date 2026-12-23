@@ -28,6 +28,8 @@ class ChatPermissionsSettingsView extends StatelessWidget {
         title: Text(
           appBarRoom != null && appBarRoom.isChannel
               ? L10n.of(context).channelPermissions
+              : appBarRoom != null && appBarRoom.isSpace
+              ? L10n.of(context).companyPermissions
               : L10n.of(context).chatPermissions,
         ),
       ),
@@ -86,6 +88,8 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                   title: Text(
                     room.isChannel
                         ? L10n.of(context).channelPermissions
+                        : room.isSpace
+                        ? L10n.of(context).companyPermissions
                         : L10n.of(context).chatPermissions,
                     style: TextStyle(
                       color: theme.colorScheme.primary,
@@ -110,6 +114,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                         permissionKey: entry.key,
                         permission: entry.value,
                         isChannel: room.isChannel,
+                        isCompany: room.isSpace,
                         maxLevel: permissionThresholdMaxLevel(
                           key: entry.key,
                           ownPowerLevel: room.ownPowerLevel.level,
@@ -149,6 +154,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                           permission: value,
                           category: 'notifications',
                           isChannel: room.isChannel,
+                          isCompany: room.isSpace,
                           maxLevel: permissionThresholdMaxLevel(
                             key: key,
                             category: 'notifications',
@@ -170,6 +176,8 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                       title: Text(
                         room.isChannel
                             ? L10n.of(context).configureChannel
+                            : room.isSpace
+                            ? L10n.of(context).configureCompany
                             : L10n.of(context).configureChat,
                         style: TextStyle(
                           color: theme.colorScheme.primary,
@@ -183,6 +191,7 @@ class ChatPermissionsSettingsView extends StatelessWidget {
                         category: 'events',
                         permission: entry.value ?? 0,
                         isChannel: room.isChannel,
+                        isCompany: room.isSpace,
                         maxLevel: permissionThresholdMaxLevel(
                           key: entry.key,
                           category: 'events',

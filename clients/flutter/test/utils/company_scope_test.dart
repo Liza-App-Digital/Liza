@@ -295,6 +295,74 @@ class _Controller extends ChatListController {
 }
 
 void main() {
+  // Жалоба 21.12 (сборка 3836): тег стоял, а в компании чат оставался — экран
+  // компании рисовался отдельным списком без фильтра архива. Права ни при чём:
+  // у Романа не пропадал и чат, где он администратор.
+  // ledger:RL-personal-archive
+  testWidgets('AC:RL-personal-archive/9 чат в архиве скрыт в общем списке, в '
+      'компании и в подпространстве при правах 0, 50 и 100', (tester) async {
+    final client = (await tester.runAsync(_buildMultiCompanyClient))!;
+    client.backgroundSync = false;
+    for (final id in [_labaSpaceId, _labaSubspaceId]) {
+      client.getRoomById(id)!.partial = false;
+    }
+    late BuildContext host;
+    await tester.pumpWidget(
+      wrapWithMatrix(
+        _Matrix(client, _Scopes(client)),
+        Builder(
+          builder: (context) {
+            host = context;
+            return const SizedBox.shrink();
+          },
+        ),
+      ),
+    );
+    final c = _Controller(host);
+    try {
+      for (final (spaceId, roomId) in [
+        (null, _personalGroupId),
+        (null, _labaGroupId),
+        (_labaSpaceId, _labaGroupId),
+        (_labaSpaceId, _labaSubGroupId),
+        (_labaSubspaceId, _labaSubGroupId),
+      ]) {
+        spaceId == null ? c.clearActiveSpace() : c.setActiveSpace(spaceId);
+        await tester.pump();
+        final room = client.getRoomById(roomId)!;
+        for (final power in [0, 50, 100]) {
+          room.setState(
+            StrippedStateEvent(
+              type: EventTypes.RoomPowerLevels,
+              stateKey: '',
+              senderId: _petr,
+              content: {
+                'users': {_anna: power},
+              },
+            ),
+          );
+          final where = '$roomId в ${spaceId ?? 'общем списке'}, права $power';
+          room.roomAccountData.remove('m.tag');
+          expect(c.filteredRooms, contains(room), reason: where);
+          room.roomAccountData['m.tag'] = BasicEvent(
+            type: 'm.tag',
+            content: {
+              'tags': {
+                personalArchiveTag: {'ts': 1},
+              },
+            },
+          );
+          expect(c.filteredRooms, isNot(contains(room)), reason: where);
+        }
+        room.roomAccountData.remove('m.tag');
+      }
+    } finally {
+      c.clearActiveSpace();
+      await tester.pump(const Duration(milliseconds: 5));
+      await tester.runAsync(() => client.dispose(closeDatabase: true));
+    }
+  });
+
   // ledger:RL-chat-list-search-empty-and-order
   // AC:RL-chat-list-search-empty-and-order/7
   testWidgets(
@@ -526,7 +594,7 @@ void main() {
     });
 
     test(
-      'смена компании сохраняет доступный фильтр и сбрасывает недоступный (№17)',
+      'в текущем разделе доступный фильтр сохраняется, скрытый заменяется на «Все»',
       () {
         expect(
           normalizeFilterForScope(

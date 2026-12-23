@@ -11,6 +11,12 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/platform_infos.dart';
 
 class LoginScaffold extends StatelessWidget {
+  /// Максимальная ширина контента экранов входа, совпадает с шириной
+  /// десктопной карточки ниже. Применяется и при `enforceMobileMode: true`
+  /// (например, «Добавить аккаунт» в правой панели настроек на широком экране),
+  /// чтобы форма и поля ввода не растягивались на всю ширину монитора.
+  static const double maxContentWidth = 480;
+
   final Widget body;
   final AppBar? appBar;
   final bool enforceMobileMode;
@@ -32,7 +38,14 @@ class LoginScaffold extends StatelessWidget {
       return Scaffold(
         key: const Key('LoginScaffold'),
         appBar: appBar,
-        body: SafeArea(child: body),
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: maxContentWidth),
+              child: body,
+            ),
+          ),
+        ),
       );
     }
     return Container(
@@ -69,7 +82,7 @@ class LoginScaffold extends StatelessWidget {
                     constraints: isMobileMode
                         ? const BoxConstraints()
                         : BoxConstraints(
-                            maxWidth: 480,
+                            maxWidth: maxContentWidth,
                             maxHeight: math.min(
                               800,
                               MediaQuery.sizeOf(context).height - 32,

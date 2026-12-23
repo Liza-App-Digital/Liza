@@ -145,20 +145,17 @@ Future<void> _openDialog(
   await tester.pump(const Duration(milliseconds: 300));
 }
 
-SendFileDialog _dialog(WidgetTester tester) =>
-    tester.widget<SendFileDialog>(find.byType(SendFileDialog));
+SendFileDialogState _dialog(WidgetTester tester) =>
+    tester.state<SendFileDialogState>(find.byType(SendFileDialog));
 
 InkWell _tileInk(WidgetTester tester) => tester.widget<InkWell>(
   find.descendant(of: find.byKey(_tileKey), matching: find.byType(InkWell)),
 );
 
-/// Лента у плитки: на 2+ файлах плитка может быть за краем ленты.
+/// Кнопка «+ Добавить» всегда видна под мозаикой без прокрутки ленты.
 Future<void> _scrollRibbonToEnd(WidgetTester tester) async {
-  final ribbon = find.byType(ListView);
-  for (var i = 0; i < 40 && find.byKey(_tileKey).evaluate().isEmpty; i++) {
-    await tester.drag(ribbon, const Offset(-300, 0));
-    await tester.pump();
-  }
+  await tester.ensureVisible(find.byKey(_tileKey));
+  await tester.pump();
 }
 
 Future<void> _tapTile(WidgetTester tester) async {
@@ -222,58 +219,58 @@ void main() {
     });
 
     testWidgets('AC:RL-send-dialog-add-more-picker/2 — K выбранных добавлены '
-        'в конец набора, лента у правого края', (tester) async {
+        'в конец набора в том же окне без пересоздания', (tester) async {
       final picker = _FakePicker(_imgs(3, 'new'));
       await _openDialog(tester, room, _imgs(2), picker: picker);
+      final before = _dialog(tester);
       await _tapTile(tester);
-      final d = _dialog(tester);
-      expect(d.files.map((f) => f.name).toList(), [
+      final after = _dialog(tester);
+      expect(identical(before, after), isTrue);
+      expect(after.files.map((f) => f.name).toList(), [
         'p0.png',
         'p1.png',
         'new0.png',
         'new1.png',
         'new2.png',
       ]);
-      expect(d.scrollToEndOnOpen, isTrue);
       expect(find.byKey(_tileKey), findsOneWidget);
     });
 
-    final noImages = <String, List<XFile>>{
-      'отмена/пусто': [],
-      'только видео': [_file('clip.mp4', 'video/mp4')],
-      'только pdf': [_file('doc.pdf', 'application/pdf')],
-    };
-    for (final e in noImages.entries) {
-      testWidgets('AC:RL-send-dialog-add-more-picker/3 — ${e.key}: набор '
-          'прежний, без SnackBar, «+» снова активна', (tester) async {
-        final picker = _FakePicker(e.value);
-        await _openDialog(tester, room, _imgs(2), picker: picker);
-        await _tapTile(tester);
-        expect(_dialog(tester).files.length, 2);
-        expect(find.byType(SnackBar), findsNothing);
-        expect(
-          _tileInk(tester).onTap,
-          isNotNull,
-          reason: '_addingMore сброшен — иначе залипли бы и «+», и «Прислать»',
-        );
-      });
-    }
+    testWidgets('AC:RL-send-dialog-add-more-picker/3 — отмена/пусто: набор '
+        'прежний, без SnackBar, «+» снова активна', (tester) async {
+      final picker = _FakePicker(const []);
+      await _openDialog(tester, room, _imgs(2), picker: picker);
+      await _tapTile(tester);
+      expect(_dialog(tester).files.length, 2);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(
+        _tileInk(tester).onTap,
+        isNotNull,
+        reason: '_addingMore сброшен — иначе залипли бы и «+», и «Прислать»',
+      );
+    });
 
     testWidgets('AC:RL-send-dialog-add-more-picker/4 — смешанный ответ: '
-        'добавлены только изображения, плитка на месте', (tester) async {
+        'все выбранные типы добавляются в единый композер в том же окне', (
+      tester,
+    ) async {
       final picker = _FakePicker([
         _img('a.png'),
         _file('clip.mp4', 'video/mp4'),
         _file('doc.pdf', 'application/pdf'),
       ]);
       await _openDialog(tester, room, _imgs(1), picker: picker);
+      final before = _dialog(tester);
       await _tapTile(tester);
-      expect(_dialog(tester).files.map((f) => f.name).toList(), [
+      final after = _dialog(tester);
+      expect(identical(before, after), isTrue);
+      expect(after.files.map((f) => f.name).toList(), [
         'p0.png',
         'a.png',
+        'clip.mp4',
+        'doc.pdf',
       ]);
-      await _scrollRibbonToEnd(tester);
-      expect(find.byKey(_tileKey), findsOneWidget);
+      expect(find.byKey(const Key('add-more-files-button')), findsOneWidget);
     });
 
     for (final caption in ['', 'строка 1\nстрока 2', 'фото 🌲🍂']) {
@@ -288,7 +285,6 @@ void main() {
           caption: caption,
         );
         await _tapTile(tester);
-        expect(_dialog(tester).initialCaption, caption);
         expect(find.byType(EditableText), findsOneWidget);
         expect(_caption(tester), caption);
       });

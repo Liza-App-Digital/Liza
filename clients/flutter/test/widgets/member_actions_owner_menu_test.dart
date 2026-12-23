@@ -220,6 +220,67 @@ void main() {
     });
   }
 
+  // Слово о месте в пункте меню и в подтверждении одно и то же.
+  for (final entity in Entity.values) {
+    testWidgets('AC:RL-company-settings-wording/3 [$entity] подтверждения '
+        'исключения, блокировки и разблокировки', (tester) async {
+      final room = makeRoom(entity, {me: 100, mod: 50});
+      final word = switch (entity) {
+        Entity.group => 'чат',
+        Entity.channel => 'канал',
+        Entity.company => 'компани',
+        Entity.subspace => 'пространств',
+      };
+      for (final (icon, membership) in [
+        (Icons.person_remove_outlined, 'join'),
+        (Icons.block_outlined, 'join'),
+        (Icons.warning, 'ban'),
+      ]) {
+        await openMenu(tester, User(mod, membership: membership, room: room));
+        await tester.tap(find.byIcon(icon));
+        await tester.pumpAndSettle();
+        // Текст диалога рисует SelectableLinkify, а не Text.
+        final message = tester
+            .widgetList<EditableText>(find.byType(EditableText))
+            .map((w) => w.controller.text)
+            .firstWhere(
+              (s) =>
+                  s.startsWith('Пользовател') ||
+                  s.startsWith('Заблокированные'),
+            );
+        expect(message, contains(word));
+        if (entity != Entity.group) expect(message, isNot(contains('чат')));
+        await tester.tap(find.text('Нет'));
+        await tester.pumpAndSettle();
+      }
+      await closeAll(tester);
+    });
+
+    testWidgets('AC:RL-company-settings-wording/3 [$entity] метка вышедшего', (
+      tester,
+    ) async {
+      final room = makeRoom(entity, {me: 100});
+      await tester.pumpWidget(
+        _wrap(
+          ParticipantListItem(User(mod, membership: 'leave', room: room)),
+          client,
+          store,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text(switch (entity) {
+          Entity.group => 'Покинуть чат',
+          Entity.channel => 'Покинул канал',
+          Entity.company => 'Покинул компанию',
+          Entity.subspace => 'Покинул пространство',
+        }),
+        findsOneWidget,
+      );
+      await closeAll(tester);
+    });
+  }
+
   testWidgets('AC:RL-room-owner-transfer/7 подзаголовок «Владелец» у PL 100', (
     tester,
   ) async {

@@ -223,8 +223,7 @@ class RecordingViewModelState extends State<RecordingViewModel>
       _journey?.stage('recording');
       setState(() => duration = Duration.zero);
       _subscribe();
-      _guard = ActiveVoiceRecording(durationOf: () => duration, cancel: cancel);
-      VoiceRecordingGuard.register(_guard!);
+      _registerGuard();
     } catch (e, s) {
       Logs().w('Unable to start voice message recording', e, s);
       _journey?.finish('start_failed', {'error_kind': 'start'});
@@ -313,6 +312,11 @@ class RecordingViewModelState extends State<RecordingViewModel>
     amplitudeTimeline.clear();
     isPaused = false;
     _onAutoStopSend = null;
+  }
+
+  void _registerGuard() {
+    _guard = ActiveVoiceRecording(durationOf: () => duration, cancel: cancel);
+    VoiceRecordingGuard.register(_guard!);
   }
 
   void _unregisterGuard() {
@@ -458,6 +462,10 @@ class RecordingViewModelState extends State<RecordingViewModel>
       // Запись целая, не ушла отправка — это MSG-SEND, а не VOICE-RECORD.
       _journey?.finish('abandoned_unknown', measured);
       if (!mounted) return;
+      // Корзину нажали, пока шла отправка: записи уже нет.
+      if (_audioRecorder == null) return;
+      // Запись не ушла и осталась в панели — уход с экрана снова спрашивает.
+      _registerGuard();
       setState(() {
         isSending = false;
         isPaused = true;

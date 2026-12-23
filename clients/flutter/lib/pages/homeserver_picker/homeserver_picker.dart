@@ -18,7 +18,8 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/auth_select/auth_select.dart';
-import 'package:liza/pages/demo_auth/demo_auth_flow.dart' show addAccountPath;
+import 'package:liza/pages/demo_auth/demo_auth_flow.dart'
+    show LoginEntrySeed, addAccountPath;
 import 'package:liza/pages/homeserver_picker/auth_outcome_view.dart';
 import 'package:liza/pages/homeserver_picker/homeserver_picker_view.dart';
 import 'package:liza/utils/auth_diagnostics.dart';
@@ -70,21 +71,48 @@ class _PollResult {
 /// Переход к подтверждению номера. Из «Добавить аккаунт» — вложенным
 /// маршрутом: верхний /auth/phone под loggedInRedirect уводил уже вошедшего
 /// в список чатов, не заказав код.
-void openPhoneAuth(
+Future<LoginEntrySeed?> openPhoneAuth(
   BuildContext context,
   String phone, {
   required bool addMultiAccount,
-}) {
+}) async {
   if (addMultiAccount) {
-    context.push('$addAccountPath/phone', extra: phone);
-  } else {
-    context.go('/auth/phone', extra: phone);
+    final result = await context.push<Object?>(
+      '$addAccountPath/phone',
+      extra: phone,
+    );
+    return LoginEntrySeed.fromExtra(result);
   }
+  context.go('/auth/phone', extra: phone);
+  return null;
+}
+
+/// Безопасный маршрут возврата после отмены «Добавить аккаунт».
+///
+/// Принимает только внутренние пути чатов (`/rooms` и вложенные `/rooms/...`),
+/// исключая сам маршрут добавления аккаунта, чтобы исключить петли и внешние
+/// редиректы.
+String? sanitizeAddAccountReturnPath(String? raw) {
+  final value = raw?.trim();
+  if (value == null || value.isEmpty) return null;
+  if (!value.startsWith('/rooms')) return null;
+  if (value.contains('/settings/addaccount')) return null;
+  return value;
 }
 
 class HomeserverPicker extends StatefulWidget {
   final bool addMultiAccount;
-  const HomeserverPicker({required this.addMultiAccount, super.key});
+  final String? initialPhone;
+  final String? initialPhoneError;
+  final String? returnTo;
+
+  const HomeserverPicker({
+    required this.addMultiAccount,
+    this.initialPhone,
+    this.initialPhoneError,
+    this.returnTo,
+    super.key,
+  });
 
   @override
   HomeserverPickerController createState() => HomeserverPickerController();
@@ -105,6 +133,15 @@ class HomeserverPickerController extends State<HomeserverPicker> {
   final PhoneCountryResolver countryResolver = HttpPhoneCountryResolver();
 
   String? error;
+
+  /// Ошибка номера, вернувшаяся с `/phone/start` (`invalid_phone`) при
+  /// возврате на экран ввода телефона (включая `context.pop` в режиме
+  /// добавления второго аккаунта).
+  String? _returnedPhoneError;
+  bool _submittingPhone = false;
+
+  String? get phoneEntryError =>
+      _returnedPhoneError ?? widget.initialPhoneError;
 
   /// Исход авторизации, когда аккаунта в Liza нет (сирота после OIDC или
   /// недействительная инвайт-ссылка). Не `error`: это не сбой, а нормальный
@@ -304,33 +341,41 @@ class HomeserverPickerController extends State<HomeserverPicker> {
   String get _basePath =>
       GoRouter.of(context).routeInformationProvider.value.uri.path;
 
-  void submitPhoneAction(String phone) =>
-      openPhoneAuth(context, phone, addMultiAccount: widget.addMultiAccount);
-
-  /// «Вход для проверяющих»: экран логина и пароля на общем сервере, минуя
-  /// телефон и ProdamusID.
-  Future<void> reviewerLoginAction() async {
-    setState(() {
-      error = null;
-      isLoading = true;
-    });
+  Future<void> submitPhoneAction(String phone) async {
+    if (_submittingPhone) return;
+    _submittingPhone = true;
     try {
-      final client = await Matrix.of(context).getLoginClient();
-      await client.checkHomeserver(
-        Uri.https(AppConfig.reviewerLoginHomeserver, ''),
+      if (_returnedPhoneError != null) {
+        setState(() => _returnedPhoneError = null);
+      }
+      final returned = await openPhoneAuth(
+        context,
+        phone,
+        addMultiAccount: widget.addMultiAccount,
       );
-      if (!mounted) return;
-      context.push('$_basePath/login', extra: client);
-    } catch (e) {
-      if (!mounted) return;
-      setState(
-        () => error = e.toLocalizedString(
-          context,
-          ExceptionContext.checkHomeserver,
-        ),
-      );
+      if (!mounted || returned?.phoneError == null) return;
+      setState(() => _returnedPhoneError = returned!.phoneError);
     } finally {
-      if (mounted) setState(() => isLoading = false);
+      _submittingPhone = false;
+    }
+  }
+
+  /// Исходный маршрут (`/rooms/...`), откуда пользователь открыл
+  /// «Добавить аккаунт» — возвращаем прямо туда при отмене.
+  String? get addAccountReturnTo => widget.addMultiAccount
+      ? sanitizeAddAccountReturnPath(widget.returnTo)
+      : null;
+
+  void cancelAddAccountAction() {
+    final target = addAccountReturnTo;
+    if (target != null) {
+      context.go(target);
+      return;
+    }
+    if (context.canPop()) {
+      context.pop();
+    } else if (widget.addMultiAccount) {
+      context.go('/rooms');
     }
   }
 

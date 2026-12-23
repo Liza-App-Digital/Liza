@@ -106,6 +106,10 @@ class ParticipantListItem extends StatelessWidget {
       Membership.leave =>
         user.room.isChannel
             ? L10n.of(context).leftTheChannel
+            : isCompanySpace(space: user.room, allRooms: user.room.client.rooms)
+            ? L10n.of(context).leftTheCompany
+            : user.room.isSpace
+            ? L10n.of(context).leftTheSpace
             : L10n.of(context).leftTheChat,
     };
 

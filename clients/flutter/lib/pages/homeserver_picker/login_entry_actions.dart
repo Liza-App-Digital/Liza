@@ -1,6 +1,5 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:url_launcher/url_launcher.dart';
 
@@ -24,6 +23,8 @@ class LoginEntryActions extends StatefulWidget {
     this.onSubmitPhone,
     this.countryResolver,
     this.initialCountry,
+    this.initialPhone,
+    this.initialPhoneError,
     this.density = 1.0,
   });
 
@@ -42,6 +43,16 @@ class LoginEntryActions extends StatefulWidget {
 
   /// Страна, подставляемая вместо определённой по локали, — только для тестов.
   final PhoneCountry? initialCountry;
+
+  /// Ранее введённый номер (например, при возврате со шага кода «Изменить номер»).
+  /// Если задан, подставляется с форматированием без повторной отправки кода
+  /// и не перезаписывается асинхронным ответом GeoIP.
+  final String? initialPhone;
+
+  /// Ошибка номера, вернувшаяся с сервера (`invalid_phone` на `/phone/start`).
+  /// Показывается сразу под полем и исчезает, как только пользователь правит
+  /// номер.
+  final String? initialPhoneError;
 
   /// Коэффициент вертикальной плотности (1.0 — просторно, меньше — тесно).
   /// Задаёт его экран по высоте вьюпорта, см. `HomeserverPickerView`.
@@ -64,7 +75,29 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
   @override
   void initState() {
     super.initState();
+    final initialError = widget.initialPhoneError?.trim();
+    if (initialError != null && initialError.isNotEmpty) {
+      _phoneError = initialError;
+    }
     if (widget.onSubmitPhone == null) return;
+    final initialPhone = widget.initialPhone?.trim();
+    if (initialPhone != null && initialPhone.isNotEmpty) {
+      final country =
+          phoneCountryByDialPrefix(initialPhone) ??
+          widget.initialCountry ??
+          phoneCountryFromLocale();
+      _mask.country = country;
+      _placeholder = country.example;
+      _touched = true;
+      _phone.value = _mask.formatEditUpdate(
+        TextEditingValue.empty,
+        TextEditingValue(
+          text: initialPhone,
+          selection: TextSelection.collapsed(offset: initialPhone.length),
+        ),
+      );
+      return;
+    }
     _applyCountry(widget.initialCountry ?? phoneCountryFromLocale());
     _refineByIp();
   }
@@ -92,6 +125,17 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
   }
 
   @override
+  void didUpdateWidget(covariant LoginEntryActions oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialPhoneError != oldWidget.initialPhoneError) {
+      final nextError = widget.initialPhoneError?.trim();
+      _phoneError = (nextError != null && nextError.isNotEmpty)
+          ? nextError
+          : null;
+    }
+  }
+
+  @override
   void dispose() {
     _phone.dispose();
     super.dispose();
@@ -110,7 +154,7 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
 
   void _submit() {
     final onSubmitPhone = widget.onSubmitPhone;
-    if (onSubmitPhone == null || widget.isLoading) return;
+    if (onSubmitPhone == null || widget.isLoading || !_isComplete) return;
     final phone = _e164;
     if (phone == null) {
       // Номер не разобран — тот же отказ, что вернул бы сервер, но сразу и
@@ -145,13 +189,9 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
             keyboardType: TextInputType.phone,
             autofillHints: const [AutofillHints.telephoneNumber],
             inputFormatters: [
-              // Плюс, цифры и разделители. Лимит длины считается в ЦИФРАХ
-              // внутри маски: прежний лимит в 24 символа считал и пробелы с
-              // дефисами, и в поле влезал номер, который никогда не уйдёт
-              // (LABA-2524).
-              FilteringTextInputFormatter.allow(RegExp(r'[0-9+()\-\s]')),
-              // Маска — последней: она пересобирает уже отфильтрованное
-              // значение целиком (см. PhoneInputFormatter).
+              // Маска сама фильтрует мусор, снимает `tel:`, BiDi-метки и
+              // добавочный (`доб. 123`), считает лимит в цифрах (LABA-2524) и
+              // аккуратно заменяет автоподставленный префикс при вставке.
               _mask,
             ],
             style: theme.textTheme.titleMedium,
@@ -279,13 +319,39 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
 /// Юридическая сноска под кнопкой: согласие с условиями и политикой.
 ///
 /// Ссылки ведут на разные документы (`AppConfig.termsUrl` / `privacyUrl`).
-class _LegalNotice extends StatelessWidget {
+class _LegalNotice extends StatefulWidget {
   const _LegalNotice();
 
+  @override
+  State<_LegalNotice> createState() => _LegalNoticeState();
+}
+
+class _LegalNoticeState extends State<_LegalNotice> {
   /// Метки-подстановки: по ним фраза режется на части, чтобы порядок слов
   /// задавал перевод, а не код — в разных языках ссылки стоят по-разному.
   static const _termsMark = '\u0001';
   static const _privacyMark = '\u0002';
+
+  late final TapGestureRecognizer _termsTap;
+  late final TapGestureRecognizer _privacyTap;
+
+  @override
+  void initState() {
+    super.initState();
+    _termsTap = TapGestureRecognizer()
+      ..onTap = () =>
+          launchUrl(AppConfig.termsUrl, mode: LaunchMode.externalApplication);
+    _privacyTap = TapGestureRecognizer()
+      ..onTap = () =>
+          launchUrl(AppConfig.privacyUrl, mode: LaunchMode.externalApplication);
+  }
+
+  @override
+  void dispose() {
+    _termsTap.dispose();
+    _privacyTap.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -318,8 +384,7 @@ class _LegalNotice extends StatelessWidget {
           TextSpan(
             text: l10n.demoAuthTermsLink,
             style: link,
-            recognizer: TapGestureRecognizer()
-              ..onTap = () => launchUrl(AppConfig.termsUrl),
+            recognizer: _termsTap,
           ),
         );
       } else if (char == _privacyMark) {
@@ -328,8 +393,7 @@ class _LegalNotice extends StatelessWidget {
           TextSpan(
             text: l10n.demoAuthPrivacyLink,
             style: link,
-            recognizer: TapGestureRecognizer()
-              ..onTap = () => launchUrl(AppConfig.privacyUrl),
+            recognizer: _privacyTap,
           ),
         );
       } else {

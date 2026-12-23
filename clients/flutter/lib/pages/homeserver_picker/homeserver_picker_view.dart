@@ -4,7 +4,6 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/pages/homeserver_picker/auth_outcome_view.dart';
 import 'package:liza/pages/homeserver_picker/login_entry_actions.dart';
 import 'package:liza/pages/homeserver_picker/login_entry_description.dart';
-import 'package:liza/pages/homeserver_picker/reviewer_login_link.dart';
 import 'package:liza/widgets/layouts/login_scaffold.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'homeserver_picker.dart';
@@ -34,6 +33,9 @@ class HomeserverPickerView extends StatelessWidget {
       ).widget.clients.any((client) => client.isLogged()),
       appBar: AppBar(
         centerTitle: true,
+        leading: controller.addAccountReturnTo != null
+            ? BackButton(onPressed: controller.cancelAddAccountAction)
+            : null,
         // title hidden intentionally
         title: null,
       ),
@@ -75,6 +77,7 @@ class HomeserverPickerView extends StatelessWidget {
                     ),
                     child: IntrinsicHeight(
                       child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Container(
                             alignment: Alignment.center,
@@ -166,18 +169,14 @@ class HomeserverPickerView extends StatelessWidget {
                                   // локаль даёт язык, а не место (см.
                                   // PhoneCountryResolver).
                                   countryResolver: controller.countryResolver,
+                                  initialPhone: controller.widget.initialPhone,
+                                  initialPhoneError: controller.phoneEntryError,
                                   // На prod/dev используется phone/email OTP
                                   // через auth-proxy текущего окружения.
                                   onSubmitPhone: AppConfig.phoneAuthEnabled
                                       ? controller.submitPhoneAction
                                       : null,
                                 ),
-                                if (AppConfig.phoneAuthEnabled)
-                                  ReviewerLoginLink(
-                                    onPressed: controller.isLoading
-                                        ? null
-                                        : controller.reviewerLoginAction,
-                                  ),
                                 // Локальная разработка (APP_ENV=local): вход паролем в
                                 // локальный Synapse (OIDC локально нет). Минуя ProdamusID.
                                 if (AppConfig.isLocal) ...[

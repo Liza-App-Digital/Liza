@@ -90,6 +90,8 @@ class ChatDetailsView extends StatelessWidget {
       ),
       avatarTooltip: room.isChannel
           ? l10n.editChannelAvatar
+          : room.isSpace
+          ? l10n.editCompanyAvatar
           : l10n.editRoomAvatar,
       onEditAvatar: canEditAvatar ? controller.setAvatarAction : null,
       title: Semantics(
@@ -221,14 +223,8 @@ class ChatDetailsView extends StatelessWidget {
         final inviteThreshold =
             (powerLevelsContent?.tryGet<int>('invite')) ?? 50;
         final canManageInviteLink = room.ownPowerLevel.level >= inviteThreshold;
-        // В пространстве компании оба входа приглашения видны всем; без права
-        // invite тап показывает плашку (задача 13, ensureCanInviteToSpace).
-        final companySpace = isOwnCompanySpace(
-          room,
-          companyInstance: Matrix.of(
-            context,
-          ).singleSpaceService.isCompanyInstance,
-        );
+        // Ссылка вводит и в компанию: без права компании входа нет.
+        final companyInvite = companyInviteRight(context, room) ?? true;
         // Раздел «Заблокированные/удалённые» — только владельцу/модератору
         // чата-магазина (mini App): управление блокировками по порогу ban.
         final banThreshold = (powerLevelsContent?.tryGet<int>('ban')) ?? 50;
@@ -271,6 +267,7 @@ class ChatDetailsView extends StatelessWidget {
                   tooltip: L10n.of(context).share,
                   icon: const Icon(Icons.qr_code_rounded),
                   onPressed: () async {
+                    if (!ensureCanInviteToLiza(context)) return;
                     final targetId = directChatMatrixID;
                     final client = Matrix.of(context).client;
                     final result = await showFutureLoadingDialog(
@@ -300,6 +297,8 @@ class ChatDetailsView extends StatelessWidget {
             title: Text(
               room.isChannel
                   ? L10n.of(context).channelDetails
+                  : room.isSpace
+                  ? L10n.of(context).companyDetails
                   : L10n.of(context).chatDetails,
             ),
             backgroundColor: theme.appBarTheme.backgroundColor,
@@ -330,6 +329,8 @@ class ChatDetailsView extends StatelessWidget {
                                   ? L10n.of(context).channelDescription
                                   : isAiDm
                                   ? L10n.of(context).description
+                                  : room.isSpace
+                                  ? L10n.of(context).companyDescription
                                   : L10n.of(context).chatDescription,
                               style: TextStyle(
                                 color: theme.colorScheme.secondary,
@@ -341,6 +342,8 @@ class ChatDetailsView extends StatelessWidget {
                                     onPressed: controller.setTopicAction,
                                     tooltip: room.isChannel
                                         ? L10n.of(context).setChannelDescription
+                                        : room.isSpace
+                                        ? L10n.of(context).setCompanyDescription
                                         : L10n.of(context).setChatDescription,
                                     icon: const Icon(Icons.edit_outlined),
                                   )
@@ -427,6 +430,10 @@ class ChatDetailsView extends StatelessWidget {
                                     ? L10n.of(
                                         context,
                                       ).accessAndVisibilityDescriptionChannel
+                                    : room.isSpace
+                                    ? L10n.of(
+                                        context,
+                                      ).accessAndVisibilityDescriptionCompany
                                     : L10n.of(
                                         context,
                                       ).accessAndVisibilityDescription,
@@ -442,6 +449,8 @@ class ChatDetailsView extends StatelessWidget {
                               title: Text(
                                 room.isChannel
                                     ? L10n.of(context).channelPermissions
+                                    : room.isSpace
+                                    ? L10n.of(context).companyPermissions
                                     : L10n.of(context).chatPermissions,
                               ),
                               subtitle: Text(
@@ -578,7 +587,8 @@ class ChatDetailsView extends StatelessWidget {
                               ),
                             ),
                           if (!room.isDirectChat &&
-                              (room.canInvite || companySpace))
+                              room.canInvite &&
+                              (!room.isSpace || companyInvite))
                             ListTile(
                               title: Text(L10n.of(context).inviteContact),
                               leading: CircleAvatar(
@@ -600,7 +610,8 @@ class ChatDetailsView extends StatelessWidget {
                               },
                             ),
                           if (!room.isDirectChat &&
-                              (canManageInviteLink || companySpace))
+                              canManageInviteLink &&
+                              companyInvite)
                             ListTile(
                               title: Text(L10n.of(context).getInviteLink),
                               leading: CircleAvatar(
@@ -612,7 +623,7 @@ class ChatDetailsView extends StatelessWidget {
                                 child: const Icon(Icons.link_outlined),
                               ),
                               onTap: () {
-                                if (!ensureCanInviteToSpace(context, room)) {
+                                if (!ensureCanCreateInviteLink(context, room)) {
                                   return;
                                 }
                                 // Токен для invite-ссылки берём у аккаунта,

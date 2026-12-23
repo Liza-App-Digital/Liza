@@ -484,6 +484,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "changeTheNameOfTheCompany": "Change the name of the company",
+  "@changeTheNameOfTheCompany": {
+    "type": "String",
+    "placeholders": {}
+  },
   "changeTheNameOfTheGroup": "Change the name of the group",
   "@changeTheNameOfTheGroup": {
     "type": "String",
@@ -685,6 +690,11 @@
   },
   "compareNumbersMatch": "Please compare the numbers",
   "@compareNumbersMatch": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "configureCompany": "Configure company",
+  "@configureCompany": {
     "type": "String",
     "placeholders": {}
   },
@@ -1048,8 +1058,18 @@
     "type": "String",
     "placeholders": {}
   },
+  "editCompanyAliases": "Edit company aliases",
+  "@editCompanyAliases": {
+    "type": "String",
+    "placeholders": {}
+  },
   "editRoomAliases": "Edit room aliases",
   "@editRoomAliases": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "editCompanyAvatar": "Edit company avatar",
+  "@editCompanyAvatar": {
     "type": "String",
     "placeholders": {}
   },
@@ -1087,6 +1107,8 @@
   "@globalChatId": {},
   "accessAndVisibility": "Access and visibility",
   "@accessAndVisibility": {},
+  "accessAndVisibilityDescriptionCompany": "Who is allowed to join this company and how the company can be discovered.",
+  "@accessAndVisibilityDescriptionCompany": {},
   "accessAndVisibilityDescription": "Who is allowed to join this chat and how the chat can be discovered.",
   "@accessAndVisibilityDescription": {},
   "accessAndVisibilityDescriptionChannel": "Who is allowed to join this channel and how the channel can be discovered.",
@@ -1236,10 +1258,14 @@
     "type": "String",
     "placeholders": {}
   },
+  "companyDescription": "Company description",
+  "@companyDescription": {},
   "chatDescription": "Chat description",
   "@chatDescription": {},
   "description": "Description",
   "@description": {},
+  "companyDescriptionHasBeenChanged": "Company description changed",
+  "@companyDescriptionHasBeenChanged": {},
   "chatDescriptionHasBeenChanged": "Chat description changed",
   "@chatDescriptionHasBeenChanged": {},
   "groupIsPublic": "Group is public",
@@ -1353,6 +1379,8 @@
       }
     }
   },
+  "noCompanyDescriptionYet": "No company description created yet.",
+  "@noCompanyDescriptionYet": {},
   "noChatDescriptionYet": "No chat description created yet.",
   "@noChatDescriptionYet": {},
   "tryAgain": "Try again",
@@ -1624,10 +1652,6 @@
     "placeholders": {}
   },
   "chatListConnecting": "Connecting",
-  "chatListServerUnreachable": "Can't reach the server · try Wi‑Fi",
-  "@chatListServerUnreachable": {
-    "description": "Шапка списка чатов: sync не проходит дольше минуты на экране"
-  },
   "noConnectionToTheServer": "No connection to the server",
   "@noConnectionToTheServer": {
     "type": "String",
@@ -1851,7 +1875,6 @@
     "placeholders": {}
   },
   "password": "Password",
-  "reviewerLogin": "Sign in for reviewers",
   "@password": {
     "type": "String",
     "placeholders": {}
@@ -2316,6 +2339,8 @@
     "type": "String",
     "placeholders": {}
   },
+  "setCompanyDescription": "Set company description",
+  "@setCompanyDescription": {},
   "setChatDescription": "Set chat description",
   "@setChatDescription": {},
   "setInvitationLink": "Set invitation link",
@@ -2653,6 +2678,11 @@
     "type": "String",
     "placeholders": {}
   },
+  "visibilityOfTheCompanyHistory": "Visibility of the company history",
+  "@visibilityOfTheCompanyHistory": {
+    "type": "String",
+    "placeholders": {}
+  },
   "visibilityOfTheChatHistory": "Visibility of the chat history",
   "@visibilityOfTheChatHistory": {
     "type": "String",
@@ -2705,6 +2735,11 @@
   },
   "whoCanPerformWhichAction": "Who can perform which action",
   "@whoCanPerformWhichAction": {
+    "type": "String",
+    "placeholders": {}
+  },
+  "whoIsAllowedToJoinThisCompany": "Who is allowed to join this company",
+  "@whoIsAllowedToJoinThisCompany": {
     "type": "String",
     "placeholders": {}
   },
@@ -3184,14 +3219,26 @@
   "@removeDevicesDescription": {},
   "banUserDescription": "The user will be banned from the chat and will not be able to enter the chat again until they are unbanned.",
   "@banUserDescription": {},
+  "banUserDescriptionCompany": "The user will be banned from the company and will not be able to enter the company again until they are unbanned.",
+  "@banUserDescriptionCompany": {},
+  "banUserDescriptionSpace": "The user will be banned from the space and will not be able to enter the space again until they are unbanned.",
+  "@banUserDescriptionSpace": {},
   "banUserDescriptionChannel": "The user will be banned from the channel and will not be able to enter the channel again until they are unbanned.",
   "@banUserDescriptionChannel": {},
   "unbanUserDescription": "The user will be able to enter the chat again if they try.",
   "@unbanUserDescription": {},
+  "unbanUserDescriptionCompany": "The user will be able to enter the company again if they try.",
+  "@unbanUserDescriptionCompany": {},
+  "unbanUserDescriptionSpace": "The user will be able to enter the space again if they try.",
+  "@unbanUserDescriptionSpace": {},
   "unbanUserDescriptionChannel": "The user will be able to enter the channel again if they try.",
   "@unbanUserDescriptionChannel": {},
   "kickUserDescription": "The user is kicked out of the chat but not banned. In public chats, the user can rejoin at any time.",
   "@kickUserDescription": {},
+  "kickUserDescriptionCompany": "The user is removed from the company but not banned. In a public company, the user can rejoin at any time.",
+  "@kickUserDescriptionCompany": {},
+  "kickUserDescriptionSpace": "The user is removed from the space but not banned. In a public space, the user can rejoin at any time.",
+  "@kickUserDescriptionSpace": {},
   "kickUserDescriptionChannel": "The user is kicked out of the channel but not banned. In public channels, the user can rejoin at any time.",
   "@kickUserDescriptionChannel": {},
   "makeAdminDescription": "The administrator will be able to manage members and appoint moderators. Only the owner can revoke administrator rights.",
@@ -3219,6 +3266,15 @@
   },
   "knocking": "Knocking",
   "@knocking": {},
+  "companyCanBeDiscoveredViaSearchOnServer": "Company can be discovered via the search on {server}",
+  "@companyCanBeDiscoveredViaSearchOnServer": {
+    "type": "String",
+    "placeholders": {
+      "server": {
+        "type": "String"
+      }
+    }
+  },
   "chatCanBeDiscoveredViaSearchOnServer": "Chat can be discovered via the search on {server}",
   "@chatCanBeDiscoveredViaSearchOnServer": {
     "type": "String",
@@ -3276,6 +3332,8 @@
   "@passwordIsWrong": {},
   "publicLink": "Public link",
   "@publicLink": {},
+  "publicCompanyAddresses": "Public company addresses",
+  "@publicCompanyAddresses": {},
   "publicChatAddresses": "Public chat addresses",
   "@publicChatAddresses": {},
   "channelType": "Channel type",
@@ -3316,6 +3374,8 @@
   "@groupProtectContent": {},
   "groupProtectContentDescription": "Members won't be able to forward, copy or save messages. Screenshots are blocked on Android only — on iPhone, desktop and in the browser a screenshot is still possible. Moderators and admins are not affected.",
   "@groupProtectContentDescription": {},
+  "protectContentExemptHintCompany": "The restriction is on, but it does not apply to you: you are a moderator or an admin. To verify it, open the company as a regular member.",
+  "@protectContentExemptHintCompany": {},
   "protectContentExemptHint": "The restriction is on, but it does not apply to you: you are a moderator or an admin. To verify it, open the chat as a regular member.",
   "@protectContentExemptHint": {},
   "channelLink": "Channel link",
@@ -3571,20 +3631,32 @@
   "@moderatorLevel": {},
   "adminLevel": "Admin",
   "@adminLevel": {},
+  "changeGeneralCompanySettings": "Change general company settings",
+  "@changeGeneralCompanySettings": {},
   "changeGeneralChatSettings": "Change general chat settings",
   "@changeGeneralChatSettings": {},
+  "inviteOtherUsersToCompany": "Invite other users to this company",
+  "@inviteOtherUsersToCompany": {},
   "inviteOtherUsers": "Invite other users to this chat",
   "@inviteOtherUsers": {},
+  "changeTheCompanyPermissions": "Change the company permissions",
+  "@changeTheCompanyPermissions": {},
   "changeTheChatPermissions": "Change the chat permissions",
   "@changeTheChatPermissions": {},
+  "changeTheVisibilityOfCompanyHistory": "Change the visibility of the company history",
+  "@changeTheVisibilityOfCompanyHistory": {},
   "changeTheVisibilityOfChatHistory": "Change the visibility of the chat history",
   "@changeTheVisibilityOfChatHistory": {},
+  "changeTheCanonicalCompanyAlias": "Change the main public company address",
+  "@changeTheCanonicalCompanyAlias": {},
   "changeTheCanonicalRoomAlias": "Change the main public chat address",
   "@changeTheCanonicalRoomAlias": {},
   "changeTheCanonicalChannelAlias": "Change the main public channel address",
   "@changeTheCanonicalChannelAlias": {},
   "sendRoomNotifications": "Send a @room notifications",
   "@sendRoomNotifications": {},
+  "changeTheDescriptionOfTheCompany": "Change the description of the company",
+  "@changeTheDescriptionOfTheCompany": {},
   "changeTheDescriptionOfTheGroup": "Change the description of the chat",
   "@changeTheDescriptionOfTheGroup": {},
   "chatPermissionsDescription": "Set the access level required for specific actions. Three levels are available:\n• User — basic access level.\n• Moderator — includes all user permissions plus additional moderator permissions.\n• Administrator — the highest level, includes all user and moderator permissions plus additional administrator permissions.",
@@ -4393,6 +4465,8 @@
   },
   "inviteLinkShareHint": "Anyone with this link can join the chat. You can revoke and reissue it.",
   "@inviteLinkShareHint": {},
+  "inviteLinkShareHintCompany": "Anyone with this link can join the company. You can revoke and reissue it.",
+  "@inviteLinkShareHintCompany": {},
   "revokeInviteLink": "Revoke link",
   "@revokeInviteLink": {},
   "newVersionAvailable": "A new version of Liza is available",
@@ -4549,6 +4623,8 @@
   "@channelCommentsEnabled": {},
   "channelCommentsDisabled": "Comments disabled",
   "@channelCommentsDisabled": {},
+  "companyDetails": "Company details",
+  "@companyDetails": {},
   "channelDetails": "Channel details",
   "@channelDetails": {},
   "openChannelDiscussion": "Discussion",
@@ -5129,6 +5205,10 @@
   "@channelPermissions": {},
   "channelPermissionsDescription": "Set the access level required for specific actions. Three levels are available:\n• User — basic access level.\n• Moderator — includes all user permissions plus additional moderator permissions.\n• Administrator — the highest level, includes all user and moderator permissions plus additional administrator permissions.",
   "@channelPermissionsDescription": {},
+  "leftTheCompany": "Left the company",
+  "@leftTheCompany": {},
+  "leftTheSpace": "Left the space",
+  "@leftTheSpace": {},
   "leftTheChannel": "Left the channel",
   "@leftTheChannel": {},
   "memberViaChildRoomsOnly": "Only in child rooms",
@@ -5167,9 +5247,11 @@
   },
   "demoAuthContinue": "Continue",
   "@demoAuthContinue": {},
+  "demoAuthChangeNumber": "Change number",
+  "@demoAuthChangeNumber": {},
   "demoAuthSmsTitle": "Enter the code",
   "@demoAuthSmsTitle": {},
-  "demoAuthSmsHint": "We sent an SMS to {phone}.",
+  "demoAuthSmsHint": "We requested an SMS code for {phone}. If it doesn't arrive, check the number.",
   "@demoAuthSmsHint": {
     "placeholders": {
       "phone": {
@@ -5327,6 +5409,8 @@
   "@demoAuthResendAgain": {},
   "demoAuthStartingTitle": "Sending the code",
   "@demoAuthStartingTitle": {},
+  "demoAuthStartingErrorTitle": "Couldn't send the code",
+  "@demoAuthStartingErrorTitle": {},
   "demoAuthStartingHint": "Hold on, choosing the delivery method",
   "@demoAuthStartingHint": {},
   "demoAuthChannelPickerTitle": "How to send the code",
@@ -5569,16 +5653,6 @@
   "@newRequestHint": {"description": "Подсказка в поле ввода пустой правой панели"},
   "newRequestSubtitleVoice": "Type or say what needs to be done.",
   "@newRequestSubtitleVoice": {"description": "Подзаголовок пустой правой панели, где есть микрофон (LABA-3257)"},
-  "newRequestDictate": "Hold and speak",
-  "@newRequestDictate": {"description": "Подсказка кнопки-микрофона в поле «Новый запрос»: удерживать и говорить, отпустить — запрос уйдёт (как голосовые в Telegram)"},
-  "newRequestHoldToRecord": "Hold the mic and speak. Release to send it to Liza.",
-  "@newRequestHoldToRecord": {"description": "Подсказка после короткого тапа по микрофону на экране «Новый запрос»: запись идёт, пока кнопку держат"},
-  "newRequestHoldHint": "‹ Slide left to cancel · up for hands-free",
-  "@newRequestHoldHint": {"description": "Подсказка во время записи с удержанием на экране «Новый запрос»: влево — отмена, вверх — запись без удержания"},
-  "newRequestTranscribing": "Turning speech into text…",
-  "@newRequestTranscribing": {"description": "Подсказка спиннера, пока запись на экране «Новый запрос» расшифровывается"},
-  "newRequestDictationEmpty": "Couldn't make out any speech. Try again a bit louder.",
-  "@newRequestDictationEmpty": {"description": "Расшифровка записи на экране «Новый запрос» пустая или звука нет"},
   "newRequestExample1": "Order laundry detergent for all types of fabric",
   "@newRequestExample1": {"description": "Пример запроса, который печатается и стирается в поле пустой правой панели. Без обращения к Лизе"},
   "newRequestExample2": "Buy a week of groceries for a family of 3",
@@ -6278,5 +6352,89 @@
   "retryAction": "Retry",
   "companyInvitationSent": "Company invitation sent",
   "channelInvitationSent": "Channel invitation sent",
-  "inviteToCompany": "Invite to company"
+  "inviteToCompany": "Invite to company",
+  "shareSelectChat": "Select chat",
+  "@shareSelectChat": {},
+  "shareReviewAndSend": "Review and send",
+  "@shareReviewAndSend": {},
+  "shareSearchChatsHint": "Search chats",
+  "@shareSearchChatsHint": {},
+  "shareRecentChats": "Recent",
+  "@shareRecentChats": {},
+  "shareSearchResults": "Search results",
+  "@shareSearchResults": {},
+  "shareRecipientLabel": "To",
+  "@shareRecipientLabel": {},
+  "shareChangeRecipient": "Change",
+  "@shareChangeRecipient": {},
+  "shareNoChatsAvailable": "No available chats to send to",
+  "@shareNoChatsAvailable": {},
+  "shareEmptyAttachments": "No files selected",
+  "@shareEmptyAttachments": {},
+  "shareEmptyAttachmentsHint": "Add files or cancel sending",
+  "@shareEmptyAttachmentsHint": {},
+  "removeAttachmentTooltip": "Remove file",
+  "@removeAttachmentTooltip": {},
+  "addMoreFiles": "Add files",
+  "@addMoreFiles": {},
+  "compressMediaOption": "Compress photos and videos",
+  "@compressMediaOption": {},
+  "shareCancelAction": "Cancel",
+  "@shareCancelAction": {},
+  "shareSendAction": "Send",
+  "@shareSendAction": {},
+  "compressMediaHintOn": "Faster · optimized size",
+  "@compressMediaHintOn": {},
+  "compressMediaHintOff": "Uncompressed · original quality",
+  "@compressMediaHintOff": {},
+  "sendAttachmentsCount": "{count, plural, =1{Send 1 attachment} other{Send {count} attachments}}",
+  "@sendAttachmentsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sendFilesCount": "{count, plural, =1{Send 1 file} other{Send {count} files}}",
+  "@sendFilesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sendVideosCount": "{count, plural, =1{Send 1 video} other{Send {count} videos}}",
+  "@sendVideosCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "shareForwardedMessagesCount": "{count, plural, =1{Forwarded message} other{{count} forwarded messages}}",
+  "@shareForwardedMessagesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "shareSharedTextTitle": "Shared text",
+  "@shareSharedTextTitle": {},
+  "shareAddCaptionHint": "Add a caption...",
+  "@shareAddCaptionHint": {},
+  "shareSummaryItems": "{count, plural, =1{1 attachment} other{{count} attachments}}",
+  "@shareSummaryItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupMediaOption": "Group items",
+  "@groupMediaOption": {},
+  "sendAsFilesOption": "Send as files",
+  "@sendAsFilesOption": {},
+  "addMoreAction": "Add",
+  "@addMoreAction": {}
 }

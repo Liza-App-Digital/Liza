@@ -662,4 +662,57 @@ void main() {
       expect(await readSchemaMarker(ghost), isNull);
     });
   });
+
+  group('пароль пересоздан [ledger:RL-db-quarantine-not-delete]', () {
+    test('AC:RL-db-quarantine-not-delete/15 все зашифрованные базы уходят в '
+        'карантин сразу, открытая и пустая — на месте', () async {
+      final second = '${dir.path}/Liza-1797610290131.sqlite';
+      final plain = '${dir.path}/plain.sqlite';
+      final empty = '${dir.path}/empty.sqlite';
+      await write(path, 'encrypted-main');
+      await write('$path-wal', 'wal');
+      await write(second, 'encrypted-second');
+      await write(plain, 'SQLite format 3\u0000rest');
+      await write(empty, '');
+      await bumpNotADatabaseStreak(path);
+      final pre = await backupBeforeSchemaChange(path, sdkSchema: 11);
+
+      await markDatabasesOrphaned(dir.path);
+      final events = <DbStorageEvent>[];
+      for (final db in [path, second, plain, empty]) {
+        await quarantineOrphanedDatabase(db, onEvent: events.add);
+      }
+
+      expect(events, [
+        DbStorageEvent.quarantineRekeyed,
+        DbStorageEvent.quarantineRekeyed,
+      ]);
+      expect(File(path).existsSync(), isFalse);
+      expect(File(second).existsSync(), isFalse);
+      expect(File(plain).existsSync(), isTrue);
+      expect(File(empty).existsSync(), isTrue);
+      expect(names().where((n) => n.contains('.bak-')), hasLength(3));
+      expect(await restoreSchemaBackup(path, pre!), isFalse);
+      expect(names().where((n) => n.contains('.pre-')), isEmpty);
+      expect(
+        names().where((n) => n.contains('orphaned') || n.contains('notadb')),
+        isEmpty,
+      );
+
+      // Новая база под тем же именем второй раз не уводится.
+      await write(path, 'fresh');
+      await quarantineOrphanedDatabase(path, onEvent: events.add);
+      expect(File(path).existsSync(), isTrue);
+      expect(events, hasLength(2));
+    });
+
+    test(
+      'AC:RL-db-quarantine-not-delete/15 без пометки базу не трогаем',
+      () async {
+        await write(path, 'encrypted');
+        await quarantineOrphanedDatabase(path);
+        expect(names(), ['liza.sqlite']);
+      },
+    );
+  });
 }

@@ -91,13 +91,24 @@ class CustomHttpClient {
   /// Транспорт без обёрток для iOS/macOS/Linux/Windows. На iOS/macOS — по
   /// [HttpStackState.current]: системный NSURLSession или Dart-стек.
   /// Его же отдаёт `runWithClient` в `main.dart` всем `http.Client()`.
-  static http.Client appleOrDesktopTransport() {
-    if (HttpStackState.current == HttpStack.native) {
+  static http.Client appleOrDesktopTransport() =>
+      transportFor(HttpStackState.current);
+
+  static http.Client transportFor(HttpStack stack) {
+    if (stack == HttpStack.native) {
       final native = createNativeHttpTransport();
       if (native != null) return native;
     }
     return dartIoTransport();
   }
+
+  /// Голый транспорт текущего стека платформы — для проб доступности: они
+  /// должны идти тем же путём, что и настоящие запросы.
+  static http.Client probeTransport() => PlatformInfos.isAndroid
+      ? IOClient(customHttpClient(ISRG_X1))
+      : kIsWeb
+      ? http.Client()
+      : appleOrDesktopTransport();
 
   static http.Client dartIoTransport() {
     // macOS/iOS/Linux/Windows: голый http.Client() не задаёт ни
@@ -122,5 +133,21 @@ class CustomHttpClient {
       httpClient.badCertificateCallback = _logBadCert;
     }
     return IOClient(httpClient);
+  }
+}
+
+/// Проходит ли до сервера стек [stack] — независимо от текущего.
+Future<bool> probeHttpStack(HttpStack stack, Uri? homeserver) async {
+  if (homeserver == null) return false;
+  final client = CustomHttpClient.transportFor(stack);
+  try {
+    final response = await client
+        .get(homeserver.resolve('/_matrix/client/versions'))
+        .timeout(const Duration(seconds: 10));
+    return response.statusCode < 500;
+  } catch (_) {
+    return false;
+  } finally {
+    client.close();
   }
 }

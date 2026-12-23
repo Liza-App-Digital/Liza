@@ -107,8 +107,8 @@ Future<void> _openDialog(
   await tester.pump(const Duration(milliseconds: 300));
 }
 
-SendFileDialog _dialog(WidgetTester tester) =>
-    tester.widget<SendFileDialog>(find.byType(SendFileDialog));
+SendFileDialogState _dialog(WidgetTester tester) =>
+    tester.state<SendFileDialogState>(find.byType(SendFileDialog));
 
 String? _noteText(WidgetTester tester) {
   final note = find.byKey(_noteKey);
@@ -122,14 +122,10 @@ InkWell _tileInk(WidgetTester tester) => tester.widget<InkWell>(
   find.descendant(of: find.byKey(_tileKey), matching: find.byType(InkWell)),
 );
 
-/// Лента у конца — плитка «+» построена (ListView ленивый).
+/// Кнопка «+ Добавить» всегда видна под мозаикой без горизонтальной прокрутки.
 Future<void> _scrollRibbonToEnd(WidgetTester tester) async {
-  final ribbon = find.byType(ListView).last;
-  for (var step = 0; step < 60; step++) {
-    if (find.byKey(_tileKey).evaluate().isNotEmpty) return;
-    await tester.drag(ribbon, const Offset(-400, 0));
-    await tester.pump(const Duration(milliseconds: 50));
-  }
+  await tester.ensureVisible(find.byKey(_tileKey));
+  await tester.pump();
 }
 
 void main() {

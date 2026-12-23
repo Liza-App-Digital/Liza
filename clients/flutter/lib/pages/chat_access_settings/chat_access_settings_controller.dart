@@ -656,7 +656,9 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
 
     final input = await showTextInputDialog(
       context: context,
-      title: L10n.of(context).editRoomAliases,
+      title: room.isSpace
+          ? L10n.of(context).editCompanyAliases
+          : L10n.of(context).editRoomAliases,
       prefixText: '#',
       suffixText: domain,
       hintText: L10n.of(context).alias,

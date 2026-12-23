@@ -33,6 +33,7 @@ Set<String> _permissions(
                 key,
                 category: category,
                 isChannel: isChannel,
+                isCompany: isSpace,
               ),
       );
     }
@@ -245,6 +246,8 @@ Future<int?> showPermissionChooser(
               child: Text(
                 isChannel
                     ? L10n.of(context).channelPermissions
+                    : isSpace
+                    ? L10n.of(context).companyPermissions
                     : L10n.of(context).chatPermissions,
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontSize: forMember ? 19 : null,

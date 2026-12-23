@@ -43,6 +43,14 @@ void main() {
     }
   });
 
+  test('AC:RL-sync-stall-native-stack/12 — посторонний адрес не наш: на наших '
+      'IP проба не отличит «нет интернета» от «не отвечаем мы»', () {
+    final host = ReachProbe.external.host;
+    for (final ours in ['liza.ru', 'laba.pro', 'prodamus']) {
+      expect(host, isNot(contains(ours)));
+    }
+  });
+
   test('кэш 60 с и одна проба за раз', () async {
     var now = 0;
     ReachProbe.clock = () => now;

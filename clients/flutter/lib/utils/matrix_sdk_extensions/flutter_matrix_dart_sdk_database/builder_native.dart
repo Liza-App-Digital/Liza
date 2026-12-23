@@ -146,6 +146,10 @@ Future<MatrixSdkDatabase> _constructDatabase(
     rethrow;
   }
 
+  if (allowQuarantine && cipher != null) {
+    await quarantineOrphanedDatabase(path, onEvent: _onDbStorageEvent);
+  }
+
   Directory? fileStorageLocation;
   try {
     final tmp = await getTemporaryDirectory();

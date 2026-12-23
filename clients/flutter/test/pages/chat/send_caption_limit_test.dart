@@ -338,14 +338,15 @@ void main() {
     },
   );
 
-  test('AC:RL-send-caption-limit/8 — _reopen переносит подпись и колбэк', () {
+  test('AC:RL-send-caption-limit/8 — добор файлов на месте сохраняет подпись и колбэк', () {
     final code = File(
       'lib/pages/chat/send_file_dialog.dart',
     ).readAsStringSync();
-    final start = code.indexOf('Future<void> _reopen(');
-    final reopen = code.substring(start, code.indexOf('/// Плитка «+»', start));
-    expect(reopen, contains('initialCaption: caption'));
-    expect(reopen, contains('onUnsentText: widget.onUnsentText'));
+    final start = code.indexOf('Future<void> appendFiles(');
+    final appendBody = code.substring(start, code.indexOf('Future<void> _addMore(', start));
+    expect(appendBody, contains('setState('));
+    expect(appendBody, isNot(contains('Navigator.of(')));
+    expect(code, contains('onUnsentText: widget.onUnsentText'));
   });
 
   group(

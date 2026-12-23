@@ -6,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/connect_guard_client.dart';
+
 /// NSURLSession-транспорт для iOS/macOS; null на прочих платформах и при
 /// сбое создания (тогда вызывающий берёт Dart-стек).
 http.Client? createNativeHttpTransport() {
@@ -20,9 +22,23 @@ http.Client? createNativeHttpTransport() {
       // Простой без единого байта. Long-poll sync держит ответ до 30 с, SDK
       // сам бросает ожидание через 40 с — 60 с не мешают ему и убивают
       // повисшее соединение, которое Dart-стек держал бы до TCP-таймаута ОС.
+      // Установку соединения ограничивает [ConnectGuardClient].
       ..timeoutIntervalForRequest = const Duration(seconds: 60);
+    // Протокол согласован — соединение (TCP + TLS) было. Метрики приходят до
+    // ошибки запроса, в том числе при отмене.
+    final connected = Expando<bool>();
     return GracefulCloseClient(
-      CupertinoClient.fromSessionConfiguration(config),
+      ConnectGuardClient(
+        CupertinoClient.fromSessionConfiguration(
+          config,
+          onMetrics: (request, task, metrics) => connected[request] =
+              task.countOfBytesSent > 0 ||
+              metrics.transactionMetrics.any(
+                (t) => t.networkProtocolName != null,
+              ),
+        ),
+        connected: (request) => connected[request],
+      ),
     );
   } catch (e, s) {
     Logs().e('[http-stack] NSURLSession недоступен', e, s);

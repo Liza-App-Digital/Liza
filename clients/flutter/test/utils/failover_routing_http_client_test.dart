@@ -4,10 +4,12 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:matrix/matrix.dart' show Logs;
 
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/http_stack.dart';
+import 'package:liza/utils/net_error_class.dart';
 
 /// ledger:RL-host-failover-connect-only
 ///
@@ -325,6 +327,43 @@ void main() {
     );
     expect(fake.hosts, [_primary]);
   });
+
+  test('AC:RL-sync-stall-native-stack/15 — немое соединение (лимит 15 с) после '
+      'чтения тела → запасной получает тело целиком', () async {
+    final received = <String>[];
+    final fake = _Fake((request, body) async {
+      if (request.url.host == _primary) {
+        await body.toList();
+        throw ConnectTimeoutException(const Duration(seconds: 15), request.url);
+      }
+      received.add(await utf8.decodeStream(body));
+      return _ok();
+    });
+    final client = FailoverRoutingHttpClient(fake, enabled: true);
+    await client.send(_put('aabb'));
+    expect(fake.hosts, [_primary, _alias]);
+    expect(received, ['aabb']);
+  });
+
+  for (final startOnAlias in [false, true]) {
+    test('AC:RL-host-failover-connect-only/13 — не соединяются оба адреса '
+        '(старт на ${startOnAlias ? 'запасном' : 'основном'}) → место '
+        'запросов не меняем и «снова доступен» не пишем', () async {
+      if (startOnAlias) FailoverState.stick(_primary);
+      Logs().outputEvents.clear();
+      final fake = _Fake(
+        (_, _) async => throw const SocketException('timed out'),
+      );
+      final client = FailoverRoutingHttpClient(fake, enabled: true);
+      for (var i = 0; i < 3; i++) {
+        await expectLater(client.send(_put()), throwsA(isA<SocketException>()));
+      }
+      expect(FailoverState.onAlias(_primary), startOnAlias);
+      final log = Logs().outputEvents.map((e) => e.title).toList();
+      expect(log.where((l) => l.contains('снова доступен')), isEmpty);
+      expect(log.where((l) => l.contains('оба адреса')), hasLength(1));
+    });
+  }
 
   test('isConnectFailure: отмена/ответ сервера — не отказ соединения', () {
     expect(

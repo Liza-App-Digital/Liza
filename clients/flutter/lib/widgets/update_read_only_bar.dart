@@ -58,6 +58,7 @@ bool blockedByUpdateReadOnly(BuildContext context) {
     SnackBar(
       key: const Key('update_read_only_snackbar'),
       content: Text(l10n.updateReadOnlyAction),
+      persist: false,
       action: SnackBarAction(
         label: l10n.updateNow,
         onPressed: () =>

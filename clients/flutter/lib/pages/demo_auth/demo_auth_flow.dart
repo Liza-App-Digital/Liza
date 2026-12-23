@@ -101,6 +101,22 @@ class DemoAuthFlow extends StatefulWidget {
   /// работает). В приложении null: шаг берёт системный источник сам.
   final SmsCodeSource? smsCodeSource;
 
+  /// Последний номер, с которым открывали `/auth/phone`: если пользователь
+  /// нажал браузерную кнопку «Назад» (где `go_router` не восстанавливает
+  /// `extra`), маршрут `/home` заберёт номер отсюда и не сбросит поле.
+  static String? _lastEnteredPhone;
+
+  static LoginEntrySeed? takeLastEnteredSeed() {
+    final saved = _lastEnteredPhone;
+    _lastEnteredPhone = null;
+    if (saved == null || saved.isEmpty) return null;
+    return LoginEntrySeed(phone: saved);
+  }
+
+  static void clearLastEnteredPhone() {
+    _lastEnteredPhone = null;
+  }
+
   @override
   State<DemoAuthFlow> createState() => DemoAuthFlowController();
 }
@@ -113,6 +129,22 @@ const addAccountPath = '/rooms/settings/addaccount';
 /// пустой номер после перезагрузки web).
 String demoAuthExitPath({required bool addMultiAccount}) =>
     addMultiAccount ? addAccountPath : '/home';
+
+/// Начальные данные экрана ввода телефона при возврате со шага кода:
+/// сохранённый номер и, при отказе провайдера по номеру (`invalid_phone`),
+/// текст ошибки под полем ввода.
+class LoginEntrySeed {
+  const LoginEntrySeed({this.phone, this.phoneError});
+
+  final String? phone;
+  final String? phoneError;
+
+  static LoginEntrySeed? fromExtra(Object? extra) => switch (extra) {
+    final LoginEntrySeed seed => seed,
+    final String phone => LoginEntrySeed(phone: phone),
+    _ => null,
+  };
+}
 
 class DemoAuthFlowController extends State<DemoAuthFlow> {
   late final DemoAuthService _service;
@@ -168,6 +200,11 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   String? email;
   bool deliveryFailed = false;
   bool isExistingUser = false;
+
+  /// Код на текущем тикете уже подтверждён сервером (`/phone/verify` или
+  /// `/email/verify` прошёл). Если после этого упал `/complete` (сеть,
+  /// Synapse), экран предлагает повторить завершение без повторного кода.
+  bool codeVerified = false;
   List<DemoAuthAccount> accounts = const [];
 
   /// Сколько секунд до разрешённого повтора — по данным СЕРВЕРА. `null`,
@@ -224,6 +261,9 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     super.initState();
     _service = widget.service ?? DemoAuthService();
     phone = widget.phone;
+    if (phone.isNotEmpty) {
+      DemoAuthFlow._lastEnteredPhone = phone;
+    }
     // Канал (СМС/почта/пароль) назовёт сервер — до ответа считаем телефоном.
     LoginAttempt.begin('phone_otp');
     // Первый экран (HomeserverPicker) только собирает номер — код
@@ -231,8 +271,22 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _startPhone());
   }
 
+  @override
+  void dispose() {
+    // Инвалидируем эпоху, чтобы запоздалые ответы прерванных запросов
+    // гарантированно игнорировались после размонтирования экрана.
+    _requests.begin();
+    super.dispose();
+  }
+
   String get _exitPath =>
       demoAuthExitPath(addMultiAccount: widget.addMultiAccount);
+
+  /// Повторная попытка первого запроса `/phone/start` с экрана ошибки старта.
+  Future<void> retryStart() {
+    if (isLoading) return Future<void>.value();
+    return _startPhone();
+  }
 
   Future<void> _startPhone() async {
     final request = _requests.begin();
@@ -246,6 +300,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     }
     setState(() {
       isLoading = true;
+      codeVerified = false;
       error = null;
       errorCode = null;
     });
@@ -279,6 +334,10 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// [channel] задаётся кнопкой «Другой способ» — сервер иначе выбирает
   /// канал сам и повтор пришёл бы тем же путём, что и не сработал.
   Future<void> resendSms({String? channel}) async {
+    // Защита от двойного клика «Отправить ещё раз» в конце таймера: пока
+    // повтор уже в полёте, второй такой же вызов игнорируем. Переключение
+    // канала (channel != null) имеет право вытеснить зависший запрос.
+    if (channel == null && isLoading) return;
     final request = _requests.begin();
     LoginAttempt.ensure(_journeyMethod);
     setState(() {
@@ -303,6 +362,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
         deliveryDetail = result.deliveryDetail;
         deliveryDetailCode = result.deliveryDetailCode;
         _setResendAvailableIn(result.resendAvailableIn);
+        codeVerified = false;
         isLoading = false;
       });
       LoginAttempt.refineMethod(_journeyMethod);
@@ -353,6 +413,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
                 (result.maskedEmail?.isNotEmpty ?? false)) &&
             (result.phoneVerified ?? true);
         deliveryFailed = false;
+        codeVerified = true;
         error = null;
         errorCode = null;
       });
@@ -381,9 +442,10 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     try {
       await _service.verifyEmail(ticket: _ticket!, code: code);
       if (!mounted || !_requests.isCurrent(request)) return;
+      setState(() => codeVerified = true);
       await _finish(request: request);
     } on DemoAuthException catch (err) {
-      _fail(err, request: request);
+      _fail(err, request: request, rejectCode: true);
     } catch (err, s) {
       _failUnexpected(err, s, request: request);
     }
@@ -396,6 +458,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   /// делала кнопку повтора мёртвой — поле `email` здесь никогда не
   /// присваивалось (экрана ввода почты во флоу больше нет).
   Future<void> resendEmailCode() async {
+    if (isLoading) return;
     final request = _requests.begin();
     setState(() {
       isLoading = true;
@@ -410,6 +473,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
       if (!mounted || !_requests.isCurrent(request)) return;
       setState(() {
         _setResendAvailableIn(result.resendAvailableIn);
+        codeVerified = false;
         isLoading = false;
       });
     } on DemoAuthException catch (err) {
@@ -419,8 +483,23 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     }
   }
 
+  /// Повтор завершения входа после сбоя `/complete` (сеть/Synapse), когда
+  /// код уже подтверждён и повторно вводить его не нужно.
+  Future<void> retryComplete() async {
+    if (isLoading || !codeVerified || _ticket == null) return;
+    final request = _requests.begin();
+    LoginAttempt.ensure(_journeyMethod);
+    setState(() {
+      isLoading = true;
+      error = null;
+      errorCode = null;
+    });
+    await _finish(request: request);
+  }
+
   /// Пользователь выбрал инстанс из списка.
   Future<void> selectServer(String serverName) async {
+    if (isLoading) return;
     final request = _requests.begin();
     LoginAttempt.ensure(_journeyMethod);
     setState(() {
@@ -452,6 +531,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
       if (!mounted || !_requests.isCurrent(request)) return;
       final onAuthenticated = widget.onAuthenticated;
       if (onAuthenticated != null) {
+        DemoAuthFlow.clearLastEnteredPhone();
         await onAuthenticated(tokens);
         return;
       }
@@ -467,6 +547,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
         initialDeviceDisplayName: PlatformInfos.clientName,
       );
       if (!mounted || !_requests.isCurrent(request)) return;
+      DemoAuthFlow.clearLastEnteredPhone();
       // Второй аккаунт: свой go('/rooms') обогнал бы свёртку стека в
       // handleLoginStateChange (она срабатывает, только пока путь содержит
       // /settings/addaccount) — developer терял бы /backup.
@@ -479,21 +560,30 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     }
   }
 
+  void _leaveFlow({bool preservePhone = true, String? phoneError}) {
+    DemoAuthFlow.clearLastEnteredPhone();
+    final savedPhone = preservePhone && phone.isNotEmpty ? phone : null;
+    final seed = savedPhone != null || phoneError != null
+        ? LoginEntrySeed(phone: savedPhone, phoneError: phoneError)
+        : null;
+    if (widget.addMultiAccount && context.canPop()) {
+      context.pop(seed);
+      return;
+    }
+    context.go(_exitPath, extra: seed);
+  }
+
   void back() {
+    // Прерываем активный сетевой шаг: запоздалый ответ по прежнему номеру
+    // не имеет права менять экран или записывать чужой исход.
+    _requests.begin();
     LoginAttempt.canceled();
     switch (step) {
       case DemoAuthStep.starting:
-        context.go(_exitPath);
-        return;
       case DemoAuthStep.sms:
-        context.go(_exitPath);
-        return;
       case DemoAuthStep.emailCode:
-        // Шага почты больше нет — возвращаться некуда.
-        context.go(_exitPath);
-        return;
       case DemoAuthStep.selectServer:
-        context.go(_exitPath);
+        _leaveFlow();
         return;
     }
   }
@@ -507,8 +597,18 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     LoginAttempt.failed(errorKind: err.code);
     if (err.code == 'ticket_expired') {
       // Экрана повторного ввода телефона в этом флоу больше нет —
-      // сессия истекла, начинать заново можно только с первого экрана.
-      context.go(_exitPath);
+      // сессия истекла, возвращаем на первый экран с понятным текстом.
+      _requests.begin();
+      _leaveFlow(phoneError: _messageFor(err.code));
+      return;
+    }
+    if (step == DemoAuthStep.starting &&
+        err.code == 'invalid_phone' &&
+        GoRouter.maybeOf(context) != null) {
+      // Отказ по самому номеру на старте: возвращаем сразу на первый экран
+      // с сохранённым номером и текстом ошибки под полем, без лишнего экрана.
+      _requests.begin();
+      _leaveFlow(phoneError: _messageFor(err.code));
       return;
     }
     setState(() {

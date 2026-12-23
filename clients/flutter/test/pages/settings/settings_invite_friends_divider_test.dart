@@ -40,12 +40,12 @@ void main() {
         'lib/pages/chat_list/client_chooser_button.dart',
       ).readAsStringSync();
       final parts = src.split('PopupMenuDivider()');
-      expect(parts, hasLength(3));
+      expect(parts, hasLength(5));
       expect(parts.first, contains('value: SettingsAction.settings'));
       for (final key in ['invite', 'contacts', 'archive', 'support']) {
         expect(parts[1], contains('value: SettingsAction.$key'));
       }
-      expect(parts.last, contains('value: SettingsAction.apps'));
+      expect(parts[2], contains('value: SettingsAction.apps'));
       expect(parts.last, contains('value: SettingsAction.addAccount'));
     },
   );

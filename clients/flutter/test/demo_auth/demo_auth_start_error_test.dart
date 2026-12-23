@@ -49,6 +49,72 @@ void main() {
     );
 
     testWidgets(
+      'на ошибке старта заголовок честный, причина выше кнопок, поддержка одна',
+      (tester) async {
+        var backTaps = 0;
+        var retryTaps = 0;
+        await tester.pumpWidget(
+          wrap(
+            DemoAuthStartingStep(
+              error: 'Не удалось отправить СМС. Попробуйте позже.',
+              errorCode: 'otp_send_failed',
+              onChangeNumber: () => backTaps++,
+              onRetry: () => retryTaps++,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(find.text('Не удалось отправить код'), findsOneWidget);
+        expect(find.text('Отправляем код'), findsNothing);
+        expect(
+          find.text('Не удалось отправить СМС. Попробуйте позже.'),
+          findsOneWidget,
+        );
+        expect(find.text('Повторить'), findsOneWidget);
+        expect(find.text('Изменить номер'), findsOneWidget);
+        // Одна кнопка поддержки внизу, без дубля под ошибкой.
+        expect(find.text('Написать в поддержку'), findsOneWidget);
+
+        // Причина ошибки визуально стоит выше кнопок действий.
+        final reasonRect = tester.getRect(
+          find.text('Не удалось отправить СМС. Попробуйте позже.'),
+        );
+        final retryRect = tester.getRect(find.text('Повторить'));
+        final changeRect = tester.getRect(find.text('Изменить номер'));
+        expect(reasonRect.bottom, lessThan(retryRect.top));
+        expect(retryRect.bottom, lessThan(changeRect.top));
+
+        await tester.tap(find.text('Повторить'));
+        expect(retryTaps, 1);
+        await tester.tap(find.text('Изменить номер'));
+        expect(backTaps, 1);
+      },
+    );
+
+    testWidgets(
+      'при часовом лимите кнопка «Повторить» скрыта, остаётся «Изменить номер»',
+      (tester) async {
+        await tester.pumpWidget(
+          wrap(
+            DemoAuthStartingStep(
+              error: 'Слишком много запросов. Попробуйте позже.',
+              errorCode: 'otp_request_limit_per_hour',
+              onChangeNumber: () {},
+              onRetry: () {},
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(find.text('Не удалось отправить код'), findsOneWidget);
+        expect(find.text('Повторить'), findsNothing);
+        expect(find.text('Изменить номер'), findsOneWidget);
+        expect(find.text('Написать в поддержку'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
       'AC-7: экран ожидания с ошибкой не утверждает, что СМС отправлена',
       (tester) async {
         await tester.pumpWidget(

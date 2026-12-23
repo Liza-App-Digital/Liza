@@ -51,11 +51,6 @@ class TranscriptionException implements Exception {
   String toString() => 'TranscriptionException($kind): $message';
 }
 
-/// Пара ключей задачи на сервере transcribe: кэш и задача — по
-/// (event_id, room_id, sha256). У голосового это его событие, у диктовки —
-/// синтетические ключи ([TranscriptionService.transcribeRecording]).
-typedef TranscribeTarget = ({String eventId, String roomId});
-
 class TranscriptionService {
   final Client client;
   final Map<String, String> _cache = {};
@@ -87,10 +82,6 @@ class TranscriptionService {
   /// Подмена сетевой части в тестах (скачивание + POST в transcribe).
   @visibleForTesting
   Future<String> Function(Event event)? debugFetch;
-
-  /// Подмена POST + опроса диктовки в тестах ([transcribeRecording]).
-  @visibleForTesting
-  Future<String> Function(Uint8List bytes, String fileName)? debugRecording;
 
   TranscriptionService(
     this.client, {
@@ -225,30 +216,20 @@ class TranscriptionService {
     _pending[cacheKey] = future;
     try {
       final text = await future;
-      _finishJourney(attempt, trace, _eventFields(event), text: text);
+      _finishJourney(attempt, event, trace, text: text);
       return text;
     } catch (e) {
-      _finishJourney(attempt, trace, _eventFields(event), error: e);
+      _finishJourney(attempt, event, trace, error: e);
       rethrow;
     } finally {
       _pending.remove(cacheKey);
     }
   }
 
-  static Map<String, Object> _eventFields(Event event) {
-    final audioMs = event.content
-        .tryGetMap<String, Object?>('info')
-        ?.tryGet<int>('duration');
-    return {
-      ...MediaQoe.tags(roomId: event.room.id, eventId: event.eventId),
-      if (audioMs != null && audioMs >= 0) 'audio_ms': audioMs,
-    };
-  }
-
   void _finishJourney(
     JourneyAttempt attempt,
-    TranscribeTrace trace,
-    Map<String, Object> extra, {
+    Event event,
+    TranscribeTrace trace, {
     String? text,
     Object? error,
   }) {
@@ -257,11 +238,15 @@ class TranscriptionService {
         text: text,
         error: error,
       );
+      final audioMs = event.content
+          .tryGetMap<String, Object?>('info')
+          ?.tryGet<int>('duration');
       final all = <String, Object>{
         ...fields,
-        ...extra,
+        ...MediaQoe.tags(roomId: event.room.id, eventId: event.eventId),
         ...trace.fields(error),
         'latency_ms': attempt.elapsedMs,
+        if (audioMs != null && audioMs >= 0) 'audio_ms': audioMs,
       };
       final homeserver = client.homeserver;
       final errClass = all['err_class'];
@@ -362,71 +347,18 @@ class TranscriptionService {
     // Стадия 2: отправить на сервер и дождаться итога
     attempt.stage('http');
     trace.phase = 'upload';
-    return _upload(
-      (eventId: event.eventId, roomId: event.room.id),
-      matrixFile,
-      cacheKey,
-      attempt,
-      trace,
-    );
-  }
-
-  /// Стадии 2–3 — общие для голосового и диктовки: POST, опрос, разбор.
-  Future<String> _upload(
-    TranscribeTarget target,
-    MatrixFile file,
-    String cacheKey,
-    JourneyAttempt attempt,
-    TranscribeTrace trace,
-  ) async {
     final post = Stopwatch()..start();
-    var response = await _post(target, file, trace);
+    var response = await _post(event, matrixFile, trace);
     trace.postMs = post.elapsedMilliseconds;
     trace.isAsync = response.statusCode == 202;
     if (response.statusCode == 202) {
       attempt.stage('poll');
       trace.phase = 'poll';
       trace.noteAccepted(response);
-      response = await _awaitJob(response, target, file, trace);
+      response = await _awaitJob(response, event, matrixFile, trace);
     }
     trace.phase = 'server_job';
     return _textFrom(response, cacheKey);
-  }
-
-  /// Диктовка на экране «Новый запрос» (LABA-3257): запись ещё не событие
-  /// Matrix, расшифровываем сами байты. Ключи задачи синтетические и
-  /// уникальные на попытку: повтор POST внутри попытки присоединится к той же
-  /// задаче, а чужую расшифровку из кэша сервера взять нельзя. Лимит сервера
-  /// (10/мин на человека) общий с расшифровкой голосовых — 429 приходит как
-  /// [TranscriptionErrorKind.serviceBusy]. В «Эталон» идёт обычная попытка
-  /// `transcribe` без тегов события (их нет; схема закрытая, поля «источник»
-  /// в ней нет).
-  Future<String> transcribeRecording(Uint8List bytes, String fileName) async {
-    final attempt = Journey.start('transcribe', stage: 'http');
-    final trace = TranscribeTrace()
-      ..phase = 'upload'
-      ..fileBytes = bytes.length;
-    try {
-      final fake = debugRecording;
-      final text = fake != null
-          ? await fake(bytes, fileName)
-          : await _upload(
-              (
-                eventId: 'dictation:${client.generateUniqueTransactionId()}',
-                roomId: 'dictation',
-              ),
-              MatrixFile(bytes: bytes, name: fileName),
-              // Кэш клиента — по событиям; разовую диктовку не держим.
-              '',
-              attempt,
-              trace,
-            );
-      _finishJourney(attempt, trace, const {}, text: text);
-      return text;
-    } catch (e) {
-      _finishJourney(attempt, trace, const {}, error: e);
-      rethrow;
-    }
   }
 
   Uri _endpoint(String path) =>
@@ -441,7 +373,7 @@ class TranscriptionService {
   /// один раз. Сервер идемпотентен (`create_or_join_job` по event+room+sha256):
   /// повтор присоединится к той же задаче или вернёт кэш.
   Future<http.Response> _post(
-    TranscribeTarget target,
+    Event event,
     MatrixFile file,
     TranscribeTrace trace,
   ) {
@@ -451,8 +383,8 @@ class TranscriptionService {
         final request = http.MultipartRequest('POST', uri)
           ..headers.addAll(_authHeaders())
           ..headers['Prefer'] = 'respond-async'
-          ..fields['event_id'] = target.eventId
-          ..fields['room_id'] = target.roomId
+          ..fields['event_id'] = event.eventId
+          ..fields['room_id'] = event.room.id
           ..files.add(
             http.MultipartFile.fromBytes(
               'file',
@@ -476,7 +408,7 @@ class TranscriptionService {
   /// чтобы синхронный путь и опрос разбирал ОДИН [_textFrom].
   Future<http.Response> _awaitJob(
     http.Response accepted,
-    TranscribeTarget target,
+    Event event,
     MatrixFile file,
     TranscribeTrace trace,
   ) async {
@@ -536,7 +468,7 @@ class TranscriptionService {
         reposted = true;
         trace.reposts++;
         trace.phase = 'upload';
-        final again = await _post(target, file, trace);
+        final again = await _post(event, file, trace);
         // 429/503/200 — итог: при 429 повтор лишь сжёг бы лимит 10/мин.
         if (again.statusCode != 202) return again;
         trace.phase = 'poll';
@@ -725,7 +657,7 @@ class TranscriptionService {
         );
       }
       final text = body['text'] as String;
-      if (cacheKey.isNotEmpty) _addToCache(cacheKey, text);
+      _addToCache(cacheKey, text);
       return text;
     } on TranscriptionException {
       rethrow;

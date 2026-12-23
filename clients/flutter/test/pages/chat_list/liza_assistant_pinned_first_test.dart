@@ -350,7 +350,7 @@ void main() {
       // guard.render:real-widget
       // -----------------------------------------------------------------------
       testWidgets(
-        'AC-4: ShareScaffoldDialog — живой Лиза-DM идёт первым CheckboxListTile',
+        'AC-4: ShareScaffoldDialog — живой Лиза-DM идёт первым ListTile',
         (tester) async {
           // Прокачка внутри runAsync: Avatar/MxcImage заводят реальные retry-таймеры,
           // которые к концу теста висят и роняют fake-планировщик на !timersPending
@@ -386,12 +386,13 @@ void main() {
             await tester.pump();
           });
 
-          // ShareScaffoldDialog рендерит CheckboxListTile на комнату; subtitle DM
-          // = directChatMatrixID. Первый @-subtitle — mxid первой комнаты списка.
+          // ShareScaffoldDialog рендерит ListTile на комнату; при коллизии
+          // localpart DM-subtitle = полный directChatMatrixID. Первый @-subtitle
+          // — mxid первой комнаты списка.
           final subtitles = tester
               .widgetList<Text>(
                 find.descendant(
-                  of: find.byType(CheckboxListTile),
+                  of: find.byType(ListTile),
                   matching: find.byWidgetPredicate(
                     (w) => w is Text && (w.data?.startsWith('@') ?? false),
                   ),

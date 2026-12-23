@@ -8,6 +8,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/new_private_chat/new_private_chat.dart';
+import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -191,6 +192,9 @@ class NewPrivateChatView extends StatelessWidget {
                                     AppConfig.borderRadius,
                                   ),
                                   onTap: () async {
+                                    if (!ensureCanInviteToLiza(context)) {
+                                      return;
+                                    }
                                     final client = Matrix.of(context).client;
                                     final result =
                                         await showFutureLoadingDialog(

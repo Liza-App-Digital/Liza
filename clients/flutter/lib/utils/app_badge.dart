@@ -9,6 +9,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/push_contract_session.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/personal_archive.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/unseen_messages.dart';
 
@@ -180,7 +181,7 @@ abstract final class AppBadge {
     for (final room in client.rooms) {
       if (room.membership != Membership.join) continue;
       if (room.notificationCount <= 0) continue;
-      if (room.isHiddenChat) {
+      if (room.isHiddenChat || isPersonallyArchived(room)) {
         hidden++;
       } else if (room.isSpace) {
         space++;
@@ -245,7 +246,12 @@ abstract final class AppBadge {
     return snapshotFrom(
       client.rooms.map((room) {
         final counted = room.countsTowardAppBadge;
-        final visible = counted || room.visibleInChatList;
+        // Заглушённый архивный чат пуш в список не вернёт — число не меняется.
+        // С включёнными уведомлениями вернёт, поэтому NSE прибавляет единицу.
+        final mutedArchive =
+            isPersonallyArchived(room) &&
+            room.pushRuleState != PushRuleState.notify;
+        final visible = counted || (room.visibleInChatList && !mutedArchive);
         final last = room.lastEvent?.eventId;
         return BadgeRoomFacts(
           id: room.id,

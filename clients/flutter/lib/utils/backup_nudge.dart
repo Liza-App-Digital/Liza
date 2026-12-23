@@ -35,6 +35,7 @@ abstract final class BackupNudge {
         SnackBar(
           content: Text(l10n.backupNudgeBody),
           duration: const Duration(seconds: 12),
+          persist: false,
           action: SnackBarAction(
             label: l10n.backupNudgeAction,
             onPressed: () => router.push('/backup'),

@@ -12,6 +12,9 @@ enum DbStorageEvent {
   quarantineOpen('quarantine-open'),
   quarantineEncrypt('quarantine-encrypt'),
   quarantineNoKeystore('quarantine-nokeystore'),
+
+  /// Пароль БД пересоздан: база со старым паролем не откроется никогда.
+  quarantineRekeyed('quarantine-rekeyed'),
   cipherUnavailable('cipher-unavailable'),
 
   /// «file is not a database»: формат SQLCipher не прочитан — файл не трогаем.
@@ -161,6 +164,58 @@ Future<void> resetNotADatabaseStreak(String dbPath) async {
   } catch (e) {
     Logs().w('DB not-a-database streak: reset failed', e);
   }
+}
+
+String _orphanedPath(String dbPath) => '${schemaMarkerPath(dbPath)}-orphaned';
+
+/// Заголовок открытой (незашифрованной) базы SQLite.
+const String _plainSqliteHeader = 'SQLite format 3\u0000';
+
+/// Пароль БД пересоздан и уже записан: пометить зашифрованные базы каталога
+/// как нечитаемые. Без пометки они выглядят как «несовместимый формат», и
+/// человек [maxNotADatabaseStreak] запусков подряд видел бы экран сбоя.
+/// Открытую базу не метим — пароль ей не нужен. Никогда не бросает.
+Future<void> markDatabasesOrphaned(String dir) async {
+  try {
+    await for (final entity in Directory(dir).list(followLinks: false)) {
+      if (entity is! File || !entity.path.endsWith('.sqlite')) continue;
+      try {
+        if (await entity.length() == 0) continue;
+        final head = await entity
+            .openRead(0, _plainSqliteHeader.length)
+            .expand((chunk) => chunk)
+            .toList();
+        if (String.fromCharCodes(head) == _plainSqliteHeader) continue;
+        await File(_orphanedPath(entity.path)).writeAsString('1', flush: true);
+      } catch (e) {
+        Logs().w('DB orphaned marker: write failed', e);
+      }
+    }
+  } catch (e) {
+    Logs().w('DB orphaned marker: listing failed', e);
+  }
+}
+
+/// Помеченную базу — в карантин до открытия. Зовёт только основной изолят.
+/// Бросает [DatabasePathNotFreedException], если путь не освободился: пометка
+/// остаётся до следующего запуска.
+Future<void> quarantineOrphanedDatabase(
+  String dbPath, {
+  void Function(DbStorageEvent event)? onEvent,
+}) async {
+  final marker = File(_orphanedPath(dbPath));
+  if (!await marker.exists()) return;
+  if (await File(dbPath).exists()) {
+    onEvent?.call(DbStorageEvent.quarantineRekeyed);
+    if (!await quarantineDatabaseFiles(dbPath, onEvent: onEvent)) {
+      throw DatabasePathNotFreedException('password regenerated');
+    }
+  }
+  // Копии до миграции зашифрованы тем же потерянным паролем: возвращённая на
+  // место, такая копия снова дала бы экран сбоя.
+  await deleteSchemaBackups(dbPath);
+  await resetNotADatabaseStreak(dbPath);
+  await marker.delete();
 }
 
 typedef RenameFile = Future<void> Function(String from, String to);

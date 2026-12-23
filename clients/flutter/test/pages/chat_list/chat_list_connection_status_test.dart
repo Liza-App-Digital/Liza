@@ -1,4 +1,5 @@
 // ledger:RL-chat-list-connecting
+// ledger:RL-sync-stall-native-stack
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -103,6 +104,11 @@ void main() {
         );
         expect(find.byType(CircularProgressIndicator), findsOneWidget);
         expect(find.byIcon(Icons.add_outlined), findsOneWidget);
+        // AC:RL-sync-stall-native-stack/8 — сколько бы связь ни стояла,
+        // советов вроде «попробуйте Wi‑Fi» в шапке нет.
+        await tester.pump(const Duration(minutes: 3));
+        expect(label, findsOneWidget);
+        expect(find.textContaining('Wi'), findsNothing);
         final bounds = tester.getRect(label);
         expect(
           bounds.left,

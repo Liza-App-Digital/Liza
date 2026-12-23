@@ -61,7 +61,11 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/l10n/l10n_en.dart';
+import 'package:liza/l10n/l10n_ru.dart';
+import 'package:liza/pages/chat/recording_input_row.dart';
 import 'package:liza/pages/chat_list/new_request_empty_page.dart';
+import 'package:liza/utils/voice_recording_guard.dart';
+import 'package:liza/utils/liza_new_request.dart';
 import 'package:liza/utils/new_request_texts.dart';
 import 'package:liza/utils/new_request_transition.dart';
 import 'package:liza/utils/transcription_service.dart';
@@ -115,7 +119,6 @@ void main() {
     NewRequestEmptyPage.debugCanRecord = null;
     NewRequestEmptyPage.debugCreateRecorder = null;
     NewRequestEmptyPage.debugProbeFile = null;
-    NewRequestEmptyPage.minHold = const Duration(milliseconds: 400);
     UpdatePolicyController.current.value = UpdatePolicy.none;
     NewRequestTransition.reset();
     NewRequestTexts.instance.current = null;
@@ -1510,21 +1513,19 @@ void main() {
   });
 
   // LABA-3257: голос на экране «Новый запрос» — диктовка в поле, не голосовое.
-  group('диктовка', () {
+  group('голос как в чатах', () {
     late File audio;
     late _FakeRecorder recorder;
 
     setUpAll(() {
       wakelockPlusPlatformInstance = _FakeWakelock();
       PathProviderPlatform.instance = _FakePathProvider();
-      audio = File('${Directory.systemTemp.path}/new-request-dictation.m4a')
+      audio = File('${Directory.systemTemp.path}/new-request-voice.m4a')
         ..writeAsBytesSync(List.filled(64, 7));
     });
 
     setUp(() {
       NewRequestEmptyPage.debugCanRecord = true;
-      // Удержание в тесте короткое: время меряется настоящим секундомером.
-      NewRequestEmptyPage.minHold = Duration.zero;
       recorder = _FakeRecorder(audio.path);
       NewRequestEmptyPage.debugCreateRecorder = () => recorder;
       NewRequestEmptyPage.debugProbeFile = (_) async => const VoiceFileInfo(
@@ -1536,10 +1537,9 @@ void main() {
 
     Finder mic() => find.byKey(const Key('new_request_mic'));
     Finder send() => find.byKey(const Key('new_request_send'));
-    Finder recordingRow() => find.byKey(const Key('new_request_recording'));
-    Finder lockedSend() => find.byKey(const Key('new_request_dictation_send'));
-    Finder lockedCancel() =>
-        find.byKey(const Key('new_request_dictation_cancel'));
+    Finder recordingRow() => find.byType(RecordingInputRow);
+    Finder rowButton(IconData icon) =>
+        find.descendant(of: recordingRow(), matching: find.byIcon(icon));
     String fieldText(WidgetTester tester) =>
         tester.widget<TextField>(find.byType(TextField)).controller!.text;
 
@@ -1553,24 +1553,17 @@ void main() {
       }
     }
 
-    /// Палец на микрофоне, запись идёт.
-    Future<TestGesture> hold(WidgetTester tester) async {
-      final gesture = await tester.startGesture(tester.getCenter(mic()));
-      await settleIo(tester);
-      expect(recordingRow(), findsOneWidget, reason: 'идёт запись');
-      return gesture;
-    }
-
-    /// Отпустил — запись расшифровывается и уходит запросом.
-    Future<void> release(WidgetTester tester, TestGesture gesture) async {
-      await gesture.up();
-      await settleIo(tester);
-    }
-
     Future<void> settleRequest(WidgetTester tester) async {
       for (var k = 0; k < 10; k++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
+    }
+
+    /// Нажал микрофон — идёт запись.
+    Future<void> startRecording(WidgetTester tester) async {
+      await tester.tap(mic());
+      await settleIo(tester);
+      expect(recordingRow(), findsOneWidget, reason: 'идёт запись');
     }
 
     testWidgets('AC-1: пустое поле — микрофон, набранный текст — стрелка', (
@@ -1610,261 +1603,277 @@ void main() {
     );
 
     testWidgets(
-      'AC-2/3: держу микрофон → отпустил → услышанное сразу ушло запросом, '
-      'без «стоп» и «отправить»',
+      'AC-2: одно нажатие на микрофон — та же панель записи, что в чатах: '
+      'корзина, пауза, таймер, стрелка; высота поля не прыгает',
       (tester) async {
         // AC:RL-new-request-voice-dictation/2
-        // AC:RL-new-request-voice-dictation/3
         final client = await pumpPanel(tester, displayName: 'Иван');
-        Uint8List? got;
-        client.transcription.debugRecording = (bytes, name) async {
-          got = bytes;
-          return '  составь план на неделю ';
-        };
-        final gesture = await hold(tester);
+        final composer = find.byKey(const Key('new_request_composer'));
+        final before = tester.getSize(composer).height;
+        await startRecording(tester);
+        expect(rowButton(Icons.delete_outlined), findsOneWidget);
+        expect(rowButton(Icons.pause_circle_outline_outlined), findsOneWidget);
+        expect(rowButton(Icons.send_outlined), findsOneWidget);
         expect(
-          find.text('‹ Влево — отмена · вверх — без рук'),
+          find.descendant(of: recordingRow(), matching: find.text('00:00')),
           findsOneWidget,
-          reason: 'пока держишь — подсказка жестов, как в Telegram',
         );
+        expect(mic(), findsNothing, reason: 'микрофон уступил место панели');
         expect(
           find.byKey(const Key('new_request_field')).hitTestable(),
           findsNothing,
           reason: 'на время записи поле скрыто панелью',
         );
-        expect(client.calls, 0);
-        await release(tester, gesture);
+        expect(tester.getSize(composer).height, before);
+        expect(client.calls, 0, reason: 'запись сама ничего не отправляет');
+
+        await tester.tap(rowButton(Icons.pause_circle_outline_outlined));
+        await tester.pump();
+        expect(
+          rowButton(Icons.play_circle_outline_outlined),
+          findsOneWidget,
+          reason: 'пауза — как в чате',
+        );
+        await tester.tap(rowButton(Icons.delete_outlined));
+        await settleIo(tester);
+      },
+    );
+
+    testWidgets(
+      'AC-3: стрелка — открылся чат запроса, первым сообщением голосовое '
+      '(не текст), маркер «вопрос уже в чате»',
+      (tester) async {
+        // AC:RL-new-request-voice-dictation/3
+        final client = await pumpPanel(tester, displayName: 'Иван');
+        await startRecording(tester);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
         await settleRequest(tester);
 
-        expect(got, audio.readAsBytesSync(), reason: 'ушёл файл записи');
-        expect(client.calls, 1, reason: 'одно действие — запрос создан');
-        expect(client.room?.sent, ['составь план на неделю']);
+        expect(client.calls, 1, reason: 'один чат запроса');
+        expect(client.marker?['first_message'], isTrue);
+        expect(client.marker?.containsKey('question'), isFalse);
+        final room = client.room!;
+        expect(room.sent, isEmpty, reason: 'текстом ничего не ушло');
+        expect(room.voices, hasLength(1));
+        final (file, content) = room.voices.single;
+        expect(file.bytes, audio.readAsBytesSync(), reason: 'ушёл файл записи');
+        expect(content.containsKey('org.matrix.msc3245.voice'), isTrue);
+        expect(
+          (content['org.matrix.msc1767.audio'] as Map)['duration'],
+          isNotNull,
+        );
         expect(recordingRow(), findsNothing);
         await tester.pump(const Duration(seconds: 1));
       },
     );
 
-    testWidgets(
-      'AC-2: высота поля во время записи не меняется (плашки не прыгают)',
-      (tester) async {
-        // AC:RL-new-request-voice-dictation/2
-        await pumpPanel(tester, displayName: 'Иван');
-        final composer = find.byKey(const Key('new_request_composer'));
-        final before = tester.getSize(composer).height;
-        final gesture = await hold(tester);
-        expect(tester.getSize(composer).height, before);
-        await gesture.moveBy(const Offset(-150, 0));
-        await gesture.up();
-        await settleIo(tester);
-      },
-    );
-
-    testWidgets('AC-4: увёл палец влево — запись отменена, ничего не ушло', (
+    testWidgets('AC-4: корзина — запись отменена, ничего не ушло', (
       tester,
     ) async {
       // AC:RL-new-request-voice-dictation/4
       final client = await pumpPanel(tester, displayName: 'Иван');
-      var asked = false;
-      client.transcription.debugRecording = (_, _) async {
-        asked = true;
-        return 'не должно появиться';
-      };
-      final gesture = await hold(tester);
-      await gesture.moveBy(const Offset(-60, 0));
-      await tester.pump();
-      expect(recordingRow(), findsOneWidget, reason: 'ещё не до порога');
-      await gesture.moveBy(const Offset(-60, 0));
+      await startRecording(tester);
+      await tester.tap(rowButton(Icons.delete_outlined));
       await settleIo(tester);
       expect(recordingRow(), findsNothing);
-      await gesture.up();
-      await settleIo(tester);
-      expect(asked, isFalse);
+      expect(mic(), findsOneWidget);
       expect(fieldText(tester), isEmpty);
-      expect(mic(), findsOneWidget);
       expect(client.calls, 0);
     });
 
     testWidgets(
-      'AC-10: вверх — запись без рук: отпустил, запись идёт; стрелка отправляет',
-      (tester) async {
-        // AC:RL-new-request-voice-dictation/10
-        final client = await pumpPanel(tester, displayName: 'Иван');
-        client.transcription.debugRecording = (_, _) async => 'найди врача';
-        final gesture = await hold(tester);
-        await gesture.moveBy(const Offset(0, -80));
-        await tester.pump();
-        await gesture.up();
-        await settleIo(tester);
-        expect(recordingRow(), findsOneWidget, reason: 'запись не прервалась');
-        expect(lockedSend(), findsOneWidget);
-        expect(lockedCancel(), findsOneWidget);
-        expect(client.calls, 0);
-
-        await tester.tap(lockedSend());
-        await settleIo(tester);
-        await settleRequest(tester);
-        expect(client.room?.sent, ['найди врача']);
-        await tester.pump(const Duration(seconds: 1));
-      },
-    );
-
-    testWidgets('AC-10: без рук — корзина отменяет запись', (tester) async {
-      // AC:RL-new-request-voice-dictation/10
-      final client = await pumpPanel(tester, displayName: 'Иван');
-      var asked = false;
-      client.transcription.debugRecording = (_, _) async {
-        asked = true;
-        return 'нет';
-      };
-      final gesture = await hold(tester);
-      await gesture.moveBy(const Offset(0, -80));
-      await gesture.up();
-      await settleIo(tester);
-      await tester.tap(lockedCancel());
-      await settleIo(tester);
-      expect(recordingRow(), findsNothing);
-      expect(mic(), findsOneWidget);
-      expect(asked, isFalse);
-      expect(client.calls, 0);
-    });
-
-    testWidgets(
-      'AC-11: короткий тап — подсказка «удерживайте», ничего не расшифровано',
-      (tester) async {
-        // AC:RL-new-request-voice-dictation/11
-        NewRequestEmptyPage.minHold = const Duration(hours: 1);
-        final client = await pumpPanel(tester, displayName: 'Иван');
-        var asked = false;
-        client.transcription.debugRecording = (_, _) async {
-          asked = true;
-          return 'нет';
-        };
-        await tester.tap(mic());
-        await settleIo(tester);
-        expect(
-          find.text(
-            'Удерживайте микрофон и говорите. Отпустите — запрос уйдёт Лизе.',
-          ),
-          findsOneWidget,
-        );
-        expect(recordingRow(), findsNothing);
-        expect(lockedSend(), findsNothing, reason: 'тап не включает без рук');
-        expect(mic(), findsOneWidget);
-        expect(asked, isFalse);
-        expect(client.calls, 0);
-      },
-    );
-
-    testWidgets(
-      'AC-12: клавиатура/диктор (onPressed без касания) — сразу без рук',
-      (tester) async {
-        // AC:RL-new-request-voice-dictation/12
-        final client = await pumpPanel(tester, displayName: 'Иван');
-        client.transcription.debugRecording = (_, _) async => 'купи хлеб';
-        tester.widget<IconButton>(mic()).onPressed!();
-        await settleIo(tester);
-        expect(recordingRow(), findsOneWidget);
-        expect(lockedSend(), findsOneWidget);
-        await tester.tap(lockedSend());
-        await settleIo(tester);
-        await settleRequest(tester);
-        expect(client.room?.sent, ['купи хлеб']);
-        await tester.pump(const Duration(seconds: 1));
-      },
-    );
-
-    for (final (name, error, snack) in [
-      (
-        'сервис занят',
-        const TranscriptionException(TranscriptionErrorKind.serviceBusy, '429'),
-        'Не удалось распознать текст: сервис занят',
-      ),
-      (
-        'речь не разобрана',
-        const TranscriptionException(TranscriptionErrorKind.emptyAudio, ''),
-        'Не получилось разобрать речь. Попробуйте ещё раз чуть громче.',
-      ),
-      (
-        'пустой текст',
-        null,
-        'Не получилось разобрать речь. Попробуйте ещё раз чуть громче.',
-      ),
-    ]) {
-      testWidgets(
-        'AC-5: $name — подсказка, поле пустое, микрофон снова доступен',
-        (tester) async {
-          // AC:RL-new-request-voice-dictation/5
-          final client = await pumpPanel(tester, displayName: 'Иван');
-          client.transcription.debugRecording = (_, _) async {
-            if (error != null) throw error;
-            return '   ';
-          };
-          await release(tester, await hold(tester));
-          expect(find.text(snack), findsOneWidget);
-          expect(fieldText(tester), isEmpty);
-          expect(tester.widget<IconButton>(mic()).onPressed, isNotNull);
-          expect(client.calls, 0);
-        },
-      );
-    }
-
-    testWidgets(
-      'AC-5: запрос не создался — услышанное осталось в поле, не потеряно',
+      'AC-5: чат не создался — ошибка, запись НЕ теряется: панель остаётся, '
+      'повторная стрелка отправляет тот же файл',
       (tester) async {
         // AC:RL-new-request-voice-dictation/5
         final client = await pumpPanel(tester, displayName: 'Иван');
         client.fail = true;
-        client.transcription.debugRecording = (_, _) async => 'закажи такси';
-        await release(tester, await hold(tester));
+        await startRecording(tester);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
         await settleRequest(tester);
         expect(find.text('Ой, что-то пошло не так…'), findsOneWidget);
-        expect(fieldText(tester), 'закажи такси');
-        expect(tester.widget<IconButton>(send()).onPressed, isNotNull);
-      },
-    );
+        expect(client.room, isNull);
+        expect(recordingRow(), findsOneWidget, reason: 'запись не стёрта');
+        expect(
+          VoiceRecordingGuard.notifier.value,
+          isNotNull,
+          reason: 'уход в другой чат спросит про запись',
+        );
 
-    testWidgets(
-      'AC-6: пока расшифровывается — спиннер, ни плашка, ни Enter не шлют '
-      'второй запрос',
-      (tester) async {
-        // AC:RL-new-request-voice-dictation/6
-        final client = await pumpPanel(tester, displayName: 'Иван');
-        final reply = Completer<String>();
-        client.transcription.debugRecording = (_, _) => reply.future;
-        await release(tester, await hold(tester));
-
-        final spinner = find.byKey(const Key('new_request_transcribing'));
-        expect(spinner, findsOneWidget);
-        expect(tester.widget<IconButton>(spinner).onPressed, isNull);
-        expect(mic(), findsNothing);
-        await tester.tap(find.byKey(const Key('new_request_preset_0')));
-        await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-        await tester.pump();
-        expect(client.calls, 0);
-
-        reply.complete('итог');
+        client.fail = false;
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
         await settleRequest(tester);
-        expect(client.calls, 1);
-        expect(client.room?.sent, ['итог']);
+        expect(client.room?.voices, hasLength(1));
+        expect(client.room!.voices.single.$1.bytes, audio.readAsBytesSync());
         await tester.pump(const Duration(seconds: 1));
       },
     );
 
-    testWidgets('AC-7: ответ пришёл после ухода с экрана — без исключений', (
+    testWidgets(
+      'AC-5: чат создан, но не пришёл в sync — повтор идёт в него же',
+      (tester) async {
+        // AC:RL-new-request-voice-dictation/5
+        final client = await pumpPanel(tester, displayName: 'Иван');
+        client.syncRoom = false;
+        await startRecording(tester);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
+        await tester.pump(lizaJoinTimeout + const Duration(seconds: 1));
+        await settleRequest(tester);
+        expect(client.room!.voices, isEmpty);
+        expect(recordingRow(), findsOneWidget);
+
+        client.rooms.add(client.room!);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
+        await settleRequest(tester);
+        expect(client.calls, 1, reason: 'второй чат не создаётся');
+        expect(client.room!.voices, hasLength(1));
+        await tester.pump(const Duration(seconds: 1));
+      },
+    );
+
+    testWidgets('AC-5: чат прошлой попытки удалён — повтор создаёт новый', (
       tester,
     ) async {
-      // AC:RL-new-request-voice-dictation/7
+      // AC:RL-new-request-voice-dictation/5
       final client = await pumpPanel(tester, displayName: 'Иван');
-      final reply = Completer<String>();
-      client.transcription.debugRecording = (_, _) => reply.future;
-      await release(tester, await hold(tester));
-      await tester.pumpWidget(const SizedBox());
-      reply.complete('поздно');
-      await tester.pump();
-      expect(tester.takeException(), isNull);
-      expect(client.calls, 0);
+      client.syncRoom = false;
+      await startRecording(tester);
+      await tester.tap(rowButton(Icons.send_outlined));
+      await settleIo(tester);
+      await tester.pump(lizaJoinTimeout + const Duration(seconds: 1));
+      await settleRequest(tester);
+
+      client.roomDeleted = true;
+      client.syncRoom = true;
+      await tester.tap(rowButton(Icons.send_outlined));
+      await settleIo(tester);
+      await settleRequest(tester);
+      expect(client.calls, 2);
+      expect(client.room!.voices, hasLength(1));
+      await tester.pump(const Duration(seconds: 1));
     });
+
+    testWidgets('узкий экран: «назад» после сбоя спрашивает про запись', (
+      tester,
+    ) async {
+      // ledger:RL-discard-recording-guard
+      // AC:RL-discard-recording-guard/4
+      final client = await pumpPanel(
+        tester,
+        displayName: 'Иван',
+        showBackButton: true,
+      );
+      client.fail = true;
+      await startRecording(tester);
+      // Короче 700 мс запись сбрасывается без диалога.
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(rowButton(Icons.send_outlined));
+      await settleIo(tester);
+      await settleRequest(tester);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text(L10nRu().discardRecordingTitle), findsOneWidget);
+      await tester.tap(find.text(L10nRu().no));
+      await tester.pumpAndSettle();
+      expect(recordingRow(), findsOneWidget, reason: 'запись на месте');
+      await tester.tap(rowButton(Icons.delete_outlined));
+      await settleIo(tester);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('корзина во время отправки не «удаляет» уходящее голосовое', (
+      tester,
+    ) async {
+      // AC:RL-discard-recording-guard/5
+      final client = await pumpPanel(tester, displayName: 'Иван');
+      final hold = client.hold();
+      client.fail = true;
+      await startRecording(tester);
+      await tester.tap(rowButton(Icons.send_outlined));
+      await settleIo(tester);
+      await tester.tap(rowButton(Icons.delete_outlined), warnIfMissed: false);
+      await settleIo(tester);
+      expect(recordingRow(), findsOneWidget);
+      hold.complete();
+      await settleRequest(tester);
+      // Отправка не удалась — запись на месте, корзина снова работает.
+      await tester.tap(rowButton(Icons.delete_outlined));
+      await settleIo(tester);
+      expect(recordingRow(), findsNothing);
+      expect(VoiceRecordingGuard.notifier.value, isNull);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('AC-12: во время записи плашка не создаёт второй запрос', (
+      tester,
+    ) async {
+      // AC:RL-new-request-voice-dictation/12
+      final client = await pumpPanel(tester, displayName: 'Иван');
+      await startRecording(tester);
+      await tester.tap(
+        find.byKey(const Key('new_request_preset_0')),
+        warnIfMissed: false,
+      );
+      await settleRequest(tester);
+      expect(client.calls, 0);
+      expect(recordingRow(), findsOneWidget);
+      await tester.tap(rowButton(Icons.delete_outlined));
+      await settleIo(tester);
+    });
+
+    testWidgets(
+      'AC-6: пока создаётся чат — ни плашка, ни Enter не шлют второй запрос',
+      (tester) async {
+        // AC:RL-new-request-voice-dictation/6
+        final client = await pumpPanel(tester, displayName: 'Иван');
+        final hold = client.hold();
+        await startRecording(tester);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
+        expect(client.calls, 1);
+        await tester.tap(
+          find.byKey(const Key('new_request_preset_0')),
+          warnIfMissed: false,
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(client.calls, 1);
+        hold.complete();
+        await settleRequest(tester);
+        expect(client.room?.voices, hasLength(1));
+        expect(client.room?.sent, isEmpty);
+        await tester.pump(const Duration(seconds: 1));
+      },
+    );
+
+    testWidgets(
+      'AC-7: Лиза ещё не вступила — голосовое всё равно уходит (она возьмёт его '
+      'из истории)',
+      (tester) async {
+        // AC:RL-new-request-voice-dictation/7
+        final client = await pumpPanel(tester, displayName: 'Иван');
+        client.assistantJoined = false;
+        await startRecording(tester);
+        await tester.tap(rowButton(Icons.send_outlined));
+        await settleIo(tester);
+        // waitForMemberJoin меряет срок по настоящим часам (DateTime.now).
+        for (var i = 0; i < 12; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(seconds: 1)),
+          );
+          await tester.pump(const Duration(milliseconds: 400));
+        }
+        await settleRequest(tester);
+        expect(client.room?.voices, hasLength(1));
+        await tester.pump(const Duration(seconds: 1));
+      },
+    );
 
     testWidgets('AC-8: режим чтения — микрофона нет, запись не стартует', (
       tester,
@@ -1886,9 +1895,7 @@ void main() {
       await pumpPanel(tester, displayName: 'Иван');
       await tester.enterText(find.byType(TextField), ' ');
       await tester.pump();
-      final gesture = await tester.startGesture(tester.getCenter(mic()));
-      await settleIo(tester);
-      await gesture.up();
+      await tester.tap(mic());
       await settleIo(tester);
       expect(recorder.starts, 0);
       expect(recordingRow(), findsNothing);
@@ -1957,6 +1964,17 @@ class _PanelClient extends Client {
   }
 
   _RecordingRoom? room;
+
+  // Настоящий цикл без сервера оставляет таймер повтора после ожидания комнаты.
+  @override
+  Future<void> oneShotSync({Duration? timeout}) async {}
+
+  @override
+  Future<List<String>> getJoinedRooms() async => [
+    if (room != null && !roomDeleted) room!.id,
+  ];
+
+  bool roomDeleted = false;
 }
 
 const _requestRoomId = '!request:server';
@@ -1967,6 +1985,24 @@ class _RecordingRoom extends Room {
 
   final bool assistantJoined;
   final sent = <String>[];
+  final voices = <(MatrixFile, Map<String, dynamic>)>[];
+
+  @override
+  Future<String?> sendFileEvent(
+    MatrixFile file, {
+    String? txid,
+    Event? inReplyTo,
+    String? editEventId,
+    int? shrinkImageMaxDimension,
+    MatrixImageFile? thumbnail,
+    Map<String, dynamic>? extraContent,
+    String? threadRootEventId,
+    String? threadLastEventId,
+    bool displayPendingEvent = true,
+  }) async {
+    voices.add((file, extraContent ?? const {}));
+    return r'$voice';
+  }
 
   @override
   StrippedStateEvent? getState(String type, [String stateKey = '']) {
@@ -2040,6 +2076,12 @@ class _FakeRecorder implements AudioRecorder {
 
   @override
   Future<String?> stop() async => stopPath;
+
+  @override
+  Future<void> pause() async {}
+
+  @override
+  Future<void> resume() async {}
 
   @override
   Future<void> cancel() async {}

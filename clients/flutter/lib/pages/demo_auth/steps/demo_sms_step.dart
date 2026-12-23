@@ -31,13 +31,14 @@ class DemoSmsStep extends StatefulWidget {
   State<DemoSmsStep> createState() => _DemoSmsStepState();
 }
 
-class _DemoSmsStepState extends State<DemoSmsStep> {
+class _DemoSmsStepState extends State<DemoSmsStep> with WidgetsBindingObserver {
   /// Запасное значение: сервер обычно присылает `resend_available_in`, но
   /// на старых сборках auth-proxy поля нет — тогда считаем сами.
   static const _resendDelaySeconds = 60;
 
   Timer? _timer;
   int _secondsLeft = 0;
+  DateTime? _pausedAt;
 
   /// Эпоха серверного значения, по которой отсчёт уже запущен.
   int _seenEpoch = -1;
@@ -51,10 +52,31 @@ class _DemoSmsStepState extends State<DemoSmsStep> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _smsSource =
         widget.smsCodeSource ??
         (PlatformInfos.isAndroid ? AndroidSmsCodeSource() : null);
     _syncCountdown();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.inactive) {
+      _pausedAt ??= DateTime.now();
+      return;
+    }
+    if (state == AppLifecycleState.resumed && _pausedAt != null) {
+      final elapsed = DateTime.now().difference(_pausedAt!).inSeconds;
+      _pausedAt = null;
+      if (elapsed > 0 && _secondsLeft > 0 && mounted) {
+        setState(() {
+          _secondsLeft = (_secondsLeft - elapsed).clamp(0, _secondsLeft);
+          if (_secondsLeft <= 0) _timer?.cancel();
+        });
+      }
+    }
   }
 
   /// Ждём СМС только пока код реально ушёл СМС: для письма, входа по паролю
@@ -85,6 +107,7 @@ class _DemoSmsStepState extends State<DemoSmsStep> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _listenGeneration++;
     _smsSource?.cancel();
@@ -223,6 +246,18 @@ class _DemoSmsStepState extends State<DemoSmsStep> {
 
     if (controller.passwordLogin) return _buildPasswordStep(l10n, controller);
 
+    final codeDead =
+        controller.errorCode == 'otp_attempts_exhausted' ||
+        controller.errorCode == 'otp_expired';
+    final scaffoldShowsSupport =
+        controller.error != null &&
+        controller.errorCode != null &&
+        deadEndErrorCodes.contains(controller.errorCode);
+    final canRetryComplete =
+        controller.codeVerified &&
+        controller.error != null &&
+        controller.errorCode != 'registration_rejected';
+
     return DemoAuthScaffold(
       title: controller.smsCodeSentByEmail
           ? l10n.demoAuthEmailCodeTitle
@@ -278,12 +313,18 @@ class _DemoSmsStepState extends State<DemoSmsStep> {
             // некуда было ввести.
             length: 6,
             feed: _feed,
-            enabled: !controller.isLoading,
+            enabled: !controller.isLoading && !codeDead,
             onCompleted: controller.submitSmsCode,
           ),
           const SizedBox(height: 24),
           if (controller.isLoading)
             const CircularProgressIndicator()
+          else if (canRetryComplete)
+            ElevatedButton.icon(
+              icon: const Icon(Icons.refresh),
+              label: Text(l10n.retry),
+              onPressed: controller.retryComplete,
+            )
           else
             _resendArea(l10n, controller),
           const SizedBox(height: 8),
@@ -296,6 +337,10 @@ class _DemoSmsStepState extends State<DemoSmsStep> {
             onSelectChannel: controller.canSwitchChannel
                 ? _switchChannel
                 : null,
+            onChangeNumber: controller.isLoading ? null : controller.back,
+            showSupport:
+                !scaffoldShowsSupport &&
+                controller.errorCode != 'resend_limit_reached',
           ),
         ],
       ),

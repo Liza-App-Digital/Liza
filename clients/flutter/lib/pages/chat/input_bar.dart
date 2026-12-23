@@ -46,37 +46,140 @@ Map<String, String?>? botFatherMenuCommandSuggestion(
   return null;
 }
 
-/// Подсказки «/» из меню бота-собеседника DM (ledger:RL-bot-commands-composer-menu).
-/// Пусто вне DM и пока команды не загружены. Совпадение — по префиксу.
-List<Map<String, String?>> botCommandSuggestions(
-  Room room,
-  String commandSearch,
-) {
-  final botMxid = room.directChatMatrixID;
-  if (botMxid == null) return const [];
-  return [
-    for (final c in BotCommandsRegistry.instance.commandsFor(
-      room.client,
-      botMxid,
-    ))
-      if (c.command.startsWith(commandSearch))
-        {'type': 'botcommand', 'name': c.command, 'description': c.description},
-  ];
+bool _isBotParticipantMxid(String mxid, {bool Function(String)? isBotOrAi}) {
+  final localpart = mxid.split(':').first.replaceFirst('@', '');
+  return mxid.domain == botsHomeserver ||
+      botFatherLocalparts.contains(localpart) ||
+      (isBotOrAi?.call(mxid) ?? false);
 }
 
-/// True для чатов с ботами, ИИ-ассистентом, BotFather и поддержкой:
-/// в них по «/» показывается меню команд бота, а не действия обычного чата.
-bool isBotSlashMenuRoom(BuildContext context, Room room) {
+/// Участники-боты/агенты в групповом чате (кроме себя). В DM возвращает пусто.
+List<String> roomBotParticipants(
+  Room room, {
+  bool Function(String)? isBotOrAi,
+}) {
+  if (room.directChatMatrixID != null) return const [];
+  final myId = room.client.userID;
+  final bots = <String>[];
+  final seen = <String>{};
+  for (final member in room.getParticipants(const [Membership.join])) {
+    final mxid = member.id;
+    if (mxid == myId || !seen.add(mxid)) continue;
+    if (_isBotParticipantMxid(mxid, isBotOrAi: isBotOrAi) ||
+        BotCommandsRegistry.instance
+            .commandsFor(room.client, mxid, scope: 'group')
+            .isNotEmpty) {
+      bots.add(mxid);
+    }
+  }
+  return bots;
+}
+
+/// Подсказки «/» из меню бота-собеседника DM или ботов-участников группы
+/// (ledger:RL-bot-commands-composer-menu). Совпадение — по префиксу.
+/// В группе при совпадении имени команды у нескольких ботов (или с локальной
+/// командой из [reservedNames]) добавляется адресация `команда@localpart`.
+List<Map<String, String?>> botCommandSuggestions(
+  Room room,
+  String commandSearch, {
+  Iterable<String> groupBots = const [],
+  Set<String> skipNames = const {},
+  Set<String> reservedNames = const {},
+}) {
+  final botMxid = room.directChatMatrixID;
+  if (botMxid != null) {
+    return [
+      for (final c in BotCommandsRegistry.instance.commandsFor(
+        room.client,
+        botMxid,
+        scope: 'private',
+      ))
+        if (!skipNames.contains(c.command) &&
+            c.command.startsWith(commandSearch))
+          {
+            'type': 'botcommand',
+            'name': c.command,
+            'description': c.description,
+          },
+    ];
+  }
+  final uniqueBots = <String>[];
+  final seenBots = <String>{};
+  for (final mxid in groupBots) {
+    if (seenBots.add(mxid)) uniqueBots.add(mxid);
+  }
+  if (uniqueBots.isEmpty) return const [];
+
+  final entries = <(String, BotCommand)>[];
+  final counts = <String, int>{};
+  for (final mxid in uniqueBots) {
+    for (final c in BotCommandsRegistry.instance.commandsFor(
+      room.client,
+      mxid,
+      scope: 'group',
+    )) {
+      if (skipNames.contains(c.command)) continue;
+      entries.add((mxid, c));
+      counts[c.command] = (counts[c.command] ?? 0) + 1;
+    }
+  }
+  final out = <Map<String, String?>>[];
+  for (final (mxid, c) in entries) {
+    final needsAddress =
+        (counts[c.command] ?? 0) > 1 || reservedNames.contains(c.command);
+    final localpart = mxid.split(':').first.replaceFirst('@', '');
+    final name = needsAddress ? '${c.command}@$localpart' : c.command;
+    if (c.command.startsWith(commandSearch) || name.startsWith(commandSearch)) {
+      out.add({
+        'type': 'botcommand',
+        'name': name,
+        'description': c.description,
+      });
+    }
+  }
+  return out;
+}
+
+/// True, если есть хотя бы один бот в комнате (DM-собеседник или участник
+/// группы), зарегистрировавший команду [name] в `BotCommandsRegistry`.
+bool roomHasBotCommand(BuildContext context, Room room, String name) {
   final partner = room.directChatMatrixID;
+  if (partner != null) {
+    return BotCommandsRegistry.instance.hasCommand(
+      room.client,
+      partner,
+      name,
+      scope: 'private',
+    );
+  }
+  final bots = roomBotParticipants(
+    room,
+    isBotOrAi: Matrix.of(context).isBotOrAiUser,
+  );
+  return bots.any(
+    (mxid) => BotCommandsRegistry.instance.hasCommand(
+      room.client,
+      mxid,
+      name,
+      scope: 'group',
+    ),
+  );
+}
+
+/// True для личных чатов (DM) с ботами, ИИ-ассистентом, BotFather и поддержкой:
+/// в них по «/» показываются только команды этого бота (без `/avatar` и `/capsule`).
+bool isBotDmRoom(BuildContext context, Room room) {
+  final partner = room.directChatMatrixID;
+  if (partner == null) return false;
   return isBotFatherRoom(room) ||
       isSupportBotDm(room) ||
-      isSupportHubRoom(room) ||
-      (partner != null &&
-          (partner.domain == botsHomeserver ||
-              Matrix.of(context).isBotOrAiUser(partner) ||
-              BotCommandsRegistry.instance
-                  .commandsFor(room.client, partner)
-                  .isNotEmpty));
+      _isBotParticipantMxid(
+        partner,
+        isBotOrAi: Matrix.of(context).isBotOrAiUser,
+      ) ||
+      BotCommandsRegistry.instance
+          .commandsFor(room.client, partner, scope: 'private')
+          .isNotEmpty;
 }
 
 class InputBar extends StatefulWidget {
@@ -229,17 +332,43 @@ class _InputBarState extends State<InputBar> {
     // а не только при открытии чата: бот вне bots.liza.ru или с ещё не
     // подтянутой ролью иначе оставался без подсказок. Для людей — пустой список.
     final partner = target.directChatMatrixID;
-    if (partner != null && _hasCommandPrefix(text)) {
-      await BotCommandsRegistry.instance.ensureLoaded(target.client, partner);
-    } else if (_hasCommandPrefix(text) &&
-        partner == null &&
-        _avatarRightsPending) {
-      // Черновик «/» может восстановиться раньше прав из локальной БД.
-      // До их загрузки SDK считает смену аватарки доступной всем.
-      try {
-        await target.postLoad();
-      } catch (e, st) {
-        Logs().w('Не удалось загрузить права чата для меню «/»', e, st);
+    if (_hasCommandPrefix(text)) {
+      if (partner != null) {
+        await BotCommandsRegistry.instance.ensureLoaded(
+          target.client,
+          partner,
+          scope: 'private',
+        );
+      } else {
+        if (_avatarRightsPending) {
+          // Черновик «/» может восстановиться раньше прав из локальной БД.
+          // До их загрузки SDK считает смену аватарки доступной всем.
+          try {
+            await target.postLoad();
+          } catch (e, st) {
+            Logs().w('Не удалось загрузить права чата для меню «/»', e, st);
+          }
+        }
+        final joinedCount = target.summary.mJoinedMemberCount ?? 0;
+        if (joinedCount >
+            target.getParticipants(const [Membership.join]).length) {
+          await _ensureParticipantsLoaded();
+        }
+        if (!context.mounted || !identical(room, target)) return const [];
+        final bots = roomBotParticipants(
+          target,
+          isBotOrAi: Matrix.of(context).isBotOrAiUser,
+        );
+        if (bots.isNotEmpty) {
+          await Future.wait([
+            for (final botMxid in bots)
+              BotCommandsRegistry.instance.ensureLoaded(
+                target.client,
+                botMxid,
+                scope: 'group',
+              ),
+          ]);
+        }
       }
     }
     if (!context.mounted || !identical(room, target)) return const [];
@@ -294,22 +423,9 @@ class _InputBarState extends State<InputBar> {
     final commandMatch = RegExp(r'^/(\w*)$').firstMatch(searchText);
     if (commandMatch != null) {
       final commandSearch = commandMatch[1]!.toLowerCase();
-      if (!isBotSlashMenuRoom(context, room)) {
-        // Обычный чат: только две команды в прежнем простом текстовом списке,
-        // с фильтрацией по префиксу.
-        return [
-          if ('avatar'.startsWith(commandSearch) &&
-              !_avatarRightsPending &&
-              avatarRestriction(room, L10n.of(context)) == null)
-            const {'type': 'chatAction', 'name': 'avatar'},
-          if ('capsule'.startsWith(commandSearch))
-            const {'type': 'chatAction', 'name': 'capsule'},
-        ];
-      }
-      // BotFather: команда /menu возвращает стартовое меню (LABA-2201). Даём её
-      // первой и выделенной — очевидный способ вернуться к меню, а не искать
-      // /start или скроллить в начало диалога. Не Matrix-команда: уходит боту
-      // текстом (см. botCommands в chat.dart send()).
+      final botDm = isBotDmRoom(context, room);
+      // BotFather и поддержка: команда /menu возвращает стартовое меню (LABA-2201).
+      // Показываем первой и выделенной, без дублирования с setMyCommands.
       final menuSuggestion = botFatherMenuCommandSuggestion(
         room,
         commandSearch,
@@ -317,17 +433,43 @@ class _InputBarState extends State<InputBar> {
       if (menuSuggestion != null) {
         ret.add(menuSuggestion);
       }
-      // Меню бота (setMyCommands в Liza Bot API) — первым: в чате с ботом это то,
-      // что пользователь ищет. Загружает BotCommandsRegistry при открытии чата.
-      ret.addAll(botCommandSuggestions(room, commandSearch));
-      for (final command in room.client.commands.keys) {
-        if (room.isDirectChat && command == 'invite') continue;
-        if (command.contains(commandSearch)) {
-          ret.add({'type': 'command', 'name': command});
+      final skipNames = <String>{if (menuSuggestion != null) 'menu'};
+      if (botDm) {
+        // Личный чат с ботом/агентом: строго белый список его собственных команд.
+        ret.addAll(
+          botCommandSuggestions(room, commandSearch, skipNames: skipNames),
+        );
+      } else {
+        // Обычный чат или группа (в т.ч. с добавленными ботами/агентами):
+        // допустимые действия чата + явно объявленные команды ботов комнаты.
+        final canAvatar =
+            !_avatarRightsPending &&
+            avatarRestriction(room, L10n.of(context)) == null;
+        final reservedNames = <String>{'capsule', if (canAvatar) 'avatar'};
+        if (canAvatar && 'avatar'.startsWith(commandSearch)) {
+          ret.add(const {'type': 'chatAction', 'name': 'avatar'});
         }
-
-        if (ret.length > maxResults) return ret;
+        if ('capsule'.startsWith(commandSearch)) {
+          ret.add(const {'type': 'chatAction', 'name': 'capsule'});
+        }
+        if (room.directChatMatrixID == null) {
+          final groupBots = roomBotParticipants(
+            room,
+            isBotOrAi: Matrix.of(context).isBotOrAiUser,
+          );
+          ret.addAll(
+            botCommandSuggestions(
+              room,
+              commandSearch,
+              groupBots: groupBots,
+              skipNames: skipNames,
+              reservedNames: reservedNames,
+            ),
+          );
+        }
       }
+      if (ret.length > maxResults) return ret.sublist(0, maxResults);
+      return ret;
     }
     final emojiMatch = RegExp(
       r'(?:\s|^):(?:([\p{L}\p{N}_-]+)~)?([\p{L}\p{N}_-]+)$',

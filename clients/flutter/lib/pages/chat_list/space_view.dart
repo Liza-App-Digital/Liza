@@ -526,7 +526,7 @@ class _SpaceViewState extends State<SpaceView> {
       ownCompanyRootId: Matrix.of(context).singleSpaceService.mainRootSpaceId,
     );
     final canSeeMembers = room?.canSeeSpaceMembers == true;
-    // В компании «Пригласить» видят все, право проверяет тап (плашка).
+    // В компании «Пригласить» — только у тех, кому можно приглашать.
     final showInvite =
         room != null &&
         companyInviteEntryVisible(context, room, legacyVisible: canSeeMembers);

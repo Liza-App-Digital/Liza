@@ -5,6 +5,8 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/themes.dart';
+import 'package:liza/pages/homeserver_picker/homeserver_picker.dart'
+    show sanitizeAddAccountReturnPath;
 import 'package:liza/utils/support_chat.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/widgets/avatar.dart';
@@ -249,7 +251,16 @@ class ClientChooserButton extends StatelessWidget {
     } else if (object is SettingsAction) {
       switch (object) {
         case SettingsAction.addAccount:
-          context.go('/rooms/settings/addaccount');
+          final currentPath = sanitizeAddAccountReturnPath(
+            GoRouterState.of(context).uri.toString(),
+          );
+          final target = currentPath != null
+              ? Uri(
+                  path: '/rooms/settings/addaccount',
+                  queryParameters: {'from': currentPath},
+                ).toString()
+              : '/rooms/settings/addaccount';
+          context.go(target);
           break;
         case SettingsAction.invite:
           LizaShare.shareInviteLink(context);

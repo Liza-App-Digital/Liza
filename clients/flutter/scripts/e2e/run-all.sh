@@ -88,7 +88,9 @@ echo "Доступная RAM: $(avail_mb) МБ; своп: $(sysctl -n vm.swapusa
 # между прогонами одного HEAD, не растёт бесконечно.
 export LIZA_E2E_SHOTS_DIR="${LIZA_E2E_SHOTS_DIR:-/tmp/liza-e2e-shots/$(git rev-parse --short HEAD 2>/dev/null || echo nogit)}"
 # sandbox-контейнер macOS-приложения, куда snapCandidate пишет кадры.
-MACOS_SHOTS_CONTAINER="$HOME/Library/Containers/com.prodamus.laba.liza/Data/Documents/liza-e2e-shots"
+# Bundle id — из профиля Apple-аккаунта: с литералом старого id кадры macOS не собирались вовсе.
+MACOS_BUNDLE_ID="$(sed -nE 's/^LIZA_BUNDLE_ID *= *//p' clients/flutter/macos/Runner/Configs/AppInfo.xcconfig 2>/dev/null)"
+MACOS_SHOTS_CONTAINER="$HOME/Library/Containers/${MACOS_BUNDLE_ID:-ru.prodamus.liza}/Data/Documents/liza-e2e-shots"
 # Пред-очистка: чтобы не собрать устаревшие кадры прошлого прогона как свежие.
 rm -f "$MACOS_SHOTS_CONTAINER"/*.png 2>/dev/null || true
 echo "Кандидаты-скриншоты соберём в: $LIZA_E2E_SHOTS_DIR"
@@ -229,6 +231,9 @@ phase "instance-config (классы инстансов)"
 if make -s test-instance-config; then ok "instance-config"; else
   bad "instance-config" "авто-привязка чатов объявлена не на компании"
 fi
+
+# ── Личные фазы разработчика (вне git); файла может не быть ──
+[ -f .claude/tools/qa-gate/local-phases.sh ] && source .claude/tools/qa-gate/local-phases.sh
 
 # ── Реконсиляция реестра регрессии (что «полное» отличает от «прогнать всё») ──
 phase "ledger (реестр регрессии)"

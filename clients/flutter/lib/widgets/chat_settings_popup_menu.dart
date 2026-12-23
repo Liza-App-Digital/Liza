@@ -355,6 +355,8 @@ class ChatSettingsPopupMenuState extends State<ChatSettingsPopupMenu> {
               Text(
                 widget.room.isChannel
                     ? L10n.of(context).channelDetails
+                    : widget.room.isSpace
+                    ? L10n.of(context).companyDetails
                     : L10n.of(context).chatDetails,
               ),
             ],

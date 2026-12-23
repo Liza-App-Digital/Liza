@@ -290,20 +290,18 @@ class ChatListController extends State<ChatList>
     _scopeRefresh?.cancel();
   }
 
+  void _selectSpace(String? spaceId) {
+    _stopWatchingSpace();
+    _clearScope();
+    if (_activeSpaceId != spaceId) activeFilter = ActiveFilter.allChats;
+    _activeSpaceId = spaceId;
+  }
+
   void setActiveSpace(String spaceId) {
     final client = Matrix.of(context).client;
     final space = client.getRoomById(spaceId);
     if (space == null) return;
-    _stopWatchingSpace();
-    setState(() {
-      _clearScope();
-      _activeSpaceId = spaceId;
-      activeFilter = normalizeFilterForScope(
-        current: activeFilter,
-        showCompanies: false,
-        showChannels: ownIsDeveloper(client),
-      );
-    });
+    setState(() => _selectSpace(spaceId));
     _roomUpdates = client.onRoomState.stream.listen((update) {
       if (!mounted || _activeSpaceId != spaceId) return;
       final type = update.state.type;
@@ -449,11 +447,7 @@ class ChatListController extends State<ChatList>
   }
 
   void clearActiveSpace() {
-    _stopWatchingSpace();
-    setState(() {
-      _activeSpaceId = null;
-      _clearScope();
-    });
+    setState(() => _selectSpace(null));
     if (isSearchMode && shouldRunGlobalSearch(searchController.text)) _search();
   }
 
@@ -1078,9 +1072,14 @@ class ChatListController extends State<ChatList>
     // Ссылки Liza выше — это навигация, их пропускаем.
     if (blockedByUpdateReadOnly(context)) return;
 
+    final initialCaption = files
+        .map((f) => f.message?.trim() ?? '')
+        .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+
     showScaffoldDialog(
       context: context,
       builder: (context) => ShareScaffoldDialog(
+        initialCaption: initialCaption.isEmpty ? null : initialCaption,
         items: files.map((file) {
           if ({SharedMediaType.text, SharedMediaType.url}.contains(file.type)) {
             return TextShareItem(file.path);
@@ -1206,7 +1205,11 @@ class ChatListController extends State<ChatList>
           .listen(_processIncomingSharedMedia, onError: _reportShareFailure);
       ReceiveSharingIntent.instance
           .getInitialMedia()
-          .then(_processIncomingSharedMedia)
+          .then((files) {
+            if (files.isEmpty) return;
+            _processIncomingSharedMedia(files);
+            unawaited(ReceiveSharingIntent.instance.reset());
+          })
           .catchError(_reportShareFailure);
     }
 
@@ -1552,15 +1555,7 @@ class ChatListController extends State<ChatList>
               archiving ? archivePersonally(room) : unarchivePersonally(room),
         );
         if (!mounted || result.error != null || !archiving) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(L10n.of(context).chatArchived),
-            action: SnackBarAction(
-              label: L10n.of(context).archive,
-              onPressed: () => context.go('/rooms/archive'),
-            ),
-          ),
-        );
+        showChatArchivedSnackBar(context);
         return;
       case ChatContextAction.markUnread:
         await showFutureLoadingDialog(
@@ -1693,9 +1688,7 @@ class ChatListController extends State<ChatList>
     context.go('/rooms');
     setState(() {
       activeFilter = ActiveFilter.allChats;
-      _stopWatchingSpace();
-      _clearScope();
-      _activeSpaceId = null;
+      _selectSpace(null);
       Matrix.of(context).setActiveClient(client);
     });
     _clientStream.add(client);
@@ -1704,9 +1697,7 @@ class ChatListController extends State<ChatList>
   void setActiveBundle(String bundle) {
     context.go('/rooms');
     setState(() {
-      _stopWatchingSpace();
-      _clearScope();
-      _activeSpaceId = null;
+      _selectSpace(null);
       Matrix.of(context).activeBundle = bundle;
       final bundleClients = Matrix.of(context).currentBundle;
       if (bundleClients.isNotEmpty &&
@@ -1819,6 +1810,22 @@ class ChatReadAction {
 }
 
 enum InviteActions { accept, decline, block }
+
+void showChatArchivedSnackBar(BuildContext context) {
+  // Плашка живёт дольше списка — кнопка не должна держать его context.
+  final router = GoRouter.of(context);
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(L10n.of(context).chatArchived),
+      // С кнопкой Flutter по умолчанию держит плашку до нажатия.
+      persist: false,
+      action: SnackBarAction(
+        label: L10n.of(context).archive,
+        onPressed: () => router.go('/rooms/archive'),
+      ),
+    ),
+  );
+}
 
 enum ChatContextAction {
   open,

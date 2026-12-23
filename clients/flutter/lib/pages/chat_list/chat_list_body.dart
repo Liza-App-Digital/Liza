@@ -309,6 +309,7 @@ class ChatListViewBody extends StatelessWidget {
                       ),
                     if (client.rooms.isNotEmpty && !controller.isSearchMode)
                       ChatListFilterRow(
+                        key: ValueKey('filters:${activeSpace ?? 'hub'}'),
                         activeFilter: effectiveFilter,
                         onSelected: controller.setActiveFilter,
                         store: Matrix.of(context).store,

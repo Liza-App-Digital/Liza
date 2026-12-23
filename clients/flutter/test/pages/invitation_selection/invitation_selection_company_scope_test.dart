@@ -475,6 +475,23 @@ void main() {
     expect(find.text(l10n(tester).noContactsToShow), findsOneWidget);
   });
 
+  // AC:RL-company-settings-wording/3
+  testWidgets('подтверждение в подпространстве не упоминает группу', (
+    tester,
+  ) async {
+    const childId = '!subspace:example.invalid';
+    final child = _Group(client, childId, space: true);
+    client.rooms.add(child);
+    await open(tester, childId);
+    await invite(tester, _member);
+    expect(child.invited, [_member]);
+    expect(find.text(l10n(tester).companyInvitationSent), findsOneWidget);
+    expect(
+      find.text(l10n(tester).contactHasBeenInvitedToTheGroup),
+      findsNothing,
+    );
+  });
+
   testWidgets('при входе в компанию подтверждение не упоминает группу', (
     tester,
   ) async {

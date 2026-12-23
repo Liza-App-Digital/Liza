@@ -39,9 +39,10 @@ class CompanyContextBar extends StatelessWidget {
     final l10n = L10n.of(context);
     final name = space.getLocalizedDisplayname(MatrixLocals(l10n));
     final leaveKind = leaveActionKindFor(context, space);
+    // Пункт приглашает в главное пространство, а не в открытое подпространство.
     final canInviteEntry = companyInviteEntryVisible(
       context,
-      space,
+      companyRootOf(space),
       legacyVisible: space.canInvite,
     );
     final canSeeMembers = space.ownPowerLevel.level >= 50;
