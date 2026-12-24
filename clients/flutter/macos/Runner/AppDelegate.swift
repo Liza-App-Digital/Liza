@@ -273,7 +273,9 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
               mutableContent.body = "\(senderName ?? "Someone") invited you to chat"
           }
       } else if let sender = senderName {
-          if isGroupChat {
+          // Чат назван именем автора → вид личного, иначе имя стояло бы дважды
+          // (то же правило в NotificationService.swift и Sygnal, LABA-3272).
+          if isGroupChat && roomName != sender {
               mutableContent.title = roomName!
               if let body = messageBody, !isEncrypted {
                   mutableContent.body = "\(sender): \(body)"

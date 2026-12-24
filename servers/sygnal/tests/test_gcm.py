@@ -292,7 +292,7 @@ class GcmTestCase(testutils.TestCase):
                         "priority": "high",
                         "notification": {
                             "title": "Mission Control",
-                            "body": "I'm floating in a most peculiar way.",
+                            "body": "Major Tom: I'm floating in a most peculiar way.",
                             "channel_id": "liza_push",
                             "sound": "default",
                             "notification_priority": "PRIORITY_HIGH",
@@ -370,7 +370,7 @@ class GcmTestCase(testutils.TestCase):
         self._request(notif)
 
         notification = method.call_args.args[2]["message"]["android"]["notification"]
-        self.assertEqual(notification["body"], "Новое сообщение")
+        self.assertEqual(notification["body"], "Major Tom: Новое сообщение")
         self.assertEqual(notification["title"], "Mission Control")
         self.assertEqual(notification["channel_id"], "liza_push")
         self.assertEqual(notification["notification_priority"], "PRIORITY_HIGH")
@@ -380,7 +380,9 @@ class GcmTestCase(testutils.TestCase):
         method.reset_mock()
         self._request(self._make_dummy_notification([DEVICE_EXAMPLE_APIV1]))
         notification = method.call_args.args[2]["message"]["android"]["notification"]
-        self.assertEqual(notification["body"], "I'm floating in a most peculiar way.")
+        self.assertEqual(
+            notification["body"], "Major Tom: I'm floating in a most peculiar way."
+        )
 
     def test_no_android_notification_for_counts_only_api_v1(self) -> None:
         """
@@ -595,7 +597,7 @@ class GcmTestCase(testutils.TestCase):
                         "priority": "high",
                         "notification": {
                             "title": "Mission Control",
-                            "body": "I'm floating in a most peculiar way.",
+                            "body": "Major Tom: I'm floating in a most peculiar way.",
                             "channel_id": "liza_push",
                             "sound": "default",
                             "notification_priority": "PRIORITY_HIGH",
@@ -712,7 +714,7 @@ ooooooooooxxxxxxxxxx🦉oooooo£xxxxxxxx☻oo🦉…",
                         # title == усечённый room_name (тот же truncate_str);
                         # подставляем из data ниже, чтобы не дублировать
                         # огромный литерал в ожидании.
-                        "body": "I'm floating in a most peculiar way.",
+                        "body": "Major Tom: I'm floating in a most peculiar way.",
                         "channel_id": "liza_push",
                         "sound": "default",
                         "notification_priority": "PRIORITY_HIGH",

@@ -10,11 +10,15 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
+import 'package:liza/config/themes.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
+import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/mpv_property.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/size_string.dart';
 import 'package:liza/utils/video_poster_cache.dart';
 import 'package:liza/widgets/blur_hash.dart';
 import 'package:liza/widgets/mxc_image.dart';
@@ -43,12 +47,14 @@ class _VideoPosterImage extends StatefulWidget {
   final double width;
   final double height;
   final String blurHash;
+  final ValueChanged<MediaDimensions>? onPosterDimensions;
 
   const _VideoPosterImage({
     required this.event,
     required this.width,
     required this.height,
     required this.blurHash,
+    this.onPosterDimensions,
   });
 
   @override
@@ -138,6 +144,11 @@ class _VideoPosterImageState extends State<_VideoPosterImage> {
     final cached = await VideoPosterCache.instance.getCached(event);
     if (!mounted) return;
     if (cached != null) {
+      try {
+        final dims = parseImageDimensions(await cached.readAsBytes());
+        if (dims != null && mounted) widget.onPosterDimensions?.call(dims);
+      } catch (_) {}
+      if (!mounted) return;
       setState(() => _poster = cached);
       return;
     }
@@ -244,6 +255,8 @@ class _VideoPosterImageState extends State<_VideoPosterImage> {
         'to ${file.path}',
       );
       if (!mounted) return;
+      final dims = parseImageDimensions(bytes);
+      if (dims != null) widget.onPosterDimensions?.call(dims);
       setState(() => _poster = file);
     } catch (e, s) {
       Logs().w('Video poster[$eventId]: extraction failed: $e', e, s);
@@ -355,14 +368,14 @@ class _VideoPosterImageState extends State<_VideoPosterImage> {
   }
 }
 
-class EventVideoPlayer extends StatelessWidget {
+class EventVideoPlayer extends StatefulWidget {
   final Event event;
   final Timeline? timeline;
   final Color? textColor;
   final Color? linkColor;
+  final BorderRadius? borderRadius;
 
-  /// Плашка времени (Liza-стиль) — в правом нижнем углу поверх превью,
-  /// напротив бейджа длительности (тот в левом нижнем).
+  /// Плашка времени (Liza-стиль) — в правом нижнем углу поверх превью.
   final Widget? timeOverlay;
 
   const EventVideoPlayer(
@@ -370,6 +383,7 @@ class EventVideoPlayer extends StatelessWidget {
     this.timeline,
     this.textColor,
     this.linkColor,
+    this.borderRadius,
     this.timeOverlay,
     super.key,
   });
@@ -377,134 +391,328 @@ class EventVideoPlayer extends StatelessWidget {
   static const String fallbackBlurHash = 'L5H2EC=PM+yV0g-mq.wG9c010J}I';
 
   @override
+  State<EventVideoPlayer> createState() => _EventVideoPlayerState();
+}
+
+class _EventVideoPlayerState extends State<EventVideoPlayer> {
+  MediaDimensions? _detectedPosterSize;
+
+  @override
+  void didUpdateWidget(covariant EventVideoPlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.event.eventId != widget.event.eventId ||
+        oldWidget.event.content['url'] != widget.event.content['url']) {
+      _detectedPosterSize = null;
+    }
+  }
+
+  void _onPosterDimensions(MediaDimensions dims) {
+    rememberVideoDimensions(widget.event.eventId, dims);
+    if (!mounted || dims == _detectedPosterSize) return;
+    setState(() => _detectedPosterSize = dims);
+  }
+
+  MediaDimensions? _resolveDimensions(Event event) {
+    final fromContent = extractVideoDimensionsFromContent(event.content);
+    if (fromContent != null) return fromContent;
+
+    final pendingThumb = event.room.pendingSendThumbnails[event.eventId];
+    if (pendingThumb != null) {
+      final pw = pendingThumb.width;
+      final ph = pendingThumb.height;
+      if (pw != null && ph != null && pw > 0 && ph > 0) {
+        return (width: pw, height: ph);
+      }
+      final parsed = parseImageDimensions(pendingThumb.bytes);
+      if (parsed != null) return parsed;
+    }
+
+    return _detectedPosterSize ?? cachedVideoDimensions(event.eventId);
+  }
+
+  Widget _buildInfoBadge({
+    required Duration? duration,
+    required int? sizeBytes,
+    required bool compactTile,
+  }) {
+    final parts = <String>[
+      if (duration != null) formatVideoDuration(duration),
+      if (!compactTile && sizeBytes != null && sizeBytes > 0)
+        sizeBytes.toDouble().sizeString,
+    ];
+    final showIcon = parts.isEmpty || (duration == null && !compactTile);
+    if (compactTile && parts.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return DecoratedBox(
+      key: const Key('video-preview-info-badge'),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.56),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: compactTile ? 5 : 7,
+          vertical: compactTile ? 2 : 3,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showIcon) ...[
+              Icon(
+                Icons.videocam_rounded,
+                size: compactTile ? 11 : 13,
+                color: Colors.white,
+              ),
+              if (parts.isNotEmpty) const SizedBox(width: 4),
+            ],
+            if (parts.isNotEmpty)
+              Text(
+                parts.join(' · '),
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: compactTile ? 10 : 11,
+                  fontWeight: FontWeight.w600,
+                  height: 1.15,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlayButton({
+    required bool supportsVideoPlayer,
+    required bool compactTile,
+  }) {
+    final diameter = compactTile ? 36.0 : 48.0;
+    return Container(
+      key: const Key('video-preview-play-button'),
+      width: diameter,
+      height: diameter,
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.52),
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.28),
+          width: 1.2,
+        ),
+      ),
+      child: Icon(
+        supportsVideoPlayer
+            ? Icons.play_arrow_rounded
+            : Icons.file_download_rounded,
+        color: Colors.white,
+        size: compactTile ? 22 : 30,
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final event = widget.event;
+    final theme = Theme.of(context);
     final supportsVideoPlayer = PlatformInfos.supportsVideoPlayer;
 
     final blurHash =
         (event.infoMap as Map<String, dynamic>).tryGet<String>(
           'xyz.amorgan.blurhash',
         ) ??
-        fallbackBlurHash;
-    const maxDimension = 300.0;
+        EventVideoPlayer.fallbackBlurHash;
     final infoMap = event.content.tryGetMap<String, Object?>('info');
-    final videoWidth = infoMap?.tryGet<int>('w') ?? maxDimension;
-    final videoHeight = infoMap?.tryGet<int>('h') ?? maxDimension;
-
-    final modifier = max(videoWidth, videoHeight) / maxDimension;
-    final width = videoWidth / modifier;
-    final height = videoHeight / modifier;
-
+    final dims = _resolveDimensions(event);
     final durationInt = infoMap?.tryGet<int>('duration');
-    final duration = durationInt == null
+    final duration = durationInt == null || durationInt <= 0
         ? null
         : Duration(milliseconds: durationInt);
+    final sizeBytes = infoMap?.tryGet<int>('size');
 
-    if (supportsVideoPlayer &&
+    final isInlineBotVideo =
+        supportsVideoPlayer &&
         (infoMap?['fi.mau.loop'] == true ||
-            infoMap?['fi.mau.autoplay'] == true)) {
-      return InlineBotVideo(
-        event: event,
-        autoplay:
-            infoMap?['fi.mau.autoplay'] == true &&
-            AppSettings.autoplayImages.value,
-        loop: infoMap?['fi.mau.loop'] == true,
-        label: 'GIF',
-        timeOverlay: timeOverlay,
-        poster: event.hasThumbnail
-            ? MxcImage(
-                event: event,
-                width: width,
-                height: height,
-                fit: BoxFit.cover,
-              )
-            : BlurHash(
-                blurhash: blurHash,
-                width: width,
-                height: height,
-                fit: BoxFit.cover,
-              ),
-      );
-    }
+            infoMap?['fi.mau.autoplay'] == true);
 
-    return Material(
-      color: Colors.black,
-      borderRadius: BorderRadius.circular(AppConfig.borderRadius),
-      child: InkWell(
-        // Если плеер поддерживается — тап только ВОСПРОИЗВОДИТ видео во
-        // встроенном просмотрщике (не гейтится). Fallback-ветка (плеер не
-        // поддерживается платформой) — это явное сохранение файла на
-        // устройство, и в защищённом канале мы его не даём.
-        onTap: () {
-          if (supportsVideoPlayer) {
-            showDialog<void>(
-              context: context,
-              builder: (_) =>
-                  ImageViewer(event, timeline: timeline, outerContext: context),
-            );
-          } else if (!event.room.isContentProtected) {
-            event.saveFile(context);
-          }
-        },
-        borderRadius: BorderRadius.circular(AppConfig.borderRadius),
-        child: SizedBox(
-          width: width,
-          height: height,
-          child: Hero(
-            tag: event.eventId,
-            child: Stack(
-              children: [
-                if (event.hasThumbnail)
-                  MxcImage(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isTightTile =
+            constraints.hasTightWidth && constraints.hasTightHeight;
+        final double width;
+        final double height;
+        if (isTightTile) {
+          width = constraints.maxWidth;
+          height = constraints.maxHeight;
+        } else {
+          final maxW = constraints.maxWidth.isFinite
+              ? min(288.0, constraints.maxWidth)
+              : 288.0;
+          final box = videoBubbleBox(
+            w: dims?.width,
+            h: dims?.height,
+            maxWidth: maxW,
+            maxHeight: 340.0,
+          );
+          width = box.width;
+          height = box.height;
+        }
+
+        if (isInlineBotVideo) {
+          return InlineBotVideo(
+            event: event,
+            autoplay:
+                infoMap?['fi.mau.autoplay'] == true &&
+                AppSettings.autoplayImages.value,
+            loop: infoMap?['fi.mau.loop'] == true,
+            label: 'GIF',
+            width: width,
+            height: height,
+            timeOverlay: widget.timeOverlay,
+            poster: event.hasThumbnail
+                ? MxcImage(
                     event: event,
-                    isThumbnail: true,
                     width: width,
                     height: height,
                     fit: BoxFit.cover,
-                    placeholder: (context) => BlurHash(
-                      blurhash: blurHash,
-                      width: width,
-                      height: height,
-                      fit: BoxFit.cover,
-                    ),
+                    onImageDimensions: _onPosterDimensions,
                   )
-                else
-                  _VideoPosterImage(
-                    event: event,
+                : BlurHash(
+                    blurhash: blurHash,
                     width: width,
                     height: height,
-                    blurHash: blurHash,
+                    fit: BoxFit.cover,
                   ),
-                Positioned.fill(
-                  child: UploadStatusOverlay(
-                    event: event,
-                    fallback: Center(
-                      child: CircleAvatar(
-                        child: supportsVideoPlayer
-                            ? const Icon(Icons.play_arrow_outlined)
-                            : const Icon(Icons.file_download_outlined),
+          );
+        }
+
+        final compactTile = isTightTile || width < 150 || height < 120;
+        final resolvedRadius =
+            widget.borderRadius ?? BorderRadius.circular(AppConfig.borderRadius);
+        final pendingThumb = event.status.isSending
+            ? event.room.pendingSendThumbnails[event.eventId]
+            : null;
+
+        final Widget posterWidget;
+        if (pendingThumb != null) {
+          posterWidget = Image.memory(
+            pendingThumb.bytes,
+            width: width,
+            height: height,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => BlurHash(
+              blurhash: blurHash,
+              width: width,
+              height: height,
+              fit: BoxFit.cover,
+            ),
+          );
+        } else if (event.hasThumbnail) {
+          posterWidget = MxcImage(
+            event: event,
+            isThumbnail: true,
+            width: width,
+            height: height,
+            fit: BoxFit.cover,
+            onImageDimensions: _onPosterDimensions,
+            placeholder: (context) => BlurHash(
+              blurhash: blurHash,
+              width: width,
+              height: height,
+              fit: BoxFit.cover,
+            ),
+          );
+        } else {
+          posterWidget = _VideoPosterImage(
+            event: event,
+            width: width,
+            height: height,
+            blurHash: blurHash,
+            onPosterDimensions: _onPosterDimensions,
+          );
+        }
+
+        final bubble = Material(
+          color: Colors.black,
+          clipBehavior: Clip.hardEdge,
+          shape: RoundedRectangleBorder(
+            borderRadius: resolvedRadius,
+            side: isTightTile
+                ? BorderSide.none
+                : BorderSide(color: theme.dividerColor),
+          ),
+          child: InkWell(
+            // Если плеер поддерживается — тап только ВОСПРОИЗВОДИТ видео во
+            // встроенном просмотрщике (не гейтится). Fallback-ветка (плеер не
+            // поддерживается платформой) — это явное сохранение файла на
+            // устройство, и в защищённом канале мы его не даём.
+            onTap: () {
+              if (supportsVideoPlayer) {
+                showDialog<void>(
+                  context: context,
+                  builder: (_) => ImageViewer(
+                    event,
+                    timeline: widget.timeline,
+                    outerContext: context,
+                  ),
+                );
+              } else if (!event.room.isContentProtected) {
+                event.saveFile(context);
+              }
+            },
+            borderRadius: resolvedRadius,
+            child: SizedBox(
+              key: const Key('video-preview-frame'),
+              width: width,
+              height: height,
+              child: Hero(
+                tag: event.eventId,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    posterWidget,
+                    Positioned.fill(
+                      child: UploadStatusOverlay(
+                        event: event,
+                        compact: compactTile,
+                        fallback: Center(
+                          child: _buildPlayButton(
+                            supportsVideoPlayer: supportsVideoPlayer,
+                            compactTile: compactTile,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    Positioned(
+                      top: compactTile ? 4 : 8,
+                      left: compactTile ? 4 : 8,
+                      child: _buildInfoBadge(
+                        duration: duration,
+                        sizeBytes: sizeBytes,
+                        compactTile: compactTile,
+                      ),
+                    ),
+                    if (widget.timeOverlay != null)
+                      Positioned(
+                        bottom: 6,
+                        right: 6,
+                        child: widget.timeOverlay!,
+                      ),
+                  ],
                 ),
-                if (duration != null)
-                  Positioned(
-                    bottom: 8,
-                    left: 16,
-                    child: Text(
-                      '${duration.inMinutes.toString().padLeft(2, '0')}:${(duration.inSeconds % 60).toString().padLeft(2, '0')}',
-                      style: TextStyle(
-                        color: Colors.white,
-                        backgroundColor: Colors.black.withAlpha(32),
-                      ),
-                    ),
-                  ),
-                if (timeOverlay != null)
-                  Positioned(bottom: 8, right: 8, child: timeOverlay!),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+
+        if (isTightTile) return bubble;
+        return AnimatedSize(
+          duration: LizaThemes.animationDuration,
+          curve: LizaThemes.animationCurve,
+          alignment: Alignment.topLeft,
+          child: bubble,
+        );
+      },
     );
   }
 }

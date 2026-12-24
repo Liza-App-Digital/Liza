@@ -10,6 +10,7 @@ import 'package:liza/widgets/mxc_image.dart';
 import 'package:liza/pages/chat/events/capsule_notice_card.dart';
 import 'package:liza/pages/chat/mini_app_registry.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Куда и как открыть mini App из launch-карточки.
 class LaunchTarget {
@@ -149,8 +150,10 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
       );
       if (!mounted) return;
       if (target == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).miniAppLoadFailed)),
+        showAppToast(
+          context,
+          L10n.of(context).miniAppLoadFailed,
+          tone: AppToastTone.error,
         );
         return;
       }

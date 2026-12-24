@@ -325,6 +325,8 @@ class UserSearchGuardModule:
             return await self.scope.allow_invite(event, state_events), None
         except SynapseError as exc:
             logger.info("Company invitation rejected (%s)", exc.code)
+            if exc.code == 503:
+                raise
         except Exception:
             logger.exception("Could not verify company invitation")
         return False, None
@@ -375,7 +377,9 @@ class UserSearchGuardModule:
         deduped = deduplicate_users(results)
         if directory is not None:
             deduped = [
-                u for u in deduped if u["user_id"] not in directory.members
+                u for u in deduped
+                if u["user_id"] not in directory.members
+                and u["user_id"] not in directory.pending
                 and directory.human(u["user_id"])
             ]
         return deduped[:_MAX_RESULTS]

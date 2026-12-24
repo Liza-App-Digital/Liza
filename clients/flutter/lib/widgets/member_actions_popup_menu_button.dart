@@ -18,6 +18,7 @@ import 'matrix.dart';
 import 'member_action_scope.dart';
 import 'member_power_level_actions.dart';
 import 'user_identifier.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 void showMemberActionsPopupMenu({
   required BuildContext context,
@@ -515,8 +516,10 @@ void showMemberActionsPopupMenu({
       );
       if (result.error != null) return;
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).contentHasBeenReported)),
+      showAppToast(
+        context,
+        L10n.of(context).contentHasBeenReported,
+        tone: AppToastTone.success,
       );
       return;
     case _MemberActions.hideToggle:

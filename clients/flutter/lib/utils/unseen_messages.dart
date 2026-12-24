@@ -197,23 +197,29 @@ abstract final class UnseenOrderCache {
   /// `limited`-sync стирает ленту комнаты целиком (SDK `deleteTimelineForRoom`),
   /// поэтому квитанция в локальной ленте означает непрерывную ленту от неё до
   /// конца — счёт точный. Нет квитанции — `null`, не догадка.
-  static Future<({List<String> ids, int? count})> _load(
+  ///
+  /// `torn` — в списке ленты есть событие, которого нет среди прочитанных
+  /// строк: чтение вне транзакции попало в середину записи sync (SDK отдаёт
+  /// список из кэша, а события — из базы, где их до commit ещё нет). Такой
+  /// счёт занижен вплоть до нуля.
+  static Future<({List<String> ids, int? count, bool torn})> _load(
     Room room,
     _OrderInput input,
   ) async {
     final database = room.client.database;
     final ids = await database.getEventIdList(room);
     int? count;
+    var torn = false;
     final anchor = _anchor(ids, input);
     if (anchor != null && _coverage(ids, input) == true) {
-      final events = await database.getEventList(
-        room,
-        limit: ids.indexOf(anchor) + 1,
-      );
+      final span = ids.indexOf(anchor) + 1;
+      final events = await database.getEventList(room, limit: span);
+      final read = {for (final e in events) e.eventId};
+      torn = ids.take(span).any((id) => !read.contains(id));
       final n = countUnreadAfter(events, anchor, room.client.userID);
       if (n >= 0) count = n;
     }
-    return (ids: ids, count: count);
+    return (ids: ids, count: count, torn: torn);
   }
 
   @visibleForTesting
@@ -249,6 +255,8 @@ abstract final class UnseenOrderCache {
     final state = _room(room);
     final input = room._orderInput;
     if (input == null) {
+      // Прочитано: прошлое число не должно всплыть при следующем сообщении.
+      state.count = null;
       _publish(state);
       return Future.value();
     }
@@ -371,7 +379,11 @@ abstract final class UnseenOrderCache {
     });
     try {
       final database = request.scope.client.database;
-      ({List<String> ids, int? count})? loaded;
+      ({List<String> ids, int? count, bool torn})? loaded;
+      Future<void> locked() => database.transaction(() async {
+        if (!request.current || request.expired) return;
+        loaded = await _load(request.state.room, request.input);
+      });
       if (request.countZero) {
         // Внешние callers (AppBadge/onSync/openChat) тоже могут оказаться до
         // commit. Сам снимок читается под внешним SDK transaction lock, чтобы
@@ -384,6 +396,13 @@ abstract final class UnseenOrderCache {
         });
       } else {
         loaded = await _load(request.state.room, request.input);
+        // Порядок (ярко/не ярко) верен и по рваному чтению — он из списка
+        // ленты; перечитываем под блокировкой только ради числа.
+        if (loaded!.torn) {
+          // Истечёт ожидание блокировки — порядок из первого чтения останется.
+          request.unseen = _coverage(loaded!.ids, request.input);
+          await locked();
+        }
       }
       if (loaded == null) return;
       if (request.current && !request.expired) {
@@ -558,6 +577,7 @@ class UnseenProjectionSubscription {
   final _localDirty = <String>{};
   bool _disposed = false;
   bool _waiting = false;
+  bool _lateProcessing = false;
   bool _processing = false;
   bool _clean = false;
   bool _localBarrier = false;
@@ -611,6 +631,10 @@ class UnseenProjectionSubscription {
       unawaited(_afterLocalUpdate(ids));
       return;
     }
+    if (_lateProcessing) {
+      _lateProcessing = false;
+      _processing = true;
+    }
     if (!_processing) return;
     if (_token != null) {
       _processing = false;
@@ -642,19 +666,25 @@ class UnseenProjectionSubscription {
     switch (update.status) {
       case SyncStatus.waitingForResponse:
         _waiting = true;
-        _processing = _clean = false;
+        _lateProcessing = _processing = _clean = false;
         _token = null;
         _dirty.clear();
       case SyncStatus.processing:
-        if (_waiting && update.progress == null) _processing = true;
+        // При запуске подписка может пропустить waitingForResponse.
+        // SDK посылает processing и для отменённого запроса без finished.
+        // В этом случае не блокируем начальное чтение БД до реального onSync.
+        if (update.progress == null) {
+          _processing = _waiting;
+          _lateProcessing = !_waiting;
+        }
       case SyncStatus.cleaningUp:
         _clean = _processing && _token != null && _token == client.prevBatch;
-        _processing = false;
+        _lateProcessing = _processing = false;
       case SyncStatus.finished:
         final committed = _clean && _token == client.prevBatch
             ? _dirty.toSet()
             : <String>{};
-        _waiting = _processing = _clean = false;
+        _waiting = _lateProcessing = _processing = _clean = false;
         _token = null;
         _dirty.clear();
         // Между live commit и finished могла начаться отдельная transaction
@@ -663,7 +693,7 @@ class UnseenProjectionSubscription {
           unawaited(_afterLocalUpdate(committed));
         }
       case SyncStatus.error:
-        _waiting = _processing = _clean = false;
+        _waiting = _lateProcessing = _processing = _clean = false;
         _token = null;
         _dirty.clear();
         if (_localDirty.isNotEmpty) unawaited(_afterLocalUpdate(const []));

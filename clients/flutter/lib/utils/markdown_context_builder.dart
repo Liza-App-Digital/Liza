@@ -4,6 +4,55 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/formatting_text_controller.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 
+/// Собирает пункты нативного контекстного меню iOS 16+ ([SystemContextMenu]).
+///
+/// 1. Исключает [IOSSystemContextMenuItemLiveText] («Сканировать текст»),
+///    который при вставке скриншотов вылезал первым и перехватывал тап.
+/// 2. Когда поле поддерживает вставку изображений ([hasImagePaste]), включает
+///    системный [IOSSystemContextMenuItemPaste] (первым при отсутствии
+///    выделения), чтобы вставка картинок шла через нативный `paste:` UIKit без
+///    повторного запроса разрешения `UIPasteboard` (iOS 16+).
+@visibleForTesting
+List<IOSSystemContextMenuItem> buildIosSystemContextMenuItems({
+  required List<IOSSystemContextMenuItem> defaultItems,
+  required List<ContextMenuButtonItem> customItems,
+  required bool hasSelection,
+  required bool hasImagePaste,
+}) {
+  final items = defaultItems
+      .where((item) => item is! IOSSystemContextMenuItemLiveText)
+      .toList();
+
+  if (hasImagePaste) {
+    final pasteIndex = items.indexWhere(
+      (item) => item is IOSSystemContextMenuItemPaste,
+    );
+    if (pasteIndex == -1) {
+      if (hasSelection) {
+        items.add(const IOSSystemContextMenuItemPaste());
+      } else {
+        items.insert(0, const IOSSystemContextMenuItemPaste());
+      }
+    } else if (!hasSelection && pasteIndex > 0) {
+      final paste = items.removeAt(pasteIndex);
+      items.insert(0, paste);
+    }
+  }
+
+  for (final item in customItems) {
+    if (item.label != null && item.onPressed != null) {
+      items.add(
+        IOSSystemContextMenuItemCustom(
+          title: item.label!,
+          onPressed: item.onPressed!,
+        ),
+      );
+    }
+  }
+
+  return items;
+}
+
 Widget markdownContextBuilder(
   BuildContext context,
   EditableTextState editableTextState,
@@ -17,15 +66,17 @@ Widget markdownContextBuilder(
       .toList();
   final l10n = L10n.of(context);
 
-  final customItems = <ContextMenuButtonItem>[
-    if (onPasteImage != null)
-      ContextMenuButtonItem(
-        label: l10n.sendImage,
-        onPressed: () {
-          ContextMenuController.removeAny();
-          onPasteImage();
-        },
-      ),
+  final pasteImageItem = onPasteImage == null
+      ? null
+      : ContextMenuButtonItem(
+          label: l10n.sendImage,
+          onPressed: () {
+            ContextMenuController.removeAny();
+            onPasteImage();
+          },
+        );
+
+  final formattingItems = <ContextMenuButtonItem>[
     if (selectedText.isNotEmpty) ...[
       ContextMenuButtonItem(
         label: l10n.link,
@@ -116,28 +167,40 @@ Widget markdownContextBuilder(
     ],
   ];
 
-  // iOS 16+: «Вставить» из Flutter-меню читает UIPasteboard программно и каждый
-  // раз вызывает системный запрос «Приложение собирается вставить контент из …».
-  // Нативное меню вставляет сам iOS — запроса нет. Свои пункты (ссылка, формат,
-  // «Отправить изображение») кладём туда же как custom-items.
+  // iOS 16+: системное меню вставляет и текст, и изображения (через нативный
+  // перехват `paste:` в ClipboardImagesPlugin) без повторного запроса доступа
+  // к UIPasteboard. «Сканировать текст» убираем, кастомную кнопку «Отправить
+  // изображение» в системном меню iOS не дублируем.
   if (SystemContextMenu.isSupportedByField(editableTextState)) {
     return SystemContextMenu.editableText(
       editableTextState: editableTextState,
-      items: [
-        ...SystemContextMenu.getDefaultItems(editableTextState),
-        for (final item in customItems)
-          if (item.label != null && item.onPressed != null)
-            IOSSystemContextMenuItemCustom(
-              title: item.label!,
-              onPressed: item.onPressed!,
-            ),
-      ],
+      items: buildIosSystemContextMenuItems(
+        defaultItems: SystemContextMenu.getDefaultItems(editableTextState),
+        customItems: formattingItems,
+        hasSelection: selectedText.isNotEmpty,
+        hasImagePaste: onPasteImage != null,
+      ),
     );
   }
 
+  final fallbackItems = <ContextMenuButtonItem>[...buttonItems];
+  if (pasteImageItem != null) {
+    final pasteIndex = fallbackItems.indexWhere(
+      (item) => item.type == ContextMenuButtonType.paste,
+    );
+    if (pasteIndex >= 0) {
+      fallbackItems.insert(pasteIndex + 1, pasteImageItem);
+    } else if (selectedText.isEmpty) {
+      fallbackItems.insert(0, pasteImageItem);
+    } else {
+      fallbackItems.add(pasteImageItem);
+    }
+  }
+  fallbackItems.addAll(formattingItems);
+
   return AdaptiveTextSelectionToolbar.buttonItems(
     anchors: editableTextState.contextMenuAnchors,
-    buttonItems: [...buttonItems, ...customItems],
+    buttonItems: fallbackItems,
   );
 }
 

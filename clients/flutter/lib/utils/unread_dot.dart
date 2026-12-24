@@ -71,7 +71,7 @@ class UnreadDotState {
   /// Строка построена, числа нет, а локальная лента ответила «квитанции нет» —
   /// просим сервер. Скан всех комнат не делаем.
   static void requestExactCount(Room room) {
-    if (room.isHiddenChat) return;
+    if (room.isHiddenChat || room.badgeRowCount == null) return;
     final local = UnseenOrderCache.countFor(room);
     if (!local.known || local.count != null) return;
     final anchor = room.unreadCountAnchor;
@@ -106,10 +106,16 @@ class UnreadDotState {
   /// «99+», «+» ниже 99 нет; прочитано всё — цифры нет. Точное число по ленте
   /// главнее серверного: сервер не считает заглушённые чаты и боты, а в
   /// «только упоминаниях» знает лишь упоминания (Эталон 21.12: 265 открытий с
-  /// «1+», (76,2), (14,172)). Пока число считается — серверное у яркой строки,
-  /// иначе точка без цифры.
+  /// «1+», (76,2), (14,172)). Пока число считается или счёт по ленте дал 0 —
+  /// серверное у яркой строки, иначе точка без цифры: яркая строка без цифры
+  /// хуже неточной (прод 22–23.12: точка при 2…16 непрочитанных).
+  ///
+  /// Число — только у яркой строки. Приглушённая (заглушённый чат, m.notice
+  /// бота) показывает точку, как было до декабря: владелец 23.12 — «менять
+  /// функционал не нужно было».
   int? get displayCount {
-    if (exact != null) return exact! > 0 ? exact : null;
+    if (!unread) return null;
+    if ((exact ?? 0) > 0) return exact;
     return hasNotifications ? count : null;
   }
 
@@ -208,8 +214,8 @@ abstract final class JourneyUnreadDot {
     final room = visit.room;
     final now = Journey.clock();
     final read = sawNewest || visit.latched;
-    final gate = read ? null : visit._blockedBy;
-    if (!visit.shownAtEntry || !(read || gate != null)) return;
+    final blockedBy = read ? null : visit._blockedBy;
+    if (!visit.shownAtEntry || !(read || blockedBy != null)) return;
     if (now - visit.enteredAt < dwellMs) return;
     if (!reportsFor(room.client)) return;
     if (room.membership != Membership.join || room.isHiddenChat) return;
@@ -217,6 +223,11 @@ abstract final class JourneyUnreadDot {
     if (last == null) return;
     final key = _key(room);
     _pending.remove(key)?.timer?.cancel();
+    // Квитанция уже на последнем (дочитал на другом устройстве, ушла до
+    // запрета): запрет ни на что не повлиял — исход решает обычная проверка.
+    final gate = blockedBy != null && receiptAt(room) != 'last'
+        ? blockedBy
+        : null;
     if (gate != null) {
       // Квитанции не было — ждать нечего: точка останется, и это уже известно.
       final blocked = _Read(room, last, now, phase);

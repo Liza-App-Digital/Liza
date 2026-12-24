@@ -16,6 +16,7 @@ import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../widgets/adaptive_dialogs/public_room_dialog.dart';
 import 'platform_infos.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class UrlLauncher {
   /// The url to open.
@@ -39,8 +40,10 @@ class UrlLauncher {
     final uri = Uri.tryParse(url!);
     if (uri == null) {
       // we can't open this thing
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).cantOpenUri(url!))),
+      showAppToast(
+        context,
+        L10n.of(context).cantOpenUri(url!),
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -107,8 +110,10 @@ class UrlLauncher {
       return;
     }
     if (uri.host.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).cantOpenUri(url!))),
+      showAppToast(
+        context,
+        L10n.of(context).cantOpenUri(url!),
+        tone: AppToastTone.error,
       );
       return;
     }

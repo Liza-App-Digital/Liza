@@ -264,7 +264,8 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
       return;
     }
     _combinedSizeFuture = Future.wait(snapshot.map(_fileSizeOf)).then(
-      (lengths) => lengths.fold<double>(0, (p, length) => p + length).sizeString,
+      (lengths) =>
+          lengths.fold<double>(0, (p, length) => p + length).sizeString,
     );
   }
 
@@ -392,6 +393,7 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
       // Автономный режим (вне GoRouter, например, в виджет-тестах): отправляем
       // напрямую в выбранный чат один раз.
       final scaffoldMessenger = ScaffoldMessenger.maybeOf(context);
+      final toastOverlay = Overlay.maybeOf(context, rootOverlay: true);
       final l10n = L10n.of(context);
       final theme = Theme.of(context);
       for (final text in submission.texts) {
@@ -411,6 +413,7 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
           groupMedia: submission.groupMedia,
           captionText: submission.caption,
           scaffoldMessenger: scaffoldMessenger,
+          overlay: toastOverlay,
           l10n: l10n,
           theme: theme,
         );
@@ -504,7 +507,9 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
           fontSize: 18,
           fontWeight: FontWeight.w600,
         ),
-        actions: [if (selectedRoom != null) CloseButton(onPressed: _closeDialog)],
+        actions: [
+          if (selectedRoom != null) CloseButton(onPressed: _closeDialog),
+        ],
       ),
       body: Column(
         children: [

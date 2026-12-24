@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 /// Диалог "Получить ссылку-приглашение" для рума.
 /// Открывается по кнопке в chat_details_view при PL >= 50 (room.canInvite).
@@ -92,11 +93,10 @@ class _InviteLinkDialogState extends State<InviteLinkDialog> {
     final url = _info?.url;
     if (url == null) return;
     final copiedText = L10n.of(context).inviteLinkCopied;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     await Clipboard.setData(ClipboardData(text: url));
     if (!mounted) return;
-    widget.scaffoldMessenger.showSnackBar(
-      SnackBar(content: Text(copiedText)),
-    );
+    showCopyToast(context, copiedText, overlay: overlay);
   }
 
   Future<void> _revoke() async {

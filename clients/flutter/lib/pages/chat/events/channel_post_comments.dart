@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/channel_discussion.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Сама плашка: иконка + «N комментариев» либо «Оставить комментарий».
 /// Отделена от [ChannelPostComments], чтобы рендер проверялся тестом без
@@ -103,7 +104,7 @@ class ChannelPostComments extends StatelessWidget {
   Future<void> _openThread(BuildContext context) async {
     final router = GoRouter.of(context);
     final wasMember = room.discussionRoom?.membership == Membership.join;
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     // Тихий join в чат ЧУЖОГО хоумсервера идёт по федерации и занимает
     // секунды — без индикатора пользователь смотрит на замерший экран и
@@ -115,16 +116,13 @@ class ChannelPostComments extends StatelessWidget {
     );
     final joinResult = result.result;
     if (joinResult == null || !joinResult.isJoined) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            // «Не приехало в sync» — это НЕ «нет доступа»: join на сервере
-            // прошёл, и повтор через секунду обычно срабатывает.
-            joinResult?.outcome == DiscussionJoinOutcome.timedOut
-                ? l10n.channelDiscussionOpenSlow
-                : l10n.channelDiscussionOpenFailed,
-          ),
-        ),
+      // «Не приехало в sync» — это НЕ «нет доступа»: join на сервере
+      // прошёл, и повтор через секунду обычно срабатывает.
+      messenger.show(
+        joinResult?.outcome == DiscussionJoinOutcome.timedOut
+            ? l10n.channelDiscussionOpenSlow
+            : l10n.channelDiscussionOpenFailed,
+        tone: AppToastTone.error,
       );
       return;
     }

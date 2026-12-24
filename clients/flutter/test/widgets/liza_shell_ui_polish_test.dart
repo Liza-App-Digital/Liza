@@ -22,7 +22,6 @@ import 'package:liza/pages/chat_list/client_chooser_button.dart';
 import 'package:liza/pages/chat_list/company_context_bar.dart';
 import 'package:liza/pages/chat_list/space_view.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
-import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../pages/chat/tg_widget/tg_widget_test_support.dart';
@@ -369,14 +368,14 @@ void main() {
     });
   });
 
-  group('#46 Encryption moved from chat header to overflow menu', () {
+  group('Encryption entry hidden in chat header and overflow menu', () {
     test('ChatView не рендерит EncryptionButton в шапке', () {
       final src = File('lib/pages/chat/chat_view.dart').readAsStringSync();
       expect(src, isNot(contains('EncryptionButton')));
     });
 
     testWidgets(
-      'developer видит пункт шифрования в «⋯» с DeveloperMark и переходом на экран шифрования',
+      'developer не видит пункт шифрования в «⋯» чата',
       (tester) async {
         final room = Room(
           id: '!enc:${ownDomain()}',
@@ -427,30 +426,13 @@ void main() {
           },
         );
 
-        String? navigatedTo;
-        final router = GoRouter(
-          routes: [
-            GoRoute(
-              path: '/',
-              builder: (context, state) => Matrix(
-                clients: [client],
-                store: store,
-                child: Scaffold(
-                  appBar: AppBar(actions: [ChatSettingsPopupMenu(room, true)]),
-                ),
-              ),
+        await tester.pumpWidget(
+          wrapWithMatrix(
+            Scaffold(
+              appBar: AppBar(actions: [ChatSettingsPopupMenu(room, true)]),
             ),
-            GoRoute(
-              path: '/rooms/:roomid/encryption',
-              builder: (context, state) {
-                navigatedTo = state.uri.path;
-                return const Scaffold(body: Text('Encryption Page'));
-              },
-            ),
-          ],
+          ),
         );
-
-        await tester.pumpWidget(wrapWithMatrix(const SizedBox(), router: router));
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
 
@@ -469,24 +451,13 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
-        final encItem = find.byKey(const ValueKey('chat_settings_encryption'));
-        expect(encItem, findsOneWidget);
+        expect(find.byType(PopupMenuItem<ChatPopupMenuActions>), findsWidgets);
         expect(
-          find.descendant(of: encItem, matching: find.byType(DeveloperMark)),
-          findsOneWidget,
+          find.byKey(const ValueKey('chat_settings_encryption')),
+          findsNothing,
         );
-        expect(
-          find.descendant(
-            of: encItem,
-            matching: find.byIcon(Icons.lock_outlined),
-          ),
-          findsOneWidget,
-        );
-
-        await tester.tap(encItem);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(navigatedTo, '/rooms/${room.id}/encryption');
+        expect(find.byIcon(Icons.lock_outlined), findsNothing);
+        expect(find.byIcon(Icons.no_encryption_outlined), findsNothing);
 
         await teardownMatrix(tester);
       },

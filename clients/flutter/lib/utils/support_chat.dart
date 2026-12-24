@@ -11,6 +11,7 @@ import 'package:liza/utils/support_intent.dart';
 import 'package:liza/widgets/adaptive_dialogs/adaptive_dialog_action.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 export 'package:liza/utils/support_intent.dart';
 
@@ -54,7 +55,7 @@ Future<void> openSupportChat(
     activeClient.homeserver?.host,
   );
   final store = matrix.store;
-  final messenger = ScaffoldMessenger.maybeOf(context);
+  final messenger = AppToastMessenger.of(context);
   final errorText = L10n.of(context).oopsSomethingWentWrong;
   // Тот же предикат, что у SDK внутри startDirectChat: DM есть → initial_state
   // не применится, интент ставим отдельным PUT.
@@ -101,7 +102,7 @@ Future<void> openSupportChat(
     final roomId = result.result;
     if (roomId == null || !context.mounted) return;
     if (intentFailed) {
-      messenger?.showSnackBar(SnackBar(content: Text(errorText)));
+      messenger.show(errorText, tone: AppToastTone.error);
     }
     if (composerDraft != null) {
       await writeComposerDraft(store, roomId, composerDraft);

@@ -8,6 +8,7 @@ import 'package:liza/utils/formatting_text_controller.dart';
 import 'package:liza/utils/scheduled_message_content.dart';
 import 'package:liza/utils/scheduled_messages.dart';
 import 'scheduled_messages.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 Future<void> openScheduledMessagesForRoom(
   BuildContext context,
@@ -84,8 +85,10 @@ class _ScheduledMessagesPageState extends State<ScheduledMessagesPage> {
       await _refresh();
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).scheduledMessageError)),
+        showAppToast(
+          context,
+          L10n.of(context).scheduledMessageError,
+          tone: AppToastTone.error,
         );
       }
       await _refresh();

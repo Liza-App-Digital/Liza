@@ -7,6 +7,7 @@ import 'package:cross_file/cross_file.dart';
 import 'package:matrix/matrix.dart';
 import 'package:video_compress/video_compress.dart';
 
+import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/xfile_mime.dart';
 
@@ -80,24 +81,51 @@ Future<Uint8List?> videoThumbnailFrameGuarded(
   }
 }
 
+/// Вычисляет визуальные размеры видео с учётом особенности `video_compress`
+/// на Android (для повернутых на 90°/270° портретных роликов `width` и
+/// `height` приходят местами, а для горизонтальных `0°`/`180°` — как есть).
+({int? width, int? height}) resolveAndroidVideoDimensions({
+  required int? width,
+  required int? height,
+  required int? orientation,
+  required bool isAndroid,
+}) {
+  final swap =
+      isAndroid &&
+      (orientation == null || orientation == 90 || orientation == 270);
+  return (
+    width: swap ? height : width,
+    height: swap ? width : height,
+  );
+}
+
+/// Декодирует байты постера нативным кодеком и возвращает размеры кадра либо
+/// `null` для битых/пустых байт.
+Future<MediaDimensions?> decodeVideoThumbnailDimensions(
+  Uint8List? bytes,
+) async {
+  if (bytes == null || bytes.isEmpty) return null;
+  try {
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    final w = frame.image.width;
+    final h = frame.image.height;
+    frame.image.dispose();
+    codec.dispose();
+    if (w > 0 && h > 0) return (width: w, height: h);
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// true, если байты — валидная, декодируемая нативным кодеком картинка.
 /// Битый/усечённый (но непустой) JPEG иначе улетел бы в `info.thumbnail_url`
 /// и у получателя/отправителя превратился бы в «битую картинку»
 /// (`broken_image`, см. `mxc_image.dart`). Используется как гейт постера
 /// видео перед заливкой.
-Future<bool> videoThumbnailBytesDecode(Uint8List? bytes) async {
-  if (bytes == null || bytes.isEmpty) return false;
-  try {
-    final codec = await ui.instantiateImageCodec(bytes);
-    final frame = await codec.getNextFrame();
-    final ok = frame.image.width > 0 && frame.image.height > 0;
-    frame.image.dispose();
-    codec.dispose();
-    return ok;
-  } catch (_) {
-    return false;
-  }
-}
+Future<bool> videoThumbnailBytesDecode(Uint8List? bytes) async =>
+    (await decodeVideoThumbnailDimensions(bytes)) != null;
 
 extension ResizeVideo on XFile {
   /// Считывает метаданные (и при необходимости перекодирует) видео-файл
@@ -160,11 +188,12 @@ extension ResizeVideo on XFile {
     final outputPath = mediaInfo?.file?.path;
     if (outputPath != null) onOutputPath?.call(outputPath);
 
-    // На Android width и height возвращаются перевёрнутыми для portrait-видео:
-    // https://github.com/jonataslaw/VideoCompress/issues/172
-    // Workaround применяем для обоих веток (с компрессией и без), потому что
-    // источник перепутывания — нативный API, а не сама компрессия.
-    final swap = PlatformInfos.isAndroid;
+    final dims = resolveAndroidVideoDimensions(
+      width: mediaInfo?.width,
+      height: mediaInfo?.height,
+      orientation: mediaInfo?.orientation,
+      isAndroid: PlatformInfos.isAndroid,
+    );
     final transcoded = compress && mediaInfo?.file != null;
     final bytes = (await mediaInfo?.file?.readAsBytes()) ?? await readAsBytes();
     return MatrixVideoFile(
@@ -176,8 +205,8 @@ extension ResizeVideo on XFile {
         bytes: bytes,
         transcoded: transcoded,
       ),
-      width: swap ? mediaInfo?.height : mediaInfo?.width,
-      height: swap ? mediaInfo?.width : mediaInfo?.height,
+      width: dims.width,
+      height: dims.height,
       duration: mediaInfo?.duration?.round(),
     );
   }
@@ -207,15 +236,17 @@ extension ResizeVideo on XFile {
     // кадр (t=0) и ВАЛИДИРУЕМ его декодом — без проверки непустой-но-битый JPEG
     // уходил в info.thumbnail_url и рисовался «битой картинкой» у получателя.
     var bytes = await _frameAt(src, 0);
-    if (!await videoThumbnailBytesDecode(bytes)) {
+    var dims = await decodeVideoThumbnailDimensions(bytes);
+    if (dims == null) {
       // Повтор ~на 1 секунде обходит чёрный/битый keyframe в начале ролика.
       // Позиция — платформенная: единица аргумента у плагина разная.
       bytes = await _frameAt(
         src,
         videoThumbnailRetryPositionFor(defaultTargetPlatform),
       );
+      dims = await decodeVideoThumbnailDimensions(bytes);
     }
-    if (!await videoThumbnailBytesDecode(bytes)) {
+    if (dims == null) {
       // Лучше без постера (получатель увидит BlurHash), чем битый постер.
       Logs().w(
         'Video thumbnail не декодируется — отправляем без постера '
@@ -223,6 +254,11 @@ extension ResizeVideo on XFile {
       );
       return null;
     }
-    return MatrixImageFile(bytes: bytes!, name: name);
+    return MatrixImageFile(
+      bytes: bytes!,
+      name: name,
+      width: dims.width,
+      height: dims.height,
+    );
   }
 }

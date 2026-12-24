@@ -139,13 +139,31 @@ abstract class LizaThemes {
         color: colorScheme.primary,
         refreshBackgroundColor: colorScheme.primaryContainer,
       ),
-      snackBarTheme: isColumnMode
-          ? const SnackBarThemeData(
-              showCloseIcon: true,
-              behavior: SnackBarBehavior.floating,
-              width: LizaThemes.columnWidth * 1.5,
-            )
-          : const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+      snackBarTheme: SnackBarThemeData(
+        showCloseIcon: false,
+        behavior: SnackBarBehavior.floating,
+        elevation: 6,
+        backgroundColor: brightness == Brightness.dark
+            ? colorScheme.surfaceContainerHighest
+            : colorScheme.inverseSurface,
+        contentTextStyle: TextStyle(
+          color: brightness == Brightness.dark
+              ? colorScheme.onSurface
+              : colorScheme.onInverseSurface,
+        ),
+        actionTextColor: brightness == Brightness.dark
+            ? colorScheme.primary
+            : colorScheme.inversePrimary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+            color: brightness == Brightness.dark
+                ? colorScheme.outlineVariant.withAlpha(110)
+                : colorScheme.onInverseSurface.withAlpha(28),
+          ),
+        ),
+        width: isColumnMode ? 420 : null,
+      ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
           backgroundColor: colorScheme.secondaryContainer,

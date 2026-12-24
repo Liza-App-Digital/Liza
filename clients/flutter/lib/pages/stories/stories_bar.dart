@@ -73,6 +73,8 @@ class _StoriesBarState extends State<StoriesBar>
   /// Активность личных чатов для блока «частые собеседники». Считается в
   /// [FrequentContactsCache] (TTL, без сети), build только ранжирует.
   List<DmActivity> _dmActivity = const [];
+  static const _contactsWait = Duration(seconds: 2);
+  Future<List<DmActivity>>? _lateContacts;
 
   /// Все годные личные чаты (без окна и порога сообщений): из них берётся
   /// категория «онлайн» — человек онлайн виден, даже если давно не переписывались.
@@ -534,7 +536,14 @@ class _StoriesBarState extends State<StoriesBar>
     }
     var activity = _dmActivity;
     try {
-      activity = await FrequentContactsCache.instance.refreshIfStale(client);
+      final counting = FrequentContactsCache.instance.refreshIfStale(client);
+      activity = await counting.timeout(
+        _contactsWait,
+        onTimeout: () {
+          unawaited(_applyContactsLate(client, counting));
+          return _dmActivity;
+        },
+      );
     } catch (e, s) {
       Logs().w('[StoriesBar] частые собеседники не посчитаны', e, s);
     }
@@ -558,6 +567,23 @@ class _StoriesBarState extends State<StoriesBar>
     unawaited(_seedPresence(client, people));
     _requestRoles(people);
     _scheduleProbe();
+  }
+
+  /// Подсчёт собеседников не держит ленту и повтор упавших комнат: не успел —
+  /// их порядок применится, когда посчитается.
+  Future<void> _applyContactsLate(
+    Client client,
+    Future<List<DmActivity>> counting,
+  ) async {
+    if (identical(_lateContacts, counting)) return;
+    _lateContacts = counting;
+    try {
+      final activity = await counting;
+      if (!mounted || Matrix.of(context).client != client) return;
+      setState(() => _dmActivity = activity);
+    } catch (e, s) {
+      Logs().w('[StoriesBar] частые собеседники не посчитаны', e, s);
+    }
   }
 
   /// Замер `stories_feed_open` — через минуту после показа ленты, не чаще
@@ -845,8 +871,7 @@ class _StoriesBarState extends State<StoriesBar>
     final companyAgents = inCompanyScope && allowedAgents != null
         ? [
             for (final d in scopedCandidates)
-              if (allowedAgents.contains(d.userId) &&
-                  !shown.contains(d.userId))
+              if (allowedAgents.contains(d.userId) && !shown.contains(d.userId))
                 d,
           ]
         : const <DmActivity>[];

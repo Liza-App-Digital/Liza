@@ -25,6 +25,7 @@ import 'package:liza/utils/file_selector.dart';
 import 'package:liza/utils/heic_converter.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
+import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/mp4_faststart.dart';
@@ -42,6 +43,7 @@ import 'package:liza/utils/video_thumbnail.dart';
 import 'package:liza/utils/xfile_mime.dart';
 import 'package:liza/widgets/adaptive_dialogs/adaptive_dialog_action.dart';
 import 'package:liza/widgets/adaptive_dialogs/dialog_text_field.dart';
+import 'package:liza/widgets/app_toast.dart';
 import '../../utils/resize_video.dart';
 
 /// `extraContent` для одного файла альбома. Вынесено из `_send` чистой функцией
@@ -233,8 +235,8 @@ class SendFileDialogState extends State<SendFileDialog> {
   /// удаление элемента из середины списка не путало миниатюры соседних файлов.
   final Map<XFile, Future<Uint8List>> _previewBytes = Map.identity();
   final Map<XFile, Future<int>> _fileSizes = Map.identity();
-  final Map<XFile, MatrixImageFile?> _videoThumbnails = Map.identity();
-  final Map<XFile, Completer<MatrixImageFile?>> _videoThumbnailCompleters =
+  final Map<XFile, VideoSendMeta> _videoMetas = Map.identity();
+  final Map<XFile, Completer<VideoSendMeta>> _videoMetaCompleters =
       Map.identity();
   Future<String>? _combinedSizeFuture;
 
@@ -268,10 +270,7 @@ class SendFileDialogState extends State<SendFileDialog> {
   void _syncVideoCompleters() {
     if (!_allDesktopVideos) return;
     for (final file in _files) {
-      _videoThumbnailCompleters.putIfAbsent(
-        file,
-        Completer<MatrixImageFile?>.new,
-      );
+      _videoMetaCompleters.putIfAbsent(file, Completer<VideoSendMeta>.new);
     }
   }
 
@@ -282,7 +281,8 @@ class SendFileDialogState extends State<SendFileDialog> {
       return;
     }
     _combinedSizeFuture = Future.wait(snapshot.map(_fileSizeOf)).then(
-      (lengths) => lengths.fold<double>(0, (p, length) => p + length).sizeString,
+      (lengths) =>
+          lengths.fold<double>(0, (p, length) => p + length).sizeString,
     );
   }
 
@@ -299,11 +299,11 @@ class SendFileDialogState extends State<SendFileDialog> {
     if (_busy || index < 0 || index >= _files.length) return;
     setState(() {
       final removed = _files.removeAt(index);
-      final completer = _videoThumbnailCompleters.remove(removed);
+      final completer = _videoMetaCompleters.remove(removed);
       if (completer != null && !completer.isCompleted) {
-        completer.complete(null);
+        completer.complete(const VideoSendMeta());
       }
-      _videoThumbnails.remove(removed);
+      _videoMetas.remove(removed);
       if (!_atLimit) _overflowCount = 0;
       _refreshCombinedSize();
     });
@@ -405,24 +405,24 @@ class SendFileDialogState extends State<SendFileDialog> {
   }
 
   /// Плитка «+» и превью теперь живут в `AttachmentComposer`.
-  void _onVideoThumbnail(XFile file, MatrixImageFile? result) {
-    _videoThumbnails[file] = result;
-    final completer = _videoThumbnailCompleters[file];
+  void _onVideoMeta(XFile file, VideoSendMeta result) {
+    _videoMetas[file] = result;
+    final completer = _videoMetaCompleters[file];
     if (completer != null && !completer.isCompleted) {
       completer.complete(result);
     }
     if (mounted) setState(() {});
   }
 
-  Future<Map<int, MatrixImageFile?>> _prepareVideoThumbnails() async {
-    final thumbs = <int, MatrixImageFile?>{};
+  Future<Map<int, VideoSendMeta>> _prepareVideoMetas() async {
+    final metas = <int, VideoSendMeta>{};
     for (var i = 0; i < _files.length; i++) {
       final file = _files[i];
       if (!isVideoMime(resolveXFileMime(file))) continue;
       if (kIsWeb) {
-        thumbs[i] = await generateWebVideoThumbnail(file);
+        metas[i] = await extractWebVideoMetadata(file);
       } else if (_isDesktop) {
-        final completer = _videoThumbnailCompleters[file];
+        final completer = _videoMetaCompleters[file];
         if (completer != null && !completer.isCompleted) {
           try {
             await completer.future.timeout(const Duration(seconds: 40));
@@ -430,10 +430,10 @@ class SendFileDialogState extends State<SendFileDialog> {
             // Отправим без постера, у получателя есть fallback.
           }
         }
-        thumbs[i] = _videoThumbnails[file];
+        metas[i] = _videoMetas[file] ?? const VideoSendMeta();
       }
     }
-    return thumbs;
+    return metas;
   }
 
   Future<void> _schedule() async {
@@ -460,13 +460,13 @@ class SendFileDialogState extends State<SendFileDialog> {
       final queue = ScheduledMessages(room);
       var accepted = 0;
       List<XFile>? sources;
-      var thumbs = <int, MatrixImageFile?>{};
+      var videoMetas = <int, VideoSendMeta>{};
       final saved = await retryScheduledMedia(context, () async {
         if (isDeletedBotDm(room) || !room.otherPartyCanReceiveMessages) {
           throw OtherPartyCanNotReceiveMessages();
         }
         if (sources == null) {
-          thumbs = await _prepareVideoThumbnails();
+          videoMetas = await _prepareVideoMetas();
           var converted = await convertHeicFiles(filesSnapshot);
           if (_compress) {
             converted = await compressImagesForSending(converted);
@@ -493,7 +493,8 @@ class SendFileDialogState extends State<SendFileDialog> {
               final length = await source.length();
               final mime = resolveXFileMime(source);
               MatrixFile file;
-              var thumbnail = thumbs[accepted];
+              final videoMeta = videoMetas[accepted];
+              var thumbnail = videoMeta?.thumbnail;
               if (isVideoMime(mime) && PlatformInfos.isMobile) {
                 if (!_compress && length > maxSize) {
                   throw FileTooBigMatrixException(length, maxSize);
@@ -524,7 +525,9 @@ class SendFileDialogState extends State<SendFileDialog> {
                     name: source.name,
                     mimeType: mime,
                   ).detectFileType;
-                  if (file is MatrixImageFile) {
+                  if (file is MatrixVideoFile && videoMeta != null) {
+                    file = _applyVideoMeta(file, videoMeta);
+                  } else if (file is MatrixImageFile) {
                     file = await MatrixImageFile.create(
                       bytes: bytes,
                       name: source.name,
@@ -537,11 +540,14 @@ class SendFileDialogState extends State<SendFileDialog> {
               if (_isDesktop && file is MatrixVideoFile) {
                 final fast = Mp4Faststart.process(file.bytes);
                 if (fast != null) {
-                  file = MatrixFile(
+                  file = MatrixVideoFile(
                     bytes: fast,
                     name: file.name,
                     mimeType: file.mimeType,
-                  ).detectFileType;
+                    width: file.width,
+                    height: file.height,
+                    duration: file.duration,
+                  );
                 }
               }
               if (file.bytes.length > maxSize) {
@@ -593,9 +599,9 @@ class SendFileDialogState extends State<SendFileDialog> {
       sendRunsForTest++;
       return true;
     }());
-    final scaffoldMessenger = ScaffoldMessenger.of(
-      widget.outerContext.mounted ? widget.outerContext : context,
-    );
+    final hostCtx = widget.outerContext.mounted ? widget.outerContext : context;
+    final scaffoldMessenger = ScaffoldMessenger.of(hostCtx);
+    final toastOverlay = Overlay.maybeOf(hostCtx, rootOverlay: true);
     final l10n = L10n.of(context);
     final theme = Theme.of(context);
     final filesSnapshot = List<XFile>.from(_files);
@@ -606,7 +612,7 @@ class SendFileDialogState extends State<SendFileDialog> {
           !widget.room.otherPartyCanReceiveMessages) {
         throw OtherPartyCanNotReceiveMessages();
       }
-      final videoThumbnails = await _prepareVideoThumbnails();
+      final videoMetas = await _prepareVideoMetas();
       if (mounted) {
         Navigator.of(context, rootNavigator: false).pop();
       }
@@ -617,13 +623,14 @@ class SendFileDialogState extends State<SendFileDialog> {
         groupMedia: _groupMedia,
         captionText: captionText,
         scaffoldMessenger: scaffoldMessenger,
+        overlay: toastOverlay,
         l10n: l10n,
         theme: theme,
         inReplyTo: widget.inReplyTo,
         threadRootEventId: widget.threadRootEventId,
         threadLastEventId: widget.threadLastEventId,
         onUnsentText: widget.onUnsentText,
-        videoThumbnails: videoThumbnails,
+        videoMetas: videoMetas,
       );
     } catch (e) {
       final host = widget.room.client.homeserver?.host;
@@ -638,19 +645,14 @@ class SendFileDialogState extends State<SendFileDialog> {
       final trailingText = splitCaption(captionText).trailingText;
       if (trailingText != null) widget.onUnsentText?.call(trailingText);
       scaffoldMessenger.clearSnackBars();
-      scaffoldMessenger.showSnackBar(
-        SnackBar(
-          backgroundColor: theme.colorScheme.errorContainer,
-          closeIconColor: theme.colorScheme.onErrorContainer,
-          content: Text(
-            _isTransientUploadError(e)
-                ? l10n.uploadFailedTryFromMessage
-                : e.toLocalizedString(scaffoldMessenger.context),
-            style: TextStyle(color: theme.colorScheme.onErrorContainer),
-          ),
-          duration: const Duration(seconds: 30),
-          showCloseIcon: true,
-        ),
+      showAppToastFromHost(
+        overlay: toastOverlay,
+        fallbackMessenger: scaffoldMessenger,
+        message: _isTransientUploadError(e)
+            ? l10n.uploadFailedTryFromMessage
+            : e.toLocalizedString(scaffoldMessenger.context),
+        tone: AppToastTone.error,
+        duration: const Duration(seconds: 6),
       );
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -742,7 +744,7 @@ class SendFileDialogState extends State<SendFileDialog> {
                             file: file,
                             width: w,
                             height: h,
-                            onResult: (img) => _onVideoThumbnail(file, img),
+                            onResult: (meta) => _onVideoMeta(file, meta),
                           )
                         : null,
                   ),
@@ -790,6 +792,16 @@ class SendFileDialogState extends State<SendFileDialog> {
   }
 }
 
+MatrixVideoFile _applyVideoMeta(MatrixVideoFile file, VideoSendMeta meta) =>
+    MatrixVideoFile(
+      bytes: file.bytes,
+      name: file.name,
+      mimeType: file.mimeType,
+      width: file.width ?? meta.width ?? meta.thumbnail?.width,
+      height: file.height ?? meta.height ?? meta.thumbnail?.height,
+      duration: file.duration ?? meta.durationMs,
+    );
+
 /// Единый исполнитель отправки серии файлов для `SendFileDialog` и Шага 2
 /// `ShareScaffoldDialog` (через `ConfirmedShareSubmission` в `ChatPage`).
 Future<void> executeAttachmentSend({
@@ -798,6 +810,7 @@ Future<void> executeAttachmentSend({
   required bool compress,
   required String captionText,
   required ScaffoldMessengerState scaffoldMessenger,
+  OverlayState? overlay,
   required L10n l10n,
   required ThemeData theme,
   bool groupMedia = true,
@@ -806,6 +819,7 @@ Future<void> executeAttachmentSend({
   String? threadLastEventId,
   ValueChanged<String>? onUnsentText,
   Map<int, MatrixImageFile?> videoThumbnails = const {},
+  Map<int, VideoSendMeta> videoMetas = const {},
 }) async {
   if (files.isEmpty) return;
   final client = room.client;
@@ -871,6 +885,11 @@ Future<void> executeAttachmentSend({
       );
       if (!preEmitBubbles) continue;
       notHandedToSdk.add(txid);
+      final preMeta = videoMetas[i];
+      final preThumb = preMeta?.thumbnail ?? videoThumbnails[i];
+      final preW = preMeta?.width ?? preThumb?.width;
+      final preH = preMeta?.height ?? preThumb?.height;
+      final preDur = preMeta?.durationMs;
       await emitPendingAttachment(
         room,
         buildPendingAttachmentSync(
@@ -881,7 +900,13 @@ Future<void> executeAttachmentSend({
             mime ?? 'application/octet-stream',
           ),
           name: xfile.name,
-          info: {'mimetype': mime, 'size': await xfile.length()},
+          info: {
+            'mimetype': mime,
+            'size': await xfile.length(),
+            if (preW != null && preW > 0) 'w': preW,
+            if (preH != null && preH > 0) 'h': preH,
+            if (preDur != null && preDur > 0) 'duration': preDur,
+          },
           extraContent: buildAlbumExtra(
             albumIds: albumIds,
             index: i,
@@ -928,8 +953,14 @@ Future<void> executeAttachmentSend({
         );
       }
 
+      VideoSendMeta? resolvedVideoMeta;
       if (isVideo && !PlatformInfos.isMobile) {
-        thumbnail = videoThumbnails[index];
+        resolvedVideoMeta = videoMetas[index];
+        if (kIsWeb &&
+            (resolvedVideoMeta == null || !resolvedVideoMeta.hasAny)) {
+          resolvedVideoMeta = await extractWebVideoMetadata(xfile);
+        }
+        thumbnail = resolvedVideoMeta?.thumbnail ?? videoThumbnails[index];
       }
 
       if (PlatformInfos.isMobile && isVideo) {
@@ -979,6 +1010,11 @@ Future<void> executeAttachmentSend({
             name: xfile.name,
             mimeType: mimeType,
           ).detectFileType;
+          if (file is MatrixVideoFile && resolvedVideoMeta != null) {
+            file = _applyVideoMeta(file, resolvedVideoMeta);
+          } else if (file is MatrixVideoFile && thumbnail != null) {
+            file = _applyVideoMeta(file, VideoSendMeta(thumbnail: thumbnail));
+          }
         }
       }
 
@@ -996,11 +1032,14 @@ Future<void> executeAttachmentSend({
             'Faststart: moov перенесён в начало для ${file.name} '
             '(${file.bytes.length} байт)',
           );
-          file = MatrixFile(
+          file = MatrixVideoFile(
             bytes: fast,
             name: file.name,
             mimeType: file.mimeType,
-          ).detectFileType;
+            width: file.width,
+            height: file.height,
+            duration: file.duration,
+          );
         }
       }
 
@@ -1063,10 +1102,11 @@ Future<void> executeAttachmentSend({
           }
           uploadProgress.pause();
           final retryAfter = Duration(milliseconds: retryAfterMs + 1000);
-          scaffoldMessenger.showSnackBar(
-            SnackBar(
-              content: Text(l10n.serverLimitReached(retryAfter.inSeconds)),
-            ),
+          showAppToastFromHost(
+            overlay: overlay,
+            fallbackMessenger: scaffoldMessenger,
+            message: l10n.serverLimitReached(retryAfter.inSeconds),
+            tone: AppToastTone.info,
           );
           await Future.delayed(retryAfter);
           uploadProgress.reset();
@@ -1197,17 +1237,12 @@ Future<void> executeAttachmentSend({
             '${result.retryable > 0 ? ' ${l10n.albumNotSentRetryHint}' : ''}'
             '$reason';
       }
-      scaffoldMessenger.showSnackBar(
-        SnackBar(
-          backgroundColor: theme.colorScheme.errorContainer,
-          closeIconColor: theme.colorScheme.onErrorContainer,
-          content: Text(
-            message,
-            style: TextStyle(color: theme.colorScheme.onErrorContainer),
-          ),
-          duration: const Duration(seconds: 10),
-          showCloseIcon: true,
-        ),
+      showAppToastFromHost(
+        overlay: overlay,
+        fallbackMessenger: scaffoldMessenger,
+        message: message,
+        tone: AppToastTone.error,
+        duration: const Duration(seconds: 6),
       );
     }
   } catch (e) {
@@ -1221,19 +1256,14 @@ Future<void> executeAttachmentSend({
     final text = trailingText;
     if (text != null) onUnsentText?.call(text);
     scaffoldMessenger.clearSnackBars();
-    scaffoldMessenger.showSnackBar(
-      SnackBar(
-        backgroundColor: theme.colorScheme.errorContainer,
-        closeIconColor: theme.colorScheme.onErrorContainer,
-        content: Text(
-          _isTransientUploadError(e)
-              ? l10n.uploadFailedTryFromMessage
-              : e.toLocalizedString(scaffoldMessenger.context),
-          style: TextStyle(color: theme.colorScheme.onErrorContainer),
-        ),
-        duration: const Duration(seconds: 30),
-        showCloseIcon: true,
-      ),
+    showAppToastFromHost(
+      overlay: overlay,
+      fallbackMessenger: scaffoldMessenger,
+      message: _isTransientUploadError(e)
+          ? l10n.uploadFailedTryFromMessage
+          : e.toLocalizedString(scaffoldMessenger.context),
+      tone: AppToastTone.error,
+      duration: const Duration(seconds: 6),
     );
   } finally {
     banner?.dismiss();
@@ -1333,7 +1363,7 @@ class _VideoThumbnailView extends StatefulWidget {
   final XFile file;
   final double width;
   final double height;
-  final void Function(MatrixImageFile?) onResult;
+  final void Function(VideoSendMeta) onResult;
 
   const _VideoThumbnailView({
     required this.file,
@@ -1421,19 +1451,44 @@ class _VideoThumbnailViewState extends State<_VideoThumbnailView> {
         if (_disposed) return;
         bytes = await player.screenshot(format: 'image/jpeg');
       }
+      final durationMs = duration.inMilliseconds > 0
+          ? duration.inMilliseconds
+          : null;
       if (bytes != null && bytes.length >= 8192) {
         captured = bytes;
-        widget.onResult(MatrixImageFile(bytes: bytes, name: 'thumbnail.jpg'));
+        final shotDims = parseImageDimensions(bytes);
+        final w = shotDims?.width ?? player.state.width;
+        final h = shotDims?.height ?? player.state.height;
+        widget.onResult(
+          VideoSendMeta(
+            thumbnail: MatrixImageFile(
+              bytes: bytes,
+              name: 'thumbnail.jpg',
+              mimeType: 'image/jpeg',
+              width: w,
+              height: h,
+            ),
+            width: w,
+            height: h,
+            durationMs: durationMs,
+          ),
+        );
       } else {
         Logs().w(
           'Send video thumbnail: suspicious screenshot '
           '(${bytes?.length} bytes) for ${widget.file.name}',
         );
-        widget.onResult(null);
+        widget.onResult(
+          VideoSendMeta(
+            width: player.state.width,
+            height: player.state.height,
+            durationMs: durationMs,
+          ),
+        );
       }
     } catch (e, s) {
       Logs().w('Send video thumbnail extraction failed', e, s);
-      if (!_disposed) widget.onResult(null);
+      if (!_disposed) widget.onResult(const VideoSendMeta());
     } finally {
       if (!_disposed) {
         _player = null;

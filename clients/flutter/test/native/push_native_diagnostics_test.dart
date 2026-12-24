@@ -15,6 +15,12 @@ void main() {
   // AC:RL-push-native-diagnostics/8
   // ledger:RL-push-clearing-alert-v2
   // AC:RL-push-clearing-alert-v2/6 — nse_handler.swift: пуш снятия v2
+  // ledger:RL-push-group-chat-title
+  // AC:RL-push-group-chat-title/1
+  // AC:RL-push-group-chat-title/2
+  // AC:RL-push-group-chat-title/3
+  // AC:RL-push-group-chat-title/4
+  // AC:RL-push-group-chat-title/5 — nse_handler.swift: заголовок чата в группе
   // AC:RL-push-native-diagnostics/14
   // AC:RL-push-native-diagnostics/15
   // AC:RL-push-native-diagnostics/16

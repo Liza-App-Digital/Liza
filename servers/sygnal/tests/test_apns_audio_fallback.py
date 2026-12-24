@@ -46,13 +46,9 @@ class AudioFallbackTest(unittest.TestCase):
                         original = copy.deepcopy(content)
                         result = self.payload(content, group=group)
                         alert = result["aps"]["alert"]
-                        self.assertEqual(
-                            alert["loc-key"],
-                            "MSG_FROM_USER_IN_ROOM" if group else "MSG_FROM_USER",
-                        )
-                        self.assertEqual(
-                            alert["loc-args"], ["Alice", "Team"] if group else ["Alice"]
-                        )
+                        self.assertEqual(alert["loc-key"], "MSG_FROM_USER")
+                        self.assertEqual(alert["loc-args"], ["Alice"])
+                        self.assertEqual(alert.get("title"), "Team" if group else None)
                         self.assertNotIn("recording.ogg", json.dumps(result))
                         self.assertEqual(result["content"].get("voice", False), voice)
                         self.assertEqual(content, original)
@@ -80,11 +76,7 @@ class AudioFallbackTest(unittest.TestCase):
                             result = self.payload(content, group=group)
                             self.assertEqual(
                                 result["aps"]["alert"]["loc-key"],
-                                (
-                                    "MSG_FROM_USER_IN_ROOM_WITH_CONTENT"
-                                    if group
-                                    else "MSG_FROM_USER_WITH_CONTENT"
-                                ),
+                                "MSG_FROM_USER_WITH_CONTENT",
                             )
                             self.assertEqual(
                                 result["aps"]["alert"]["loc-args"][-1], "Caption"

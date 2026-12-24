@@ -14,6 +14,7 @@ import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/platform_infos.dart';
 import 'login_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class Login extends StatefulWidget {
   final Client client;
@@ -234,8 +235,10 @@ class LoginController extends State<Login> {
       ),
     );
     if (success.error == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).passwordHasBeenChanged)),
+      showAppToast(
+        context,
+        L10n.of(context).passwordHasBeenChanged,
+        tone: AppToastTone.success,
       );
       usernameController.text = input;
       passwordController.text = password;

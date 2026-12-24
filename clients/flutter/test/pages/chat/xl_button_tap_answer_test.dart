@@ -21,6 +21,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/xl_buttons_content.dart';
 import 'package:liza/pages/chat/external_link_web_view.dart';
 import 'package:liza/utils/bot_callback.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/test_client.dart';
 import '../../utils/registered_bot_test_transport.dart';
@@ -231,6 +232,7 @@ void main() {
     await tester.pump(const Duration(seconds: 1, milliseconds: 100));
     expect(spinnerIn('Пицца'), findsNothing);
     expect(checkIn('Пицца'), findsOneWidget);
+    expect(find.byType(AppToastPill), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
   });
 
@@ -268,10 +270,19 @@ void main() {
     await tester.pump(const Duration(seconds: 16));
   });
 
-  for (final (name, configure) in <(String, void Function(_Api))>[
-    ('ответ 5xx', (api) => api.tapStatus = 500),
-    ('нет ответа 10 с (таймаут)', (api) => api.hangTap = Completer<void>()),
-  ]) {
+  for (final (name, configure, wait)
+      in <(String, void Function(_Api), Duration)>[
+        (
+          'ответ 5xx',
+          (api) => api.tapStatus = 500,
+          const Duration(milliseconds: 200),
+        ),
+        (
+          'нет ответа 10 с (таймаут)',
+          (api) => api.hangTap = Completer<void>(),
+          const Duration(seconds: 10, milliseconds: 100),
+        ),
+      ]) {
     testWidgets('сбой отправки ($name) → ошибка пользователю, галочки нет', (
       tester,
     ) async {
@@ -281,7 +292,7 @@ void main() {
       await show(tester, room);
 
       await tap(tester, 'Пицца');
-      await tester.pump(const Duration(seconds: 10, milliseconds: 100));
+      await tester.pump(wait);
       await tester.pump();
       expect(
         find.text('Не удалось отправить нажатие кнопки. Попробуйте ещё раз.'),
@@ -307,7 +318,7 @@ void main() {
     });
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.widgetWithText(SnackBar, 'Готово'), findsOneWidget);
+    expect(find.widgetWithText(AppToastPill, 'Готово'), findsOneWidget);
     expect(spinnerIn('Пицца'), findsNothing);
     expect(checkIn('Пицца'), findsOneWidget);
     expect(BotCallbackAnswers.of(client).pendingCount, 0);
@@ -329,6 +340,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Суши закончились'), findsOneWidget);
+    expect(find.byType(AppToastPill), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
     await tester.tap(find.text('Ок'));
     await tester.pump();
@@ -365,7 +377,7 @@ void main() {
     answer(client, {...base('1'), 'text': 'Принято'});
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.widgetWithText(SnackBar, 'Принято'), findsOneWidget);
+    expect(find.widgetWithText(AppToastPill, 'Принято'), findsOneWidget);
     await tester.pump(const Duration(seconds: 16));
   });
 
@@ -390,6 +402,7 @@ void main() {
     });
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AppToastPill), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
     expect(spinnerIn('Пицца'), findsOneWidget);
     expect(BotCallbackAnswers.of(client).pendingCount, 1);

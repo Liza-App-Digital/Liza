@@ -14,6 +14,7 @@ import 'package:liza/utils/invite_contacts.dart';
 import 'package:liza/utils/invite_with_timeout.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/interactive_bot_permissions.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -39,6 +40,7 @@ class _InviteScope {
     required List<AvailableBot>? available,
     required Set<String> hidden,
     required Set<String> agents,
+    this.roomMemberships = const {},
   }) : _privateBots = hidden,
        available = root == null
            ? available
@@ -54,6 +56,7 @@ class _InviteScope {
   final Set<String> members;
   final List<AvailableBot>? available;
   final Set<String> _privateBots;
+  final Map<String, Membership> roomMemberships;
   // В личном каталоге корпоративный агент может быть частным ботом.
   // Исключение действует только в рабочем чате и только при подтверждении
   // Synapse и Bot API для одного корня.
@@ -75,12 +78,35 @@ class _InviteScope {
       knownBots.contains(id) || isAgentAddress(id) || matrix.isBotOrAiUser(id);
 
   bool isParticipant(String id) {
+    if (mode == CompanyInviteMode.toCompany && members.contains(id)) {
+      return true;
+    }
+    final remote = roomMemberships[id];
+    if (remote == Membership.join ||
+        remote == Membership.invite ||
+        remote == Membership.knock) {
+      return true;
+    }
     final membership = room
         .getState(EventTypes.RoomMember, id)
         ?.content
         .tryGet<String>('membership');
     return const {'join', 'invite', 'knock'}.contains(membership);
   }
+
+  Set<String> get activeParticipantIds => {
+    for (final u in room.getParticipants())
+      if (u.membership == Membership.join ||
+          u.membership == Membership.invite ||
+          u.membership == Membership.knock)
+        u.id,
+    for (final entry in roomMemberships.entries)
+      if (entry.value == Membership.join ||
+          entry.value == Membership.invite ||
+          entry.value == Membership.knock)
+        entry.key,
+    if (mode == CompanyInviteMode.toCompany) ...members,
+  };
 
   List<Profile> filter(MatrixState matrix, Iterable<Profile> candidates) =>
       filterSearchProfilesByScope(
@@ -116,10 +142,22 @@ class InvitationSelectionController extends State<InvitationSelection> {
   BotInteractiveApi? _api;
   _InviteScope? _scope;
   Map<String, Profile> _memberProfiles = const {};
+  Map<String, Membership> _roomMemberships = const {};
   bool scopeError = false;
   bool get scopeLoading => _scope == null && !scopeError;
   CompanyInviteMode? get inviteMode => _scope?.mode;
   String? get companySpaceId => _scope?.root;
+
+  Map<String, Membership> get knownRoomMemberships {
+    final scope = _scope;
+    if (scope == null) return const {};
+    return {
+      if (scope.mode == CompanyInviteMode.toCompany)
+        for (final id in scope.members) id: Membership.join,
+      ...scope.roomMemberships,
+      ..._roomMemberships,
+    };
+  }
 
   Room? get companySpaceRoom {
     final root = companySpaceId;
@@ -197,6 +235,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     _scope = null;
     scopeError = false;
     _memberProfiles = const {};
+    _roomMemberships = const {};
     _clearSearch();
   }
 
@@ -259,6 +298,14 @@ class InvitationSelectionController extends State<InvitationSelection> {
         _foreignBots(api),
       ).wait;
       if (!_canPublish(api)) return null;
+      final inviteeMemberships =
+          invitee != null && root != null && root == room.id
+          ? await _fetchRoomMemberships(api, room, const [
+              Membership.invite,
+              Membership.knock,
+            ])
+          : const <String, Membership>{};
+      if (!_canPublish(api)) return null;
       final scope = _InviteScope(
         room: room,
         root: root,
@@ -266,6 +313,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
         agents: directory.agents,
         available: available,
         hidden: hidden,
+        roomMemberships: inviteeMemberships,
       );
       // В корпоративном чате сервер уже разделил людей и агентов. Для
       // внешнего контакта и личной группы проверяем также реестр ботов.
@@ -306,6 +354,9 @@ class InvitationSelectionController extends State<InvitationSelection> {
       setState(() => _scope = scope);
       if (scope.mode == CompanyInviteMode.toCompanyChat) {
         unawaited(_loadMemberProfiles(scope, api));
+        unawaited(_loadRoomMemberships(scope, api));
+      } else if (scope.mode == CompanyInviteMode.toCompany && invitee == null) {
+        unawaited(_loadRoomMemberships(scope, api));
       }
       if (currentSearchTerm.isNotEmpty) unawaited(_search());
       return scope;
@@ -338,6 +389,54 @@ class InvitationSelectionController extends State<InvitationSelection> {
     } catch (_) {
       return const {};
     }
+  }
+
+  /// Догружает фактический состав комнаты (join/invite/knock) напрямую с сервера,
+  /// не трогая onRoomState: при ленивой загрузке Matrix SDK в локальном кэше
+  /// комнаты может не быть федеративных или ожидающих приглашение участников.
+  Future<Map<String, Membership>> _fetchRoomMemberships(
+    BotInteractiveApi api,
+    Room room,
+    List<Membership> statuses,
+  ) async {
+    final lists = await Future.wait(
+      statuses.map((status) async {
+        try {
+          final events = await api.client.getMembersByRoom(
+            room.id,
+            membership: status,
+          );
+          if (events == null) return const <MapEntry<String, Membership>>[];
+          return [
+            for (final event in events)
+              if (event.stateKey != null && event.stateKey!.isNotEmpty)
+                MapEntry(event.stateKey!, status),
+          ];
+        } catch (_) {
+          // Не роняем экран при сбое вспомогательного запроса; остаются
+          // справочник компании с сервера и локальное состояние комнаты.
+          return const <MapEntry<String, Membership>>[];
+        }
+      }),
+    );
+    return {
+      for (final batch in lists)
+        for (final entry in batch) entry.key: entry.value,
+    };
+  }
+
+  Future<void> _loadRoomMemberships(
+    _InviteScope scope,
+    BotInteractiveApi api,
+  ) async {
+    final statuses = scope.mode == CompanyInviteMode.toCompany
+        ? const [Membership.invite, Membership.knock]
+        : const [Membership.join, Membership.invite, Membership.knock];
+    final loaded = await _fetchRoomMemberships(api, scope.room, statuses);
+    if (!_canPublish(api) || !identical(_scope, scope) || loaded.isEmpty) {
+      return;
+    }
+    setState(() => _roomMemberships = loaded);
   }
 
   Future<void> _loadMemberProfiles(
@@ -400,7 +499,12 @@ class InvitationSelectionController extends State<InvitationSelection> {
       companyAgentIds: scope.companyAgents,
       personalAvailableAgentIds: scope.personalAgents,
       existingRoomParticipants: {
-        for (final u in scope.room.getParticipants()) u.id,
+        ...scope.activeParticipantIds,
+        for (final entry in _roomMemberships.entries)
+          if (entry.value == Membership.join ||
+              entry.value == Membership.invite ||
+              entry.value == Membership.knock)
+            entry.key,
       },
       knownBotIds: scope.knownBots,
     );
@@ -469,56 +573,84 @@ class InvitationSelectionController extends State<InvitationSelection> {
     final l10n = L10n.of(context);
     setState(() => inviting = true);
     try {
-      final result = await showFutureLoadingDialog<String?>(
-        context: context,
-        future: () async {
-          final scope = await _refreshScope(invitee: id);
-          if (scope == null) return scopeError ? null : l10n.inviteScopeChanged;
-          bool allowed() =>
-              mounted &&
-              identical(scope, _scope) &&
-              _isCurrent(_api!) &&
-              original.root == scope.root &&
-              room.membership == Membership.join &&
-              !room.isDirectChat &&
-              !scope.isParticipant(id) &&
-              scope.filter(matrix, [Profile(userId: id)]).isNotEmpty;
-          if (!allowed()) return l10n.inviteScopeChanged;
-          if (wasBot || scope.isBot(matrix, id)) {
-            if (scope.available == null) return l10n.noConnectionToTheServer;
-            if (scope.botIds?.contains(id) != true) {
-              return l10n.inviteScopeChanged;
-            }
-            try {
-              if (!await inviteBotAsUser(room, id, stillAllowed: allowed)) {
-                return l10n.inviteScopeChanged;
+      final result =
+          await showFutureLoadingDialog<({String text, AppToastTone tone})?>(
+            context: context,
+            future: () async {
+              final scope = await _refreshScope(invitee: id);
+              if (scope == null) {
+                return scopeError
+                    ? null
+                    : (text: l10n.inviteScopeChanged, tone: AppToastTone.error);
               }
-            } on BotInviteLevelException catch (e) {
-              return e.invited
-                  ? l10n.botInviteLevelCheckFailed
-                  : l10n.botInviteLevelBlocked;
-            }
-          } else {
-            await room.inviteWithTimeout(id);
-          }
-          if (scope.mode == CompanyInviteMode.toCompany || room.isSpace) {
-            return l10n.companyInvitationSent;
-          }
-          return room.isChannel
-              ? l10n.channelInvitationSent
-              : l10n.contactHasBeenInvitedToTheGroup;
-        },
-      );
+              bool allowed() =>
+                  mounted &&
+                  identical(scope, _scope) &&
+                  _isCurrent(_api!) &&
+                  original.root == scope.root &&
+                  room.membership == Membership.join &&
+                  !room.isDirectChat &&
+                  !scope.isParticipant(id) &&
+                  scope.filter(matrix, [Profile(userId: id)]).isNotEmpty;
+              if (!allowed()) {
+                return (
+                  text: l10n.inviteScopeChanged,
+                  tone: AppToastTone.error,
+                );
+              }
+              if (wasBot || scope.isBot(matrix, id)) {
+                if (scope.available == null) {
+                  return (
+                    text: l10n.noConnectionToTheServer,
+                    tone: AppToastTone.error,
+                  );
+                }
+                if (scope.botIds?.contains(id) != true) {
+                  return (
+                    text: l10n.inviteScopeChanged,
+                    tone: AppToastTone.error,
+                  );
+                }
+                try {
+                  if (!await inviteBotAsUser(room, id, stillAllowed: allowed)) {
+                    return (
+                      text: l10n.inviteScopeChanged,
+                      tone: AppToastTone.error,
+                    );
+                  }
+                } on BotInviteLevelException catch (e) {
+                  return (
+                    text: e.invited
+                        ? l10n.botInviteLevelCheckFailed
+                        : l10n.botInviteLevelBlocked,
+                    tone: AppToastTone.error,
+                  );
+                }
+              } else {
+                await room.inviteWithTimeout(id);
+              }
+              if (scope.mode == CompanyInviteMode.toCompany || room.isSpace) {
+                return (
+                  text: l10n.companyInvitationSent,
+                  tone: AppToastTone.success,
+                );
+              }
+              return (
+                text: room.isChannel
+                    ? l10n.channelInvitationSent
+                    : l10n.contactHasBeenInvitedToTheGroup,
+                tone: AppToastTone.success,
+              );
+            },
+          );
       if (!mounted ||
           widget.roomId != room.id ||
           matrix.client != room.client) {
         return;
       }
-      final message = result.asValue?.value;
-      if (message != null) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
+      final feedback = result.asValue?.value;
+      if (feedback != null) {
+        showAppToast(context, feedback.text, tone: feedback.tone);
       }
     } finally {
       if (mounted) setState(() => inviting = false);
@@ -542,7 +674,17 @@ class InvitationSelectionController extends State<InvitationSelection> {
     if (scope == null || !_isCurrent(_api!)) return const PeopleAndBots();
     final matrix = Matrix.of(context);
     return partitionPeopleAndBots(
-      scope.filter(matrix, _matches),
+      scope
+          .filter(matrix, _matches)
+          .where(
+            (p) =>
+                scope.mode != CompanyInviteMode.toCompany ||
+                !const {
+                  Membership.join,
+                  Membership.invite,
+                  Membership.knock,
+                }.contains(_roomMemberships[p.userId]),
+          ),
       isBotOrAi: (id) => scope.isBot(matrix, id),
       lizaMxid: MatrixState.lizaMxid,
     );
@@ -635,9 +777,11 @@ class InvitationSelectionController extends State<InvitationSelection> {
         return;
       }
       setState(() => loading = false);
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
     }
   }
 

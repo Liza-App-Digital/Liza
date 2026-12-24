@@ -130,6 +130,25 @@ void main() {
     },
   );
 
+  // AC:RL-chat-list-unread-count-exact/21 — отменённый до подключения
+  // подписки запрос может прислать processing без onSync и finished.
+  test('одинокий processing не блокирует чтение из БД при запуске', () async {
+    final preview = event(r'$preview', 50000);
+    final later = event(r'$later', 2000, type: EventTypes.RoomName);
+    await store([preview, later]);
+    room.lastEvent = preview;
+    await receipt(later.eventId, 'm.read.private', 3000);
+    expect(room.hasUnseenMessages, isTrue);
+    final subscription = UnseenProjectionSubscription(client);
+    addTearDown(subscription.dispose);
+    client.onSyncStatus.add(const SyncStatusUpdate(SyncStatus.processing));
+    for (var i = 0; i < 100 && UnseenOrderCache.lookup(room) == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(UnseenOrderCache.lookup(room), isFalse);
+    expect(room.hasUnseenMessages, isFalse);
+  });
+
   for (final privateCovers in [true, false]) {
     test(
       'known receipt covers regardless of other unknown: private=$privateCovers',
@@ -449,12 +468,12 @@ void main() {
           tester.widget<AnimatedContainer>(bubble).constraints?.minHeight;
       FontWeight? weight() =>
           tester.widget<Text>(find.text('Projection room')).style?.fontWeight;
-      // AC:RL-chat-list-unread-count-exact/1 — после $old одно сообщение
-      // ($preview), смена названия не считается: ровно «1», без «1+».
-      expect(height(), 20);
+      // AC:RL-chat-list-unread-count-exact/4 — счётчик сервера 0: точка без
+      // цифры, без «1+».
+      expect(height(), 14);
       expect(
-        find.descendant(of: bubble, matching: find.text('1')),
-        findsOneWidget,
+        find.descendant(of: bubble, matching: find.byType(Text)),
+        findsNothing,
       );
       expect(weight(), FontWeight.w500);
       await tester.runAsync(() async {
@@ -519,11 +538,11 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      // AC:RL-chat-list-unread-count-exact/1 — квитанция в ленте: ровно «1».
-      expect(height(), 20);
+      // AC:RL-chat-list-unread-count-exact/4 — счётчик сервера 0: точка.
+      expect(height(), 14);
       expect(
-        find.descendant(of: bubble, matching: find.text('1')),
-        findsOneWidget,
+        find.descendant(of: bubble, matching: find.byType(Text)),
+        findsNothing,
       );
       expect(weight(), FontWeight.w500);
       subscription!.dispose();

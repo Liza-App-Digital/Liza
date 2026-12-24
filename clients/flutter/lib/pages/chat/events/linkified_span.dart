@@ -11,6 +11,7 @@ import 'package:linkify/linkify.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 /// Контекстное меню ССЫЛКИ (паритет с Liza, LABA-1965): правый клик
 /// (desktop/web) или долгое нажатие (mobile) по ссылке показывают это меню
@@ -19,7 +20,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 /// CupertinoActionSheet на iOS/macOS (через [showModalActionPopup]).
 Future<void> showLinkContextMenu(BuildContext context, String url) async {
   final l10n = L10n.of(context);
-  final messenger = ScaffoldMessenger.of(context);
+  final overlay = Overlay.maybeOf(context, rootOverlay: true);
   final action = await showModalActionPopup<_LinkMenuAction>(
     context: context,
     title: url,
@@ -42,7 +43,11 @@ Future<void> showLinkContextMenu(BuildContext context, String url) async {
       if (context.mounted) UrlLauncher(context, url).launchUrl();
     case _LinkMenuAction.copy:
       await Clipboard.setData(ClipboardData(text: url));
-      messenger.showSnackBar(SnackBar(content: Text(l10n.linkCopied)));
+      if (context.mounted) {
+        showCopyToast(context, l10n.linkCopied, overlay: overlay);
+      } else if (overlay != null && overlay.mounted) {
+        showCopyToast(overlay.context, l10n.linkCopied, overlay: overlay);
+      }
     case null:
       break;
   }

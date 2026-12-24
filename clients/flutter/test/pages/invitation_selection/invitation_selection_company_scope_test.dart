@@ -773,4 +773,54 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'приглашение в компанию скрывает уже состоящих и приглашённых федеративных участников без локального кэша',
+    (tester) async {
+      const federatedJoined = '@roman.b:synapse.liza.laba.prodamus.tech';
+      const federatedInvited = '@pending:synapse.liza.laba.prodamus.tech';
+      final company = _Group(client, _root, space: true);
+      client.rooms.add(company);
+      directory.members.add(federatedJoined);
+      final encodedRoom = Uri.encodeComponent(_root);
+      for (final roomPart in [encodedRoom, Uri.encodeComponent(encodedRoom)]) {
+        final invitePath = '/client/v3/rooms/$roomPart/members?membership=invite';
+        fakeApi(client).api['GET']![invitePath] = (_) => {
+          'chunk': [
+            {
+              'type': 'm.room.member',
+              'room_id': _root,
+              'state_key': federatedInvited,
+              'sender': client.userID!,
+              'event_id': r'$inv1',
+              'origin_server_ts': 1,
+              'content': {'membership': 'invite'},
+            },
+          ],
+        };
+      }
+      addContacts([federatedJoined, federatedInvited, _outside]);
+      directory.entries = [
+        FederatedUserEntry(userId: federatedJoined, displayName: 'Роман'),
+        FederatedUserEntry(userId: federatedInvited, displayName: 'Ожидающий'),
+        FederatedUserEntry(userId: _outside, displayName: 'Борис'),
+      ];
+
+      await open(tester, _root);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 5));
+      // Ни уже состоящий, ни ожидающий приглашение федеративный участник не предлагаются.
+      expect(row(federatedJoined), findsNothing);
+      expect(row(federatedInvited), findsNothing);
+      expect(row(_outside), findsOneWidget);
+
+      await search(tester, 'Роман');
+      expect(row(federatedJoined), findsNothing);
+      expect(row(federatedInvited), findsNothing);
+      expect(row(_outside), findsOneWidget);
+    },
+  );
 }

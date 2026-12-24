@@ -22,6 +22,7 @@ import 'package:liza/pages/chat/events/message.dart';
 import 'package:liza/pages/chat/send_file_dialog.dart';
 import 'package:liza/utils/upload_progress_http_client.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
 import '../../sdk_upgrade/sdk_adapter.dart';
@@ -132,9 +133,11 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump(const Duration(milliseconds: 500));
-      for (final bar in tester.widgetList<SnackBar>(find.byType(SnackBar))) {
-        if (bar.showCloseIcon == true) {
-          text = (bar.content as Text).data;
+      for (final pill in tester.widgetList<AppToastPill>(
+        find.byType(AppToastPill),
+      )) {
+        if (pill.tone == AppToastTone.error) {
+          text = pill.message;
         }
       }
     }

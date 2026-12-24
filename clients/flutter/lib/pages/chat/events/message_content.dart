@@ -45,6 +45,7 @@ import 'mini_app_list_content.dart';
 import 'news_poll_content.dart';
 import 'story_ref_card.dart';
 import 'package:liza/utils/liza_body_with_sender.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Размер и вписывание пузыря одиночной картинки/стикера по `info.w/h`.
 /// Нижняя граница ШИРИНЫ высокой картинки — 160: вертикальный скриншот
@@ -154,8 +155,10 @@ class MessageContent extends StatelessWidget {
       'sender=${event.senderId}',
     );
     if (event.content['can_request_session'] != true) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(lizaBodyWithSender(event, MatrixLocals(l10n)))),
+      showAppToast(
+        context,
+        lizaBodyWithSender(event, MatrixLocals(l10n)),
+        tone: AppToastTone.info,
       );
       return;
     }
@@ -358,6 +361,7 @@ class MessageContent extends StatelessWidget {
               textColor: textColor,
               linkColor: linkColor,
               timeline: timeline,
+              borderRadius: borderRadius,
               timeOverlay: trailingTime,
             );
           case MessageTypes.File:

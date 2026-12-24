@@ -552,7 +552,13 @@ class FederationHandler:
 
         Invites must be signed by the invitee's server before distribution.
         """
-        await assert_federation_allowed_for_history_room(self.store, event.room_id)
+        await assert_federation_allowed_for_history_room(
+            self.store,
+            event.room_id,
+            target_server=target_host,
+            target_user_id=event.state_key,
+            require_admitted=False,
+        )
 
         try:
             pdu = await self.federation_client.send_invite(

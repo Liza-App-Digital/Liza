@@ -34,6 +34,7 @@ from sygnal._clean_body import (
     STORY_PUBLISHED_BODY,
     clean_message_body,
     is_media_msgtype,
+    is_room_message,
     is_story,
     media_caption,
     media_type_label,
@@ -929,6 +930,15 @@ class GcmPushkin(ConcurrencyLimitedPushkin):
                 raw = n.content.get("body")
                 if isinstance(raw, str) and raw.strip():
                     body = clean_message_body(raw)
+        # В группе title — чат, поэтому автора называем в тексте (LABA-3272).
+        if (
+            is_room_message(n.type)
+            and not is_story(n.content)
+            and n.room_name
+            and n.sender_display_name
+            and n.sender_display_name != n.room_name
+        ):
+            body = f"{n.sender_display_name}: {body}"
         title, _ = truncate_str(title, MAX_BYTES_PER_FIELD)
         body, _ = truncate_str(body, MAX_BYTES_PER_FIELD)
         return {

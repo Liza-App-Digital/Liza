@@ -15,6 +15,8 @@ _SERVICE = frozenset({
 # Внешние интеграции без записи в Bot API. Регистрация в реестре всегда
 # приоритетнее такого исключения, в том числе при invitable_to_chats=0.
 _NATIVE = frozenset({"@cup:liza.cyber-agro.ru"})
+_SYSTEM_LIZA = "@liza:bots.liza.ru"
+_ACTIVE_MEMBERSHIPS = frozenset({"join", "invite", "knock"})
 _MXID = re.compile(r"@[^:\s]+:\S+")
 
 
@@ -62,6 +64,7 @@ class Directory:
     agents: frozenset[str]
     registered: frozenset[str]
     denied: frozenset[str]
+    pending: frozenset[str] = frozenset()
 
     def human(self, uid):
         return (
@@ -108,6 +111,25 @@ def has_user_level(state, uid):
     content = event.content
     level = content.get("users", {}).get(uid, content.get("users_default", 0))
     return type(level) is int and level == 0
+
+
+def has_room_manager_power(state, uid):
+    """Владелец или модератор комнаты с правом приглашения (PL >= max(50, invite))."""
+    create = state.get(("m.room.create", ""))
+    if create is None or not isinstance(uid, str):
+        return False
+    if getattr(getattr(create, "room_version", None), "msc4289_creator_power_enabled", False):
+        if uid == create.sender or uid in create.content.get("additional_creators", ()):
+            return True
+    event = state.get(("m.room.power_levels", ""))
+    if not event:
+        return uid == create.sender
+    content = event.content
+    level = content.get("users", {}).get(uid, content.get("users_default", 0))
+    invite_level = content.get("invite", 0)
+    if type(level) is not int or type(invite_level) is not int:
+        return False
+    return level >= max(50, invite_level)
 
 
 class CompanyScope:
@@ -222,6 +244,27 @@ class CompanyScope:
             raise forbidden()
         return next(iter(roots), None)
 
+    async def _fetch_policy(self, room_id, domain, joined=frozenset(), pending=frozenset()):
+        if not self.registry_url or not self.secret:
+            raise unavailable()
+        try:
+            payload = await self.module._http_get_json(
+                self.registry_url + "/registry/v1/company-policy?space_id=" + quote(room_id, safe=""),
+                {"X-Registry-Secret": self.secret},
+            )
+        except Exception as exc:
+            raise unavailable() from exc
+        directory = parse_registry(payload, room_id, domain, joined, self.module.deny_list)
+        if not pending:
+            return directory
+        return Directory(
+            directory.members,
+            directory.agents,
+            directory.registered,
+            directory.denied,
+            frozenset(u for u in pending if directory.human(u)),
+        )
+
     async def directory(self, room_id, requester):
         check_id(room_id)
         joined = frozenset(await self.api._store.get_users_in_room(room_id))
@@ -234,16 +277,9 @@ class CompanyScope:
         domain = domain_of(create.sender)
         if room_id != await self.root(domain):
             raise forbidden()
-        if not self.registry_url or not self.secret:
-            raise unavailable()
-        try:
-            payload = await self.module._http_get_json(
-                self.registry_url + "/registry/v1/company-policy?space_id=" + quote(room_id, safe=""),
-                {"X-Registry-Secret": self.secret},
-            )
-        except Exception as exc:
-            raise unavailable() from exc
-        return parse_registry(payload, room_id, domain, joined, self.module.deny_list)
+        get_invited = getattr(self.api._store, "get_invited_users_in_room", None)
+        pending = frozenset(await get_invited(room_id)) if callable(get_invited) else frozenset()
+        return await self._fetch_policy(room_id, domain, joined, pending)
 
     async def _creation_root(self, sender, config):
         parents = {
@@ -319,10 +355,33 @@ class CompanyScope:
         root = await self.resolve(event.room_id, event.sender, state)
         if root is None:
             return True
-        directory = await self.directory(root, event.sender)
         target = event.state_key
         if root == event.room_id:
-            return directory.human(target) and target not in directory.members
+            directory = await self.directory(root, event.sender)
+            member_ev = state.get(("m.room.member", target))
+            membership = (member_ev.content or {}).get("membership") if member_ev else None
+            if membership in _ACTIVE_MEMBERSHIPS:
+                return False
+            return (
+                directory.human(target)
+                and target not in directory.members
+                and target not in directory.pending
+            )
+        try:
+            directory = await self.directory(root, event.sender)
+        except SynapseError as exc:
+            if exc.code != 403 or not has_room_manager_power(state, event.sender):
+                raise
+            create = state.get(("m.room.create", ""))
+            origin = domain_of(create.sender) if create else ""
+            company_domain = domain_of(root) or origin
+            cross_company = bool(company_domain) and company_domain != domain_of(event.sender)
+            if not cross_company and target != _SYSTEM_LIZA:
+                raise
+            if not has_user_level(state, target):
+                return False
+            policy = await self._fetch_policy(root, company_domain)
+            return target in policy.agents
         if target in directory.agents:
             return has_user_level(state, target)
         # Членство адресата ограничивает выдачу каталога. Для приглашения

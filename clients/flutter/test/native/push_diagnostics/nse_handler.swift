@@ -1,4 +1,5 @@
 import Foundation
+import Intents
 import UserNotifications
 
 // ledger:RL-push-native-diagnostics
@@ -69,5 +70,77 @@ struct NSEHandlerTest {
         service.serviceExtensionTimeWillExpire()
         assert(calls == 1, "expire after clear: callbacks=\(calls)")
         print("NotificationService: alert-clearing v2 suppressed PASS")
+
+        try groupTitle(base)
+    }
+
+    /// Прогоняет пуш через настоящий didReceive. macOS не перерисовывает title
+    /// по интенту, поэтому заголовок, который нарисует iOS, — `INPerson.displayName`.
+    static func render(_ base: URL, _ info: [String: Any]) -> (UNNotificationContent, INSendMessageIntent) {
+        let service = NotificationService()
+        service.diagnosticJournal = NativePushJournal(directory: base.appendingPathComponent("title"))
+        service.readBannerSweep = { _, _, completion in completion(0) }
+        var intent: INSendMessageIntent?
+        service.renderIntent = { content, value in
+            intent = value
+            return content
+        }
+        let content = UNMutableNotificationContent()
+        content.userInfo = ["room_id": "!room:test", "event_id": "$e", "type": "m.room.message"]
+            .merging(info) { $1 }
+        var shown: UNNotificationContent?
+        let done = DispatchSemaphore(value: 0)
+        service.didReceive(UNNotificationRequest(identifier: "t", content: content, trigger: nil)) {
+            shown = $0
+            done.signal()
+        }
+        assert(done.wait(timeout: .now() + 6) == .success, "no callback")
+        return (shown!, intent!)
+    }
+
+    static func groupTitle(_ base: URL) throws {
+        let nadya: [String: Any] = ["sender": "@nadya:test", "sender_display_name": "Надя"]
+        let team: [String: Any] = ["room_name": "Команда"]
+        func content(_ value: [String: Any]) -> [String: Any] { ["content": value] }
+
+        // AC:RL-push-group-chat-title/1, /2 — группа: заголовок = чат, автор один раз.
+        let cases: [(String, [String: Any])] = [
+            ("текст", content(["msgtype": "m.text", "body": "привет"])),
+            ("многострочный", content(["msgtype": "m.text", "body": "ДЕНИС\n\nНавыки: в работе"])),
+            ("подпись", content(["msgtype": "m.image", "body": "подпись"])),
+            ("фото", content(["msgtype": "m.image"])),
+            ("видео", content(["msgtype": "m.video"])),
+            ("файл", content(["msgtype": "m.file"])),
+            ("стикер", ["type": "m.sticker"]),
+            ("аудио", content(["msgtype": "m.audio"])),
+            ("голосовое", content(["msgtype": "m.audio", "voice": true])),
+            ("зашифрованное", ["type": "m.room.encrypted"]),
+            ("без content", [:]),
+        ]
+        for (name, extra) in cases {
+            let (shown, intent) = render(base, nadya.merging(team) { $1 }.merging(extra) { $1 })
+            assert(intent.sender?.displayName == "Команда", "\(name): \(intent.sender?.displayName ?? "")")
+            assert(shown.title == "Команда", name)
+            assert(intent.sender?.customIdentifier == "!room:test", name)
+            assert(intent.sender?.personHandle?.value == "!room:test", name)
+            assert(intent.speakableGroupName == nil, name)
+            assert(shown.body.components(separatedBy: "Надя").count == 2, "\(name): \(shown.body)")
+            assert(shown.threadIdentifier == "!room:test" && intent.conversationIdentifier == "!room:test", name)
+        }
+
+        // AC:RL-push-group-chat-title/3 — личный чат как раньше.
+        let hello = content(["msgtype": "m.text", "body": "привет"])
+        let (direct, directIntent) = render(base, nadya.merging(hello) { $1 })
+        assert(directIntent.sender?.displayName == "Надя" && directIntent.sender?.customIdentifier == "@nadya:test")
+        assert(direct.body == "привет", direct.body)
+
+        // AC:RL-push-group-chat-title/4 — чат назван именем автора: имя один раз.
+        let (same, sameIntent) = render(base, nadya.merging(["room_name": "Надя"]) { $1 }.merging(hello) { $1 })
+        assert(sameIntent.sender?.displayName == "Надя" && same.body == "привет", same.body)
+
+        // AC:RL-push-group-chat-title/5 — автора в пуше нет: чат, а не «Unknown».
+        let (_, anonymous) = render(base, team.merging(hello) { $1 })
+        assert(anonymous.sender?.displayName == "Команда")
+        print("NotificationService: group title PASS")
     }
 }

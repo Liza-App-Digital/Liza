@@ -5,6 +5,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Состояние отправки поверх превью медиа: прогресс, «Ожидание сети» или ↻.
 ///
@@ -248,8 +249,10 @@ class UploadRetryOverlay extends StatelessWidget {
     final outcome = await FailedMediaResender.resendRestoring(event);
     if (!context.mounted) return;
     if (outcome == ResendOutcome.missingMedia) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).fileNoLongerAvailableToResend)),
+      showAppToast(
+        context,
+        L10n.of(context).fileNoLongerAvailableToResend,
+        tone: AppToastTone.error,
       );
     }
   }

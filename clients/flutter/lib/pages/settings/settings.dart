@@ -23,6 +23,7 @@ import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/share_scaffold_dialog.dart';
 import '../../widgets/matrix.dart';
 import 'settings_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Зеркалит серверный `MAX_DISPLAYNAME_LEN`
 /// (`servers/synapse/src/synapse/handlers/profile.py:58`). Расхождение молча
@@ -340,12 +341,12 @@ class SettingsController extends State<Settings> {
   /// в singleTask-приложение ненадёжен. Внутренний [ShareScaffoldDialog]
   /// (Liza-DM закреплён первым) → [SendFileDialog] читает файл in-process.
   Future<void> sendLogsToChatAction(BuildContext context) async {
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     final files = await FileLogger.instance.logXFiles();
     if (!context.mounted) return;
     if (files.isEmpty) {
-      messenger.showSnackBar(SnackBar(content: Text(l10n.logsEmpty)));
+      messenger.show(l10n.logsEmpty, tone: AppToastTone.info);
       return;
     }
     showScaffoldDialog(

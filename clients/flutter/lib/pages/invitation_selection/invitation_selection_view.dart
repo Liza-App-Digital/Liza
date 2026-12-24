@@ -156,6 +156,7 @@ class InvitationSelectionView extends StatelessWidget {
                   ),
                   builder: (context, snapshot) {
                     final memberships = {
+                      ...controller.knownRoomMemberships,
                       for (final user in room.getParticipants())
                         user.id: user.membership,
                     };

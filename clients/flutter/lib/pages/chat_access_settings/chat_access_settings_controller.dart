@@ -17,6 +17,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/utils/invite_with_timeout.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class ChatAccessSettings extends StatefulWidget {
   final String roomId;
@@ -127,8 +128,10 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
       Logs().w(
         'Не удалось сохранить ник канала: нет serverName или accessToken',
       );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).channelHandleSaveFailed)),
+      showAppToast(
+        context,
+        L10n.of(context).channelHandleSaveFailed,
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -251,9 +254,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Не удалось сменить тип канала', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) setState(() => joinRulesLoading = false);
@@ -320,9 +325,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Не удалось сменить тип группы', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) setState(() => joinRulesLoading = false);
@@ -395,9 +402,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Не удалось сменить тип компании', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) setState(() => joinRulesLoading = false);
@@ -422,9 +431,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Не удалось сменить запрет копирования', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) setState(() => noForwardsLoading = false);
@@ -504,9 +515,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Unable to change join rules', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) {
@@ -528,9 +541,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Unable to change history visibility', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) {
@@ -552,9 +567,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Unable to change guest access', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) {
@@ -734,9 +751,11 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
     } catch (e, s) {
       Logs().w('Unable to change visibility', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     } finally {
       if (mounted) {

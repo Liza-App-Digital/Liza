@@ -120,6 +120,7 @@ abstract final class Journey {
     'stories_feed_ux': {'reorder_burst', 'resurrected'},
     'census': {'ok'},
     'sync_stall': {'recovered', 'unresolved', 'abandoned_unknown'},
+    'keyboard_orphan': {'clean', 'restored', 'hidden', 'stuck'},
   };
 
   /// Типы без `abandoned_unknown`: открытая запись при смерти процесса стала
@@ -148,6 +149,7 @@ abstract final class Journey {
     'story_receipt': 50,
     'stories_feed_ux': 4,
     'sync_stall': 50,
+    'keyboard_orphan': 100,
   };
 
   static final _counts = <String, int>{};

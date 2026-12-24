@@ -20,6 +20,7 @@ import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/sync_status_localization.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../../widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
   final ChatListController controller;
@@ -292,8 +293,10 @@ class ChatListHeader extends StatelessWidget implements PreferredSizeWidget {
       } catch (e, s) {
         Logs().w('[CreateMenu] /menu в BotFather не отправлен', e, s);
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(L10n.of(context).oopsSomethingWentWrong)),
+          showAppToast(
+            context,
+            L10n.of(context).oopsSomethingWentWrong,
+            tone: AppToastTone.error,
           );
         }
       }

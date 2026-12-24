@@ -6,6 +6,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/settings_password/settings_password_view.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class SettingsPassword extends StatefulWidget {
   const SettingsPassword({super.key});
@@ -53,13 +54,14 @@ class SettingsPasswordController extends State<SettingsPassword> {
       loading = true;
     });
     try {
-      final scaffoldMessenger = ScaffoldMessenger.of(context);
+      final scaffoldMessenger = AppToastMessenger.of(context);
       await Matrix.of(context).client.changePassword(
         newPassword1Controller.text,
         oldPassword: oldPasswordController.text,
       );
-      scaffoldMessenger.showSnackBar(
-        SnackBar(content: Text(L10n.of(context).passwordHasBeenChanged)),
+      scaffoldMessenger.show(
+        L10n.of(context).passwordHasBeenChanged,
+        tone: AppToastTone.success,
       );
       if (mounted) context.pop();
     } catch (e) {

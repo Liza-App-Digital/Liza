@@ -29,6 +29,7 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/client_download_content_extension.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/url_launcher.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 enum TgWidgetPhase {
   verifying,
@@ -709,16 +710,8 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
     if (!mounted) return;
     unawaited(Clipboard.setData(ClipboardData(text: text)));
     // Тост показывает сам скопированный текст — пользователь видит, что
-    // именно легло в буфер.
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(
-          L10n.of(context).widgetCopied(text),
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
-    );
+    // именно легло в буфер, не перекрывая поле ввода внизу.
+    showCopyToast(context, L10n.of(context).widgetCopied(text));
   }
 
   @override

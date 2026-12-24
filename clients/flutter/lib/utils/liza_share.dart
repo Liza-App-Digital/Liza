@@ -7,6 +7,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/qr_code_viewer.dart';
 import '../widgets/matrix.dart';
@@ -30,14 +31,14 @@ abstract class LizaShare {
       );
       return;
     }
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     await Clipboard.setData(ClipboardData(text: text));
     if (!context.mounted) return;
-    // Повторный тап не копит очередь одинаковых снекбаров.
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(content: Text(L10n.of(context).copiedToClipboard)),
-      );
+    showCopyToast(
+      context,
+      L10n.of(context).copiedToClipboard,
+      overlay: overlay,
+    );
     return;
   }
 

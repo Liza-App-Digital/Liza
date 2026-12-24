@@ -14,6 +14,7 @@ import 'package:liza/utils/create_group_in_space.dart';
 import 'package:liza/utils/file_selector.dart';
 import 'package:liza/utils/wait_for_room_in_sync.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class NewGroup extends StatefulWidget {
   final CreateGroupType createGroupType;
@@ -327,10 +328,10 @@ class NewGroupController extends State<NewGroup> {
       context.go(invite ? '/rooms/$roomId/invite' : '/rooms/$roomId');
       return;
     }
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final message = L10n.of(context).createdRoomPendingSync;
     context.go('/rooms');
-    messenger.showSnackBar(SnackBar(content: Text(message)));
+    messenger.show(message, tone: AppToastTone.info);
   }
 
   Future<void> _createSpace() async {

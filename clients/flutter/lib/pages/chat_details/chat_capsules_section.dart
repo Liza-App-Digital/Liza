@@ -14,6 +14,7 @@ import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Быстрое действие над капсулой: имя — сегмент пути
 /// `POST /liza/chat-capsules/{id}/{action}` и ключ в `actions` ответа списка.
@@ -305,8 +306,10 @@ Future<void> openChatCapsuleUpload(
   if (!context.mounted || result.isError) return;
   final data = result.asValue!.value;
   if (data == null) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(L10n.of(context).chatCapsuleUploadDenied)),
+    showAppToast(
+      context,
+      L10n.of(context).chatCapsuleUploadDenied,
+      tone: AppToastTone.error,
     );
     return;
   }
@@ -330,9 +333,11 @@ Future<void> openChatCapsules(
   }
   if (!context.mounted) return;
   if (app == null) {
-    ScaffoldMessenger.of(
+    showAppToast(
       context,
-    ).showSnackBar(SnackBar(content: Text(L10n.of(context).miniAppLoadFailed)));
+      L10n.of(context).miniAppLoadFailed,
+      tone: AppToastTone.error,
+    );
     return;
   }
   await MiniAppWebView.open(
@@ -619,9 +624,7 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
             : result.detail ?? l10n.oopsSomethingWentWrong,
     };
     if (error != null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error)));
+      showAppToast(context, error, tone: AppToastTone.error);
     }
   }
 

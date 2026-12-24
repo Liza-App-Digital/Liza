@@ -752,7 +752,12 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         if action in (Membership.JOIN, Membership.INVITE) and not self.hs.is_mine(
             target
         ):
-            await assert_federation_allowed_for_history_room(self.store, room_id)
+            await assert_federation_allowed_for_history_room(
+                self.store,
+                room_id,
+                target_user_id=target.to_string(),
+                require_admitted=action != Membership.INVITE,
+            )
 
         content_specified = bool(content)
         if content is None:

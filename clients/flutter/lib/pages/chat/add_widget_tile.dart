@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/add_widget_tile_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class AddWidgetTile extends StatefulWidget {
   final Room room;
@@ -74,8 +75,10 @@ class AddWidgetTileState extends State<AddWidgetTile> {
       widget.room.addWidget(matrixWidget);
       Navigator.of(context).pop();
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).errorAddingWidget)),
+      showAppToast(
+        context,
+        L10n.of(context).errorAddingWidget,
+        tone: AppToastTone.error,
       );
     }
   }

@@ -11,6 +11,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/settings_integrations/settings_integrations_view.dart';
 import 'package:liza/utils/mcp_connections.dart';
 import 'package:liza/utils/xl_credentials.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -232,8 +233,8 @@ class SettingsIntegrationsController extends State<SettingsIntegrationsPage> {
     });
   }
 
-  void _snack(String text) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  void _snack(String text, {AppToastTone tone = AppToastTone.error}) =>
+      showAppToast(context, text, tone: tone);
 
   Future<void> save() async {
     final plainKey = keyController.text.trim();
@@ -274,7 +275,7 @@ class SettingsIntegrationsController extends State<SettingsIntegrationsPage> {
 
     keyController.clear();
     setState(() => expandedKeyForm = null);
-    _snack(l10n.settingsIntegrationsSaved);
+    _snack(l10n.settingsIntegrationsSaved, tone: AppToastTone.success);
   }
 
   Future<void> disconnect() async {

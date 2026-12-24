@@ -12,6 +12,7 @@ import 'package:liza/utils/client_download_content_extension.dart';
 import 'package:liza/utils/foreground_witness.dart';
 import 'package:liza/utils/heic_converter.dart';
 import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
@@ -52,6 +53,11 @@ class MxcImage extends StatefulWidget {
   /// «Эталона» как `avatar/letter_stuck` (пользователь видит букву навсегда).
   final bool isAvatar;
 
+  /// Опциональный колбэк фактических размеров декодируемых байт картинки
+  /// (используется, например, в `EventVideoPlayer`, чтобы старые видео без
+  /// `info.w/h` принимали точные пропорции кадра вместо квадрата).
+  final ValueChanged<MediaDimensions>? onImageDimensions;
+
   const MxcImage({
     this.uri,
     this.event,
@@ -61,6 +67,7 @@ class MxcImage extends StatefulWidget {
     this.placeholder,
     this.failedBuilder,
     this.onFailed,
+    this.onImageDimensions,
     this.isThumbnail = true,
     this.animated = false,
     this.cacheWidth,
@@ -400,6 +407,24 @@ class _MxcImageState extends State<MxcImage> {
 
   // Начало первой загрузки — для load_ms в журнале «Эталона».
   int? _loadStartedMs;
+
+  // Последние сообщённые размеры картинки (чтобы не дёргать onImageDimensions
+  // на каждом build).
+  MediaDimensions? _reportedDimensions;
+  Uint8List? _reportedDimensionsBytes;
+
+  void _reportDimensionsIfNeeded(Uint8List data) {
+    final cb = widget.onImageDimensions;
+    if (cb == null) return;
+    if (identical(_reportedDimensionsBytes, data)) return;
+    _reportedDimensionsBytes = data;
+    final dims = parseImageDimensions(data);
+    if (dims == null || dims == _reportedDimensions) return;
+    _reportedDimensions = dims;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onImageDimensions?.call(dims);
+    });
+  }
 
   // Тихое восстановление аватарки после окончательного сбоя: буква остаётся,
   // повтор — на ближайшем sync (сеть жива) после паузы.
@@ -872,6 +897,8 @@ class _MxcImageState extends State<MxcImage> {
         _imageDataNoCache = null;
         _dropOwnData();
         _failed = false;
+        _reportedDimensions = null;
+        _reportedDimensionsBytes = null;
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _tryLoad();
@@ -916,6 +943,7 @@ class _MxcImageState extends State<MxcImage> {
   Widget build(BuildContext context) {
     final data = _imageData;
     final hasData = data != null && data.isNotEmpty;
+    if (hasData) _reportDimensionsIfNeeded(data);
 
     return AnimatedSwitcher(
       duration: LizaThemes.animationDuration,

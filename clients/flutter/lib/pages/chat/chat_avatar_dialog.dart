@@ -10,6 +10,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 String? avatarRestriction(Room room, L10n l10n) {
   if (room.isDirectChat) return l10n.chatAvatarGroupOnly;
@@ -33,22 +34,35 @@ class ChatAvatarSwatch {
   }
 }
 
-/// 12 заметно разных, контрастных оттенков (совпадают с `CHAT_AVATAR_PALETTE` в
-/// `servers/liza-memory/liza_memory/request_avatar.py`).
+/// 12 заметно разных, контрастных оттенков по всему цветовому кругу
+/// (совпадают с `CHAT_AVATAR_PALETTE` в `servers/liza-memory/liza_memory/request_avatar.py`).
 const List<ChatAvatarSwatch> kChatAvatarPalette = [
-  ChatAvatarSwatch(Color(0xFFC4D6F2), Color(0xFF1A1A1A)),
-  ChatAvatarSwatch(Color(0xFF1F7A63), Color(0xFFFFFFFF)),
-  ChatAvatarSwatch(Color(0xFFF6D5BF), Color(0xFF1A1A1A)),
+  ChatAvatarSwatch(Color(0xFF2563EB), Color(0xFFFFFFFF)),
+  ChatAvatarSwatch(Color(0xFF1B7F66), Color(0xFFFFFFFF)),
+  ChatAvatarSwatch(Color(0xFFC94A32), Color(0xFFFFFFFF)),
   ChatAvatarSwatch(Color(0xFF5B42C1), Color(0xFFFFFFFF)),
-  ChatAvatarSwatch(Color(0xFFCDE8C0), Color(0xFF1A1A1A)),
-  ChatAvatarSwatch(Color(0xFFB84A39), Color(0xFFFFFFFF)),
-  ChatAvatarSwatch(Color(0xFFF9E4A0), Color(0xFF1A1A1A)),
-  ChatAvatarSwatch(Color(0xFF2D6A9F), Color(0xFFFFFFFF)),
-  ChatAvatarSwatch(Color(0xFFF4C4D4), Color(0xFF1A1A1A)),
+  ChatAvatarSwatch(Color(0xFFF6C95E), Color(0xFF1A1A1A)),
+  ChatAvatarSwatch(Color(0xFFB8336A), Color(0xFFFFFFFF)),
+  ChatAvatarSwatch(Color(0xFF0E7490), Color(0xFFFFFFFF)),
+  ChatAvatarSwatch(Color(0xFFB7E4C7), Color(0xFF1A1A1A)),
   ChatAvatarSwatch(Color(0xFF37435A), Color(0xFFFFFFFF)),
-  ChatAvatarSwatch(Color(0xFFB6E6DF), Color(0xFF1A1A1A)),
-  ChatAvatarSwatch(Color(0xFFDCCBEA), Color(0xFF1A1A1A)),
+  ChatAvatarSwatch(Color(0xFFF4BE9D), Color(0xFF1A1A1A)),
+  ChatAvatarSwatch(Color(0xFF3F7D20), Color(0xFFFFFFFF)),
+  ChatAvatarSwatch(Color(0xFFD5C4F2), Color(0xFF1A1A1A)),
 ];
+
+ChatAvatarSwatch _swatchForColor(Color color) {
+  final rgb = color.toARGB32() & 0x00FFFFFF;
+  for (final swatch in kChatAvatarPalette) {
+    if ((swatch.background.toARGB32() & 0x00FFFFFF) == rgb) {
+      return swatch;
+    }
+  }
+  final fg = color.computeLuminance() > 0.36
+      ? const Color(0xFF1A1A1A)
+      : const Color(0xFFFFFFFF);
+  return ChatAvatarSwatch(color, fg);
+}
 
 class ChatAvatarContext {
   const ChatAvatarContext({
@@ -78,12 +92,14 @@ class ChatAvatarVariant {
     required this.iconData,
     required this.backgroundColor,
     required this.foregroundColor,
-  }) : pngBytes = null;
+  }) : pngBytes = null,
+       maskBytes = null;
 
   const ChatAvatarVariant.png({
     required this.iconKey,
     required this.backgroundColor,
     required this.pngBytes,
+    this.maskBytes,
   }) : iconData = null,
        foregroundColor = const Color(0xFF1A1A1A);
 
@@ -92,8 +108,11 @@ class ChatAvatarVariant {
   final Color backgroundColor;
   final Color foregroundColor;
   final Uint8List? pngBytes;
+  final Uint8List? maskBytes;
 
   bool get isRemotePng => pngBytes != null;
+
+  bool get supportsRecolor => maskBytes != null || iconData != null;
 
   String get colorHex {
     final rgb = backgroundColor.toARGB32() & 0x00FFFFFF;
@@ -111,227 +130,249 @@ typedef ChatAvatarSuggester =
     });
 
 class _LocalIconSpec {
-  const _LocalIconSpec(this.key, this.pattern, this.icon);
+  const _LocalIconSpec(
+    this.key,
+    this.pattern,
+    this.icon, {
+    this.isWrapper = false,
+  });
 
   final String key;
   final String pattern;
   final IconData icon;
+  final bool isWrapper;
 }
 
-/// 42 тематических иконки для локального контекстного фолбэка (когда сервер
-/// недоступен или работает офлайн/тестовый режим).
+const String _wb = r'(?<![a-zа-яё0-9])';
+const String _we = r'(?![a-zа-яё0-9])';
+
+/// 42 тематических иконки для локального контекстного фолбэка (офлайн/ошибка
+/// сервера). Все шаблоны привязаны к границам слов, чтобы исключить ложные
+/// совпадения вроде «кот» в «который», «бот» в «работа», «ии» в «компании».
 const List<_LocalIconSpec> _kLocalIconSpecs = [
   _LocalIconSpec(
     'code',
-    r'код|разработ|програм|фронт|бэк|бекенд|деплой|гит|api|sdk|dev|code|backend|frontend',
+    '$_wb(?:разработ|програм|фронт|бэкенд|бекенд|депло|кодинг|backend|frontend|deploy|python|flutter)|$_wb(?:код|кода|коде|коду|бэк|гит|git|api|sdk|dev|code)$_we',
     Icons.code_rounded,
   ),
   _LocalIconSpec(
     'terminal',
-    r'сервер|консол|скрипт|инфра|devops|linux|docker|k8s|terminal|cli',
+    '$_wb(?:сервер|консол|скрипт|инфра|девопс|devops|linux|docker|kubernetes|terminal)|$_wb(?:cli|k8s)$_we',
     Icons.terminal_rounded,
   ),
   _LocalIconSpec(
     'bug',
-    r'баг|ошибк|фикс|тест|qa|регресс|инцидент|bug|fix|issue|debug',
+    '$_wb(?:ошибк|фикс|тестир|автотест|регресс|инцидент|дефект|багфикс|debug|issue)|$_wb(?:баг|баги|багов|бага|тест|тесты|тестов|qa|bug|fix)$_we',
     Icons.bug_report_outlined,
   ),
   _LocalIconSpec(
     'database',
-    r'база|бд|postgres|sql|данн|хранилищ|database|data|storage',
+    '$_wb(?:база данн|базы данн|хранилищ|postgres|миграц|датасет|database|storage)|$_wb(?:бд|sql|db|база|базы|базу|данные|данных)$_we',
     Icons.storage_rounded,
   ),
   _LocalIconSpec(
     'palette',
-    r'дизайн|макет|фигм|интерфейс|стиль|цвет|иконк|бренд|design|ui|ux|figma|art',
+    '$_wb(?:дизайн|макет|фигм|интерфейс|брендинг|иконк|верстк|вёрстк|прототип|design|figma|palette)|$_wb(?:ui|ux|арт|art|стиль|цвета|логотип)$_we',
     Icons.palette_outlined,
   ),
   _LocalIconSpec(
     'brush',
-    r'рисов|иллюстр|креатив|график|обложк|sketch|draw|creative',
+    '$_wb(?:рисов|иллюстр|креатив|обложк|sketch|draw|creative)',
     Icons.brush_outlined,
   ),
   _LocalIconSpec(
     'wallet',
-    r'деньг|финанс|бюджет|оплат|касс|выручк|налог|бухгалт|тариф|money|budget|finance|pay',
+    '$_wb(?:деньг|денег|финанс|бюджет|оплат|выручк|налог|бухгалт|тариф|зарплат|расход|доход|finance|budget|money|accounting)|$_wb(?:касса|кассы|кассу|pay|tax)$_we',
     Icons.account_balance_wallet_outlined,
   ),
   _LocalIconSpec(
     'payments',
-    r'плат[её]ж|сч[её]т|инвойс|эквайр|банк|карта|перевод|payment|billing|invoice|bank',
+    '$_wb(?:плат[её]ж|инвойс|эквайр|перевод|payment|billing|invoice)|$_wb(?:сч[её]т|счета|счёта|счетов|банк|банка|карта|карты|bank)$_we',
     Icons.payments_outlined,
   ),
   _LocalIconSpec(
     'analytics',
-    r'аналит|метрик|график|отч[её]т|воронк|конверс|статист|kpi|okr|analytics|chart|report',
+    '$_wb(?:аналит|метрик|график|отч[её]т|воронк|конверс|статист|дашборд|analytics|metrics|dashboard|chart|report)|$_wb(?:kpi|okr|bi)$_we',
     Icons.insights_rounded,
   ),
   _LocalIconSpec(
     'trending',
-    r'продаж|рост|выруч|лид|сделк|коммерц|sales|growth|revenue|deal',
+    '$_wb(?:продаж|выруч|сделк|коммерц|лидоген|sales|growth|revenue|deals)|$_wb(?:лид|лиды|лидов|crm|рост|роста)$_we',
     Icons.trending_up_rounded,
   ),
   _LocalIconSpec(
     'legal',
-    r'юрист|договор|правов|закон|суд|оферт|соглашен|комплаенс|legal|law|contract',
+    '$_wb(?:юрист|юридич|договорн|правов|законод|оферт|соглашен|комплаенс|судебн|нотари|претенз|legal|contract|compliance)|$_wb(?:договор|договора|договору|договором|договоре|договоры|договоров|суд|суда|суде|суды|право|права|закон|law)$_we',
     Icons.balance_outlined,
   ),
   _LocalIconSpec(
     'document',
-    r'документ|регламент|инструкц|спека|тз|бриф|файл|pdf|doc|spec|docs',
+    '$_wb(?:документ|регламент|инструкц|специфик|бриф|документац|справк)|$_wb(?:тз|спека|спеки|файл|файлы|pdf|doc|docs|spec)$_we',
     Icons.description_outlined,
   ),
   _LocalIconSpec(
     'support',
-    r'поддержк|саппорт|обращен|тикет|помощ|клиентск|support|helpdesk|ticket',
+    '$_wb(?:поддержк|саппорт|обращен|тикет|техподдерж|клиентск|support|helpdesk|ticket)|$_wb(?:помощь|помощи)$_we',
     Icons.support_agent_rounded,
   ),
   _LocalIconSpec(
     'video',
-    r'капсул|созвон|встреч|видео|запис|митап|конференц|вебинар|call|meeting|video',
+    '$_wb(?:капсул|созвон|встреч|видео|запис|митап|конференц|вебинар|meeting|video|webinar)|$_wb(?:звонок|звонки|call)$_we',
     Icons.videocam_outlined,
   ),
   _LocalIconSpec(
     'mic',
-    r'голос|аудио|подкаст|транскриб|диктов|voice|audio|podcast',
+    '$_wb(?:голос|аудио|подкаст|транскриб|диктов|voice|audio|podcast)',
     Icons.mic_none_rounded,
   ),
   _LocalIconSpec(
     'bot',
-    r'нейро|ии|бот|агент|промпт|gpt|llm|автоматиз|модел|лиза|liza|ai|bot|agent',
+    '$_wb(?:нейро|искусственн.*интеллект|промпт|автоматиз|чат-бот|чатбот|агент|botfather|automation|agent)|$_wb(?:ии|ai|бот|бота|боты|ботов|ботам|gpt|llm|bot|лиза|лизы|лизе|liza)$_we',
     Icons.smart_toy_outlined,
   ),
   _LocalIconSpec(
     'school',
-    r'школ|обуч|курс|уч[её]б|студен|лекц|урок|тренинг|настав|school|learn|study|course',
+    '$_wb(?:школ|обуч|курс|уч[её]б|студен|лекц|урок|тренинг|настав|экзам|универс|институт|академ|school|learn|study|course|education)|$_wb(?:вуз|edu)$_we',
     Icons.school_outlined,
   ),
   _LocalIconSpec(
     'book',
-    r'книг|библиотек|чтен|знан|вики|база знан|book|wiki|reading|knowledge',
+    '$_wb(?:книг|книжн|библиотек|чтен|читат|знан|вики|литератур|book|wiki|reading|knowledge|library)',
     Icons.menu_book_outlined,
   ),
   _LocalIconSpec(
     'megaphone',
-    r'маркетинг|реклам|smm|контент|пост|блог|новост|рассыл|пиар|канал|marketing|ads|news',
+    '$_wb(?:маркетинг|реклам|контент|блог|новост|рассыл|пиар|трафик|таргет|копирайт|редакц|публикац|marketing|news|media|content)|$_wb(?:smm|смм|pr|seo|ads|пост|посты|постов|канал)$_we',
     Icons.campaign_outlined,
   ),
   _LocalIconSpec(
     'task',
-    r'проект|задач|спринт|план|дедлайн|трекер|канбан|бэклог|релиз|project|task|sprint',
+    '$_wb(?:проект|задач|спринт|планир|дедлайн|трекер|канбан|бэклог|релиз|project|task|sprint|roadmap|backlog)|$_wb(?:план|планы|планов)$_we',
     Icons.task_alt_rounded,
   ),
   _LocalIconSpec(
     'calendar',
-    r'календар|расписан|событ|даты|график работ|calendar|schedule|event',
+    '$_wb(?:календар|расписан|событ|дежурств|график работ|calendar|schedule)',
     Icons.calendar_month_outlined,
   ),
   _LocalIconSpec(
     'groups',
-    r'команд|коллег|hr|найм|собесед|онбординг|рабоч|групп|team|work|hr|hiring',
+    '$_wb(?:команд|коллег|найм|собесед|онбординг|рекрут|ваканс|кадр|персонал|групп|team|hiring|recruit|onboarding)|$_wb(?:hr|эйчар)$_we',
     Icons.groups_outlined,
+    isWrapper: true,
   ),
   _LocalIconSpec(
     'business',
-    r'компан|офис|бизнес|корпорат|отдел|департамент|company|office|business',
+    '$_wb(?:компан|офис|бизнес|корпорат|отдел|департамент|company|office|business)',
     Icons.business_outlined,
+    isWrapper: true,
   ),
   _LocalIconSpec(
     'handshake',
-    r'партн[её]р|переговор|клиент|b2b|сотруднич|partner|client|cooperation',
+    '$_wb(?:партн[её]р|переговор|клиент|сотруднич|partner|client|cooperation)|$_wb(?:b2b|b2c)$_we',
     Icons.handshake_outlined,
   ),
   _LocalIconSpec(
     'shield',
-    r'безопасн|доступ|парол|ключ|шифр|защит|аудит|security|auth|access|lock|privacy',
+    '$_wb(?:безопасн|доступ|парол|шифр|защит|аудит|кибербезопас|security|auth|access|privacy|encrypt)|$_wb(?:ключ|ключи|ключей|lock)$_we',
     Icons.shield_outlined,
   ),
   _LocalIconSpec(
     'flight',
-    r'поезд|туризм|путеше|отпуск|билет|отел|перел[её]т|командиров|trip|travel|flight',
+    '$_wb(?:поезд|туризм|путеше|отпуск|билет|отел|перел[её]т|командиров|авиа|поход|экскурс|trip|travel|flight|vacation|hotel)|$_wb(?:горы|горах|море|пляж)$_we',
     Icons.flight_takeoff_rounded,
   ),
   _LocalIconSpec(
     'map',
-    r'маршрут|карт|локац|адрес|город|навигац|map|route|location|city',
+    '$_wb(?:маршрут|локац|адрес|город|навигац|route|location|city)|$_wb(?:карта|карты|map)$_we',
     Icons.explore_outlined,
   ),
   _LocalIconSpec(
     'food',
-    r'еда|обед|ужин|завтрак|кафе|ресторан|пицц|кухн|рецепт|вкус|food|dinner|lunch|pizza',
+    '$_wb(?:обед|ужин|завтрак|ланч|кафе|ресторан|пицц|кухн|кулинар|рецепт|вкусн|выпечк|торт|суши|бургер|столов|food|dinner|lunch|pizza|restaurant|kitchen|cook)|$_wb(?:еда|еду|еды)$_we',
     Icons.restaurant_outlined,
   ),
   _LocalIconSpec(
     'coffee',
-    r'кофе|чай|перерыв|кофейн|бар|напит|coffee|tea|cafe',
+    '$_wb(?:кофе|перерыв|кофейн|напит|coffee|cafe)|$_wb(?:чай|чая|чаю|бар|баре|tea)$_we',
     Icons.local_cafe_outlined,
   ),
   _LocalIconSpec(
     'fitness',
-    r'спор[т]|бег|зал|трениров|футбол|йог|фитнес|sport|gym|fitness|run',
+    '$_wb(?:спорт|трениров|футбол|баскетбол|волейбол|теннис|йог|фитнес|марафон|плаван|пробежк|тренаж|sport|fitness|workout|marathon)|$_wb(?:бег|бега|бегом|зал|зале|gym|run)$_we',
     Icons.fitness_center_rounded,
   ),
   _LocalIconSpec(
     'health',
-    r'здоров|врач|медиц|клиник|аптек|самочувств|health|medical|doctor',
+    '$_wb(?:здоров|врач|медиц|клиник|аптек|больниц|лечен|витамин|стоматолог|психолог|самочувств|health|medical|doctor|clinic)',
     Icons.favorite_border_rounded,
   ),
   _LocalIconSpec(
     'home',
-    r'дом|квартир|жиль|аренд|дач|недвижим|семь|home|house|flat|rent|family',
+    '$_wb(?:квартир|жиль|аренд|недвижим|ипотек|семь|семейн|родите|house|apartment|flat|rent|family)|$_wb(?:дом|дома|доме|дача|даче|дачу|home)$_we',
     Icons.home_outlined,
   ),
   _LocalIconSpec(
     'build',
-    r'ремонт|строй|мебел|инструмент|мастер|техник|repair|build|wrench|tools',
+    '$_wb(?:ремонт|стройк|строитель|мебел|инструмент|интерьер|сантехн|электрик|repair|wrench|tools|furniture)',
     Icons.handyman_outlined,
   ),
   _LocalIconSpec(
     'shopping',
-    r'покупк|магазин|заказ|товар|маркет|wildberries|ozon|shop|store|order',
+    '$_wb(?:покупк|шопинг|магазин|заказ|товар|маркетплейс|shop|store|order)',
     Icons.shopping_bag_outlined,
   ),
   _LocalIconSpec(
     'delivery',
-    r'доставк|склад|логист|посылк|курьер|груз|delivery|shipping|warehouse|logistics',
+    '$_wb(?:доставк|склад|логист|посылк|курьер|груз|отгрузк|delivery|shipping|warehouse|logistics)',
     Icons.local_shipping_outlined,
   ),
   _LocalIconSpec(
     'celebration',
-    r'праздн|день рожд|корпоратив|вечерин|подар|поздрав|party|birthday|holiday|gift',
+    '$_wb(?:праздн|день рожд|корпоратив|вечерин|подар|поздрав|юбиле|свадьб|новый год|party|birthday|holiday|gift|celebrat)|$_wb(?:др)$_we',
     Icons.celebration_outlined,
   ),
   _LocalIconSpec(
     'nature',
-    r'природ|погод|сад|растен|цветы|эколог|лес|гор|nature|garden|eco|forest',
+    '$_wb(?:природ|погод|садов|растен|цветы|цветоч|эколог|лесн|парк|nature|garden|forest|weather)|$_wb(?:сад|сада|саду|лес|лесу|eco)$_we',
     Icons.eco_outlined,
   ),
   _LocalIconSpec(
     'pets',
-    r'животн|котик|кот|собак|питом|вет|pet|cat|dog',
+    '$_wb(?:животн|котик|кошк|собак|щенок|питом|ветеринар|приют|puppy|kitten)|$_wb(?:кот|кота|коты|котов|пёс|пес|пса|pet|pets|cat|cats|dog|dogs)$_we',
     Icons.pets_rounded,
   ),
   _LocalIconSpec(
     'music',
-    r'музык|плейлист|концерт|песн|кино|игр|хобби|music|movie|game|hobby',
+    '$_wb(?:музык|плейлист|концерт|песн|гитар|кино|фильм|сериал|гейминг|настолк|хобби|фотограф|фотосес|music|movie|cinema|guitar|gaming|hobby|photo)|$_wb(?:игры|игр|играм|game|games|tv)$_we',
     Icons.headphones_outlined,
   ),
   _LocalIconSpec(
     'car',
-    r'авто|машин|транспорт|дорог|гараж|парков|такси|car|auto|drive|taxi',
+    '$_wb(?:автомоб|машин|транспорт|гараж|парков|такси|водитель|шиномонтаж|велосип|автосервис|drive|taxi|traffic|garage)|$_wb(?:авто|car|cars|bus|bike|train)$_we',
     Icons.directions_car_outlined,
   ),
   _LocalIconSpec(
     'lightbulb',
-    r'иде[ия]|мозгов|брейншторм|гипотез|инновац|мысл|idea|brainstorm',
+    '$_wb(?:иде[ия]|мозгов|брейншторм|гипотез|инновац|мысл|idea|brainstorm)',
     Icons.lightbulb_outline_rounded,
   ),
   _LocalIconSpec(
     'rocket',
-    r'запуск|старт|стартап|релиз|прорыв|ракет|launch|startup|rocket',
+    '$_wb(?:запуск|старт|стартап|релиз|прорыв|ракет|launch|startup|rocket)',
     Icons.rocket_launch_outlined,
   ),
 ];
+
+final RegExp _kNoiseMessageRe = RegExp(
+  r'^(?:ок(?:ей)?|окей|да|нет|ага|угу|привет|приветик|здравствуй(?:те)?|'
+  r'добр(?:ое утро|ый день|ый вечер)|спасибо|спс|благодарю|понял(?:а)?|'
+  r'принято|готово|супер|отлично|хорошо|ладно|круто|класс|норм|ясно|плюс|'
+  r'ok|okay|yes|no|hi|hello|thanks|thx|done|\+|\?+|!+|\.+)$',
+  caseSensitive: false,
+);
+
+final RegExp _kLetterRe = RegExp(r'[a-zа-яё]', caseSensitive: false);
 
 int _stableHash(String input) {
   var hash = 0x811c9dc5;
@@ -345,7 +386,12 @@ int _stableHash(String input) {
 String _normalizeMessage(String raw) {
   final cleaned = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (cleaned.isEmpty || cleaned.startsWith('/')) return '';
-  if (RegExp(r'^https?://\S+$').hasMatch(cleaned)) return '';
+  if (RegExp(r'^https?://\S+$', caseSensitive: false).hasMatch(cleaned)) {
+    return '';
+  }
+  final bare = cleaned.replaceAll(RegExp(r'[!?.…,\s]+$'), '');
+  if (bare.length < 5 || _kNoiseMessageRe.hasMatch(bare)) return '';
+  if (_kLetterRe.allMatches(cleaned).length < 3) return '';
   return cleaned.length <= 160 ? cleaned : cleaned.substring(0, 160);
 }
 
@@ -383,8 +429,8 @@ List<String> extractChatContextMessages(Iterable<Event> events) {
   return collected;
 }
 
-/// Добирает до 12 последних расшифрованных текстовых сообщений из локальной БД
-/// комнаты (без сетевых запросов, подписок и таймеров).
+/// Добирает до 12 последних текстовых сообщений из локальной БД комнаты
+/// (с локальной расшифровкой E2EE без сетевых запросов, подписок и таймеров).
 Future<ChatAvatarContext> enrichChatAvatarContext(
   Room room,
   ChatAvatarContext base,
@@ -395,8 +441,32 @@ Future<ChatAvatarContext> enrichChatAvatarContext(
     return base;
   }
   try {
-    final events = await room.client.database.getEventList(room, limit: 25);
-    final collected = extractChatContextMessages(events);
+    final events = await room.client.database.getEventList(room, limit: 60);
+    final encryption = room.encrypted && room.client.encryptionEnabled
+        ? room.client.encryption
+        : null;
+    final resolved = <Event>[];
+    var decryptedBudget = 25;
+    for (final event in events) {
+      if (event.type == EventTypes.Encrypted &&
+          encryption != null &&
+          decryptedBudget > 0) {
+        decryptedBudget--;
+        try {
+          resolved.add(
+            await encryption.decryptRoomEvent(
+              event,
+              waitForKeyBackupAndRetry: false,
+            ),
+          );
+        } catch (_) {
+          // Нерасшифрованное событие пропускаем без сетевого запроса.
+        }
+      } else {
+        resolved.add(event);
+      }
+    }
+    final collected = extractChatContextMessages(resolved);
     if (collected.isNotEmpty) {
       return base.withMessages(collected);
     }
@@ -408,6 +478,7 @@ Future<ChatAvatarContext> enrichChatAvatarContext(
 
 /// Подбирает упорядоченный список локальных контекстных вариантов без повторов
 /// и с разнообразной палитрой из [kChatAvatarPalette].
+/// Приоритет: название чата (×6) > описание (×4) > переписка (×1, с ограничением).
 List<ChatAvatarVariant> buildLocalChatAvatarVariants(
   ChatAvatarContext context, {
   Set<String> excludeIcons = const {},
@@ -417,7 +488,11 @@ List<ChatAvatarVariant> buildLocalChatAvatarVariants(
   final n = count.clamp(1, _kLocalIconSpecs.length);
   final nameLow = context.name.toLowerCase();
   final topicLow = context.topic.toLowerCase();
-  final msgsLow = context.messages.join(' ').toLowerCase();
+  final msgsLow = context.messages
+      .map(_normalizeMessage)
+      .where((m) => m.isNotEmpty)
+      .join(' ')
+      .toLowerCase();
   final salt = _stableHash(context.seed.isEmpty ? context.name : context.seed);
 
   var effectiveExcluded = excludeIcons;
@@ -429,10 +504,12 @@ List<ChatAvatarVariant> buildLocalChatAvatarVariants(
   for (final spec in _kLocalIconSpecs) {
     if (effectiveExcluded.contains(spec.key)) continue;
     final re = RegExp(spec.pattern);
-    final score =
-        re.allMatches(nameLow).length * 4 +
-        re.allMatches(topicLow).length * 3 +
-        re.allMatches(msgsLow).length * 2;
+    final nameHits = re.allMatches(nameLow).length.clamp(0, 2);
+    final topicHits = re.allMatches(topicLow).length.clamp(0, 2);
+    final msgHits = re.allMatches(msgsLow).length.clamp(0, 3);
+    final nameWeight = spec.isWrapper ? 2 : 6;
+    final topicWeight = spec.isWrapper ? 1 : 4;
+    final score = nameHits * nameWeight + topicHits * topicWeight + msgHits;
     final tie = _stableHash('$salt:${spec.key}');
     scored.add((spec: spec, score: score, tie: tie));
   }
@@ -564,6 +641,16 @@ abstract final class ChatAvatarApi {
         try {
           final bytes = base64Decode(pngB64);
           if (bytes.length < 8) continue;
+          Uint8List? maskBytes;
+          final rawMask = item['mask_b64'];
+          if (rawMask is String && rawMask.isNotEmpty) {
+            try {
+              final decodedMask = base64Decode(rawMask);
+              if (decodedMask.length >= 8) maskBytes = decodedMask;
+            } catch (_) {
+              maskBytes = null;
+            }
+          }
           parsed.add(
             ChatAvatarVariant.png(
               iconKey: icon,
@@ -572,6 +659,7 @@ abstract final class ChatAvatarApi {
                 kChatAvatarPalette.first.background,
               ),
               pngBytes: bytes,
+              maskBytes: maskBytes,
             ),
           );
         } catch (_) {
@@ -602,9 +690,7 @@ Future<void> showChatAvatarDialog(
   final l10n = L10n.of(context);
   final restriction = avatarRestriction(room, l10n);
   if (restriction != null) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(restriction)));
+    showAppToast(context, restriction, tone: AppToastTone.error);
     return;
   }
 
@@ -647,10 +733,7 @@ Future<void> showChatAvatarDialog(
 }
 
 class _ChatAvatarDialog extends StatefulWidget {
-  const _ChatAvatarDialog({
-    required this.room,
-    required this.suggestVariants,
-  });
+  const _ChatAvatarDialog({required this.room, required this.suggestVariants});
 
   final Room room;
   final ChatAvatarSuggester suggestVariants;
@@ -669,8 +752,10 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
   final List<ChatAvatarVariant> _localQueue = [];
 
   late ChatAvatarContext _chatContext;
-  late ChatAvatarVariant _current;
-  bool _userStepped = false;
+  ChatAvatarVariant? _current;
+  late ChatAvatarSwatch _selectedSwatch;
+  bool _loadingInitial = true;
+  bool _colorLocked = false;
   bool _fetchingRemote = false;
   bool _remoteDisabled = false;
 
@@ -678,19 +763,20 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
   void initState() {
     super.initState();
     _chatContext = initialChatAvatarContext(widget.room);
-    _refillLocalQueue();
-    _current = _popLocalVariant();
-    _recordShown(_current);
+    _selectedSwatch = _pickSwatches(1, seed: _chatContext.seed).first;
     unawaited(_initContextAndRemote());
   }
 
-  void _recordShown(ChatAvatarVariant variant) {
+  void _recordShown(ChatAvatarVariant variant, {required String colorHex}) {
     if (!_seenIcons.contains(variant.iconKey)) {
       _seenIcons.add(variant.iconKey);
     }
-    _seenColors.add(variant.colorHex);
+    _seenColors.add(colorHex);
     if (_seenColors.length > kChatAvatarPalette.length * 2) {
-      _seenColors.removeRange(0, _seenColors.length - kChatAvatarPalette.length);
+      _seenColors.removeRange(
+        0,
+        _seenColors.length - kChatAvatarPalette.length,
+      );
     }
   }
 
@@ -715,29 +801,57 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
     return _localQueue.removeAt(0);
   }
 
-  String _currentKeyOrEmpty() =>
-      _seenIcons.isEmpty ? '' : _seenIcons.last;
+  String _currentKeyOrEmpty() => _seenIcons.isEmpty ? '' : _seenIcons.last;
 
   Future<void> _initContextAndRemote() async {
     final enriched = await enrichChatAvatarContext(widget.room, _chatContext);
     if (!mounted) return;
     _chatContext = enriched;
-    // Пересобираем локальный запас с учётом сообщений чата.
+
+    // Сначала дожидаемся серверного Lucide-варианта (как у Лизы), не показывая
+    // временную локальную иконку, чтобы не было скачка и подмены через секунду.
+    final remoteBatch = await _requestRemoteBatch(initial: true);
+    if (!mounted) return;
+
+    if (remoteBatch != null && remoteBatch.isNotEmpty) {
+      final first = remoteBatch.first;
+      final rest = remoteBatch.skip(1).toList();
+      final swatch = _swatchForColor(first.backgroundColor);
+      setState(() {
+        _current = first;
+        _selectedSwatch = swatch;
+        _loadingInitial = false;
+        _recordShown(first, colorHex: swatch.hex);
+        _remoteQueue.addAll(rest);
+      });
+      return;
+    }
+
+    // Сервер недоступен или офлайн/тестовый режим — один раз показываем локальный
+    // контекстный вариант и больше не подменяем его на лету.
+    _remoteDisabled = true;
     _localQueue.clear();
     _refillLocalQueue();
-    await _fetchRemoteBatch(replaceInitialIfUntouched: true);
+    final fallback = _popLocalVariant();
+    final swatch = _swatchForColor(fallback.backgroundColor);
+    setState(() {
+      _current = fallback;
+      _selectedSwatch = swatch;
+      _loadingInitial = false;
+      _recordShown(fallback, colorHex: swatch.hex);
+    });
   }
 
-  Future<void> _fetchRemoteBatch({
-    bool replaceInitialIfUntouched = false,
+  Future<List<ChatAvatarVariant>?> _requestRemoteBatch({
+    required bool initial,
   }) async {
-    if (_fetchingRemote || _remoteDisabled) return;
+    if (_fetchingRemote || _remoteDisabled) return null;
     _fetchingRemote = true;
     try {
-      final excludeIcons = replaceInitialIfUntouched
+      final excludeIcons = initial
           ? const <String>[]
           : List<String>.of(_seenIcons);
-      final excludeColors = replaceInitialIfUntouched
+      final excludeColors = initial
           ? const <String>[]
           : List<String>.of(_seenColors);
       final variants = await widget.suggestVariants(
@@ -747,61 +861,74 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
         excludeColors: excludeColors,
         count: _batchSize,
       );
-      if (!mounted) return;
+      if (!mounted) return null;
       if (variants == null || variants.isEmpty) {
         _remoteDisabled = true;
-        return;
+        return null;
       }
       final seenSet = _seenIcons.toSet();
       final queuedSet = _remoteQueue.map((v) => v.iconKey).toSet();
       final fresh = <ChatAvatarVariant>[];
       for (final v in variants) {
-        if (!replaceInitialIfUntouched &&
+        if (!initial &&
             (seenSet.contains(v.iconKey) || queuedSet.contains(v.iconKey))) {
           continue;
         }
         fresh.add(v);
       }
-      if (fresh.isEmpty) return;
-      setState(() {
-        if (replaceInitialIfUntouched && !_userStepped) {
-          _seenIcons.clear();
-          _seenColors.clear();
-          _current = fresh.removeAt(0);
-          _recordShown(_current);
-          _remoteQueue.addAll(fresh);
-        } else {
-          _remoteQueue.addAll(fresh);
-        }
-      });
+      return fresh;
     } finally {
       _fetchingRemote = false;
     }
   }
 
+  Future<void> _prefetchRemoteBatch() async {
+    final fresh = await _requestRemoteBatch(initial: false);
+    if (!mounted || fresh == null || fresh.isEmpty) return;
+    // Догружаем строго в очередь — текущий показанный вариант никогда не подменяем.
+    _remoteQueue.addAll(fresh);
+  }
+
   void _nextVariant() {
-    _userStepped = true;
+    final current = _current;
+    if (_loadingInitial || current == null) return;
     ChatAvatarVariant? next;
     while (_remoteQueue.isNotEmpty) {
       final candidate = _remoteQueue.removeAt(0);
-      if (candidate.iconKey != _current.iconKey) {
+      if (candidate.iconKey != current.iconKey) {
         next = candidate;
         break;
       }
     }
     next ??= _popLocalVariant();
+    final nextVariant = next;
+    final nextSwatch = _colorLocked && nextVariant.supportsRecolor
+        ? _selectedSwatch
+        : _swatchForColor(nextVariant.backgroundColor);
     setState(() {
-      _current = next!;
-      _recordShown(_current);
+      _current = nextVariant;
+      _selectedSwatch = nextSwatch;
+      _recordShown(nextVariant, colorHex: nextSwatch.hex);
     });
     if (!_remoteDisabled && _remoteQueue.length <= 2) {
-      unawaited(_fetchRemoteBatch());
+      unawaited(_prefetchRemoteBatch());
     }
   }
 
+  void _selectSwatch(ChatAvatarSwatch swatch) {
+    final current = _current;
+    if (_loadingInitial || current == null || !current.supportsRecolor) return;
+    setState(() {
+      _colorLocked = true;
+      _selectedSwatch = swatch;
+    });
+  }
+
   void _apply() {
-    if (_current.pngBytes != null) {
-      Navigator.pop(context, _AvatarPickResult.bytes(_current.pngBytes!));
+    final current = _current;
+    if (_loadingInitial || current == null) return;
+    if (current.pngBytes != null && _selectedSwatch.hex == current.colorHex) {
+      Navigator.pop(context, _AvatarPickResult.bytes(current.pngBytes!));
       return;
     }
     final boundary =
@@ -810,6 +937,107 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
     Navigator.pop(
       context,
       _AvatarPickResult.image(boundary.toImageSync(pixelRatio: 4)),
+    );
+  }
+
+  Widget _buildPreview(ThemeData theme) {
+    final current = _current;
+    if (_loadingInitial || current == null) {
+      return ColoredBox(
+        color: theme.colorScheme.surfaceContainerHighest,
+        child: Center(
+          child: SizedBox.square(
+            dimension: 28,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.5,
+              color: theme.colorScheme.primary,
+            ),
+          ),
+        ),
+      );
+    }
+    if (current.maskBytes != null) {
+      return ColoredBox(
+        color: _selectedSwatch.background,
+        child: ColorFiltered(
+          colorFilter: ColorFilter.mode(
+            _selectedSwatch.foreground,
+            BlendMode.srcIn,
+          ),
+          child: Image.memory(
+            current.maskBytes!,
+            width: 128,
+            height: 128,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+          ),
+        ),
+      );
+    }
+    if (current.pngBytes != null) {
+      return Image.memory(
+        current.pngBytes!,
+        width: 128,
+        height: 128,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
+    }
+    return ColoredBox(
+      color: _selectedSwatch.background,
+      child: Icon(
+        current.iconData ?? Icons.auto_awesome_outlined,
+        size: 76,
+        color: _selectedSwatch.foreground,
+      ),
+    );
+  }
+
+  Widget _buildColorPalette(ThemeData theme) {
+    final current = _current;
+    final canPick =
+        !_loadingInitial && current != null && current.supportsRecolor;
+    final ringColor = theme.colorScheme.onSurface;
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final swatch in kChatAvatarPalette)
+          Semantics(
+            button: true,
+            selected: _selectedSwatch.hex == swatch.hex,
+            label: swatch.hex,
+            child: InkResponse(
+              key: ValueKey('chat-avatar-color-${swatch.hex}'),
+              onTap: canPick ? () => _selectSwatch(swatch) : null,
+              radius: 18,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: 28,
+                height: 28,
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: _selectedSwatch.hex == swatch.hex && !_loadingInitial
+                        ? ringColor
+                        : Colors.transparent,
+                    width: 2,
+                  ),
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: canPick
+                        ? swatch.background
+                        : swatch.background.withValues(alpha: 0.45),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -830,27 +1058,12 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
       ),
       FilledButton(
         style: actionStyle,
-        onPressed: _apply,
+        onPressed: _loadingInitial ? null : _apply,
         child: Text(l10n.chatAvatarApply),
       ),
     ];
 
-    final previewChild = _current.pngBytes != null
-        ? Image.memory(
-            _current.pngBytes!,
-            width: 128,
-            height: 128,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-          )
-        : ColoredBox(
-            color: _current.backgroundColor,
-            child: Icon(
-              _current.iconData ?? Icons.auto_awesome_outlined,
-              size: 76,
-              color: _current.foregroundColor,
-            ),
-          );
+    final showPalette = _current == null || _current!.supportsRecolor;
 
     return AlertDialog(
       constraints: const BoxConstraints(minWidth: 320, maxWidth: 360),
@@ -878,7 +1091,7 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
               key: _previewKey,
               child: SizedBox.square(
                 dimension: 128,
-                child: previewChild,
+                child: _buildPreview(theme),
               ),
             ),
           ),
@@ -890,10 +1103,14 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               visualDensity: VisualDensity.standard,
             ),
-            onPressed: _nextVariant,
+            onPressed: _loadingInitial ? null : _nextVariant,
             icon: const Icon(Icons.refresh_rounded, size: 20),
             label: Text(l10n.chatAvatarNext),
           ),
+          if (showPalette) ...[
+            const SizedBox(height: 12),
+            SizedBox(width: 224, child: _buildColorPalette(theme)),
+          ],
         ],
       ),
       actionsPadding: EdgeInsets.symmetric(
@@ -911,9 +1128,7 @@ class _ChatAvatarDialogState extends State<_ChatAvatarDialog> {
         else
           Row(
             spacing: 12,
-            children: [
-              for (final action in actions) Expanded(child: action),
-            ],
+            children: [for (final action in actions) Expanded(child: action)],
           ),
       ],
     );

@@ -22,6 +22,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 enum AliasActions { copy, delete, setCanonical }
 
@@ -248,8 +249,10 @@ class ChatDetailsController extends State<ChatDetails> {
     );
     if (!mounted) return;
     if (success.error == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).displaynameHasBeenChanged)),
+      showAppToast(
+        context,
+        L10n.of(context).displaynameHasBeenChanged,
+        tone: AppToastTone.success,
       );
     }
   }
@@ -273,8 +276,10 @@ class ChatDetailsController extends State<ChatDetails> {
     if (trimmed.isNotEmpty &&
         !trimmed.startsWith('https://') &&
         !trimmed.startsWith('http://')) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).callLinkInvalidUrl)),
+      showAppToast(
+        context,
+        L10n.of(context).callLinkInvalidUrl,
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -296,14 +301,12 @@ class ChatDetailsController extends State<ChatDetails> {
           senderId: room.client.userID!,
         ),
       );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            trimmed.isEmpty
-                ? L10n.of(context).callLinkDeleted
-                : L10n.of(context).callLinkSaved,
-          ),
-        ),
+      showAppToast(
+        context,
+        trimmed.isEmpty
+            ? L10n.of(context).callLinkDeleted
+            : L10n.of(context).callLinkSaved,
+        tone: AppToastTone.success,
       );
     }
   }
@@ -324,9 +327,11 @@ class ChatDetailsController extends State<ChatDetails> {
           senderId: room.client.userID!,
         ),
       );
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(L10n.of(context).callLinkDeleted)));
+        L10n.of(context).callLinkDeleted,
+        tone: AppToastTone.success,
+      );
     }
   }
 
@@ -488,8 +493,10 @@ class ChatDetailsController extends State<ChatDetails> {
       },
     );
     if (success.error == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).channelCommentsEnabled)),
+      showAppToast(
+        context,
+        L10n.of(context).channelCommentsEnabled,
+        tone: AppToastTone.success,
       );
     }
   }
@@ -517,8 +524,10 @@ class ChatDetailsController extends State<ChatDetails> {
       ),
     );
     if (success.error == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).channelCommentsDisabled)),
+      showAppToast(
+        context,
+        L10n.of(context).channelCommentsDisabled,
+        tone: AppToastTone.success,
       );
     }
   }
@@ -553,15 +562,12 @@ class ChatDetailsController extends State<ChatDetails> {
     final joinResult = result.result;
     if (joinResult == null || !joinResult.isJoined) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            // Таймаут sync — не отказ в доступе: предлагаем повторить.
-            joinResult?.outcome == DiscussionJoinOutcome.timedOut
-                ? L10n.of(context).channelDiscussionOpenSlow
-                : L10n.of(context).channelDiscussionOpenFailed,
-          ),
-        ),
+      showAppToast(
+        context, // Таймаут sync — не отказ в доступе: предлагаем повторить.
+        joinResult?.outcome == DiscussionJoinOutcome.timedOut
+            ? L10n.of(context).channelDiscussionOpenSlow
+            : L10n.of(context).channelDiscussionOpenFailed,
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -591,7 +597,7 @@ class ChatDetailsController extends State<ChatDetails> {
     if (confirmed != OkCancelResult.ok) return;
 
     final router = GoRouter.of(context);
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final deleteLabel = L10n.of(context).channelDeleted;
     final success = await showFutureLoadingDialog(
       context: context,
@@ -655,7 +661,7 @@ class ChatDetailsController extends State<ChatDetails> {
       },
     );
     if (success.error == null) {
-      messenger.showSnackBar(SnackBar(content: Text(deleteLabel)));
+      messenger.show(deleteLabel, tone: AppToastTone.success);
       router.go('/rooms');
     }
   }
@@ -686,16 +692,14 @@ class ChatDetailsController extends State<ChatDetails> {
       future: () => room.setDescription(input),
     );
     if (success.error == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            room.isChannel
-                ? L10n.of(context).channelDescriptionHasBeenChanged
-                : room.isSpace
-                ? L10n.of(context).companyDescriptionHasBeenChanged
-                : L10n.of(context).chatDescriptionHasBeenChanged,
-          ),
-        ),
+      showAppToast(
+        context,
+        room.isChannel
+            ? L10n.of(context).channelDescriptionHasBeenChanged
+            : room.isSpace
+            ? L10n.of(context).companyDescriptionHasBeenChanged
+            : L10n.of(context).chatDescriptionHasBeenChanged,
+        tone: AppToastTone.success,
       );
     }
   }

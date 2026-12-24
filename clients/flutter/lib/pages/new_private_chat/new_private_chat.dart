@@ -8,6 +8,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/new_private_chat/new_private_chat_view.dart';
+import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/pages/new_private_chat/qr_scanner_modal.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/channel_handle.dart';
@@ -17,6 +18,7 @@ import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../widgets/adaptive_dialogs/user_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class NewPrivateChat extends StatefulWidget {
   const NewPrivateChat({super.key});
@@ -154,10 +156,10 @@ class NewPrivateChatController extends State<NewPrivateChat> {
     if (PlatformInfos.isAndroid) {
       final info = await DeviceInfoPlugin().androidInfo;
       if (info.version.sdkInt < 21) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(L10n.of(context).unsupportedAndroidVersionLong),
-          ),
+        showAppToast(
+          context,
+          L10n.of(context).unsupportedAndroidVersionLong,
+          tone: AppToastTone.error,
         );
         return;
       }
@@ -171,12 +173,16 @@ class NewPrivateChatController extends State<NewPrivateChat> {
   }
 
   void copyUserId() async {
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     await Clipboard.setData(
       ClipboardData(text: Matrix.of(context).client.userID!),
     );
-    ScaffoldMessenger.of(
+    if (!mounted) return;
+    showCopyToast(
       context,
-    ).showSnackBar(SnackBar(content: Text(L10n.of(context).copiedToClipboard)));
+      L10n.of(context).copiedToClipboard,
+      overlay: overlay,
+    );
   }
 
   void openUserModal(Profile profile) =>

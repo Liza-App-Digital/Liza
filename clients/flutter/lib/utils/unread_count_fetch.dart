@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/confirmed_read_state.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/read_marker_logic.dart';
@@ -24,6 +25,8 @@ abstract final class UnreadCountFetch {
 
   static var _clients = Expando<_ClientFetch>();
   static var _running = 0;
+  // Слоты общие для всех аккаунтов. Держим только клиентов с очередью.
+  static final _pending = Set<Client>.identity();
 
   static bool Function() inForeground = () {
     final state = WidgetsBinding.instance.lifecycleState;
@@ -62,19 +65,29 @@ abstract final class UnreadCountFetch {
     if (scope.inflight[room.id] == key) return;
     scope.queue.removeWhere((r) => r.room.id == room.id);
     scope.queue.add(_Want(room, anchor, key));
-    scheduleMicrotask(() => _pump(room.client));
+    _pending.add(room.client);
+    scheduleMicrotask(_pump);
   }
 
-  static void _pump(Client client) {
-    final scope = _clients[client];
-    if (scope == null || scope.user != client.userID) return;
-    // В фоне сеть не тратим: строка пересоберётся при возврате и попросит снова.
+  static void _pump() {
     if (!inForeground()) {
-      scope.queue.clear();
+      for (final client in _pending) {
+        _clients[client]?.queue.clear();
+      }
+      _pending.clear();
       return;
     }
-    while (_running < maxParallel && scope.queue.isNotEmpty) {
+    while (_running < maxParallel && _pending.isNotEmpty) {
+      final client = _pending.first;
+      _pending.remove(client);
+      final scope = _clients[client];
+      if (scope == null || scope.user != client.userID || scope.queue.isEmpty) {
+        continue;
+      }
       final want = scope.queue.removeAt(0);
+      if (scope.queue.isNotEmpty) _pending.add(client);
+      // Пока запрос ждал свободного места, чат могли заглушить или прочитать.
+      if (want.room.badgeRowCount == null) continue;
       scope.inflight[want.room.id] = want.key;
       _running++;
       unawaited(_run(client, scope, want));
@@ -100,8 +113,9 @@ abstract final class UnreadCountFetch {
       }
       scope.results[want.room.id] = (key: want.key, count: count);
       ConfirmedReadState.forClient(client).invalidateProjection();
-      _pump(client);
     }
+    // Даже после выхода из аккаунта освободившийся слот нужен остальным.
+    _pump();
   }
 
   static const _filter = {
@@ -145,6 +159,7 @@ abstract final class UnreadCountFetch {
   }
 
   static void detach(Client client) {
+    _pending.remove(client);
     final scope = _clients[client];
     if (scope == null) return;
     scope.queue.clear();
@@ -156,6 +171,7 @@ abstract final class UnreadCountFetch {
   @visibleForTesting
   static void reset() {
     _clients = Expando<_ClientFetch>();
+    _pending.clear();
     _running = 0;
     fetcher = _fetch;
   }

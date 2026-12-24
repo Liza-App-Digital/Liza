@@ -41,8 +41,11 @@ from synapse.events.snapshot import EventContext
 from synapse.events.utils import clone_event, prune_event
 from synapse.handlers.liza_history_access import (
     HISTORY_IMPORT_AUTHOR_FIELD,
+    get_assistant_admitted_rooms,
     get_history_import_event_access,
+    get_imported_event_ids,
     get_protected_history_rooms,
+    is_assistant_server,
 )
 from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.logging.opentracing import trace
@@ -740,12 +743,40 @@ async def filter_events_for_server(
         The filtered events.
     """
 
+    assistant_protected_rooms: set[str] = set()
     if target_server_name != local_server_name:
         protected_rooms = await get_protected_history_rooms(
             storage.main, {event.room_id for event in events}
         )
         if protected_rooms:
-            events = [event for event in events if event.room_id not in protected_rooms]
+            if is_assistant_server(target_server_name):
+                assistant_protected_rooms = await get_assistant_admitted_rooms(
+                    storage.main, protected_rooms
+                )
+                admitted_events = [
+                    event
+                    for event in events
+                    if event.room_id in assistant_protected_rooms
+                ]
+                imported_ids = (
+                    await get_imported_event_ids(storage.main, admitted_events)
+                    if admitted_events
+                    else set()
+                )
+                events = [
+                    event
+                    for event in events
+                    if event.room_id not in protected_rooms
+                    or (
+                        event.room_id in assistant_protected_rooms
+                        and event.event_id not in imported_ids
+                        and IMPORT_FIELD not in event.content
+                    )
+                ]
+            else:
+                events = [
+                    event for event in events if event.room_id not in protected_rooms
+                ]
     if not events:
         return []
 
@@ -778,6 +809,11 @@ async def filter_events_for_server(
     # of "shared" or "world_readable". If that's the case then we don't
     # need to check membership (as we know the server is in the room).
     event_to_history_vis = await _event_to_history_vis(storage, events)
+
+    if assistant_protected_rooms:
+        for e in events:
+            if e.room_id in assistant_protected_rooms and not e.is_state():
+                event_to_history_vis[e.event_id] = HistoryVisibility.JOINED
 
     # for any with restricted vis, we also need the memberships
     event_to_memberships = await _event_to_memberships(

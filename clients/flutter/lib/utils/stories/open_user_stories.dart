@@ -7,6 +7,7 @@ import 'active_stories_provider.dart';
 import 'deleted_stories_store.dart';
 import 'stories_extension.dart';
 import 'story_model.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Открыть сторис-просмотрщик для [userId], если у пользователя есть
 /// сторис-комната. Используется тапом по аватарке с активным кольцом в
@@ -36,7 +37,7 @@ void openUserStories(BuildContext context, String userId) {
 /// протух/удалён - снэкбар "История недоступна".
 Future<void> openStoryByRef(BuildContext context, StoryRef ref) async {
   final client = Matrix.of(context).client;
-  final messenger = ScaffoldMessenger.of(context);
+  final messenger = AppToastMessenger.of(context);
   final l10n = L10n.of(context);
   final room = client.getRoomById(ref.roomId);
   if (room != null) {
@@ -58,5 +59,5 @@ Future<void> openStoryByRef(BuildContext context, StoryRef ref) async {
       return;
     }
   }
-  messenger.showSnackBar(SnackBar(content: Text(l10n.storyUnavailable)));
+  messenger.show(l10n.storyUnavailable, tone: AppToastTone.error);
 }

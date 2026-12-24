@@ -22,8 +22,8 @@ enum CompanyMembershipKind {
 /// участников и уезжал в архив. Слово «Удалить» правдиво ровно в одном месте
 /// клиента — на корзине экрана «Архив», где вызывается `Room.forget()`.
 enum LeaveActionKind {
-  /// Своё главное пространство: `single_space_guard` запрещает leave (вернёт
-  /// 403), поэтому пункт не показываем вовсе.
+  /// Своё главное пространство (`single_space_guard` запрещает leave и вернёт
+  /// 403) либо основной закреплённый чат ассистента Лизы — пункт не показываем.
   hidden,
 
   /// Своё главное пространство глазами админа (LABA-2533): компания = целый
@@ -67,7 +67,9 @@ LeaveActionKind leaveActionKind({
   required bool isChannel,
   required bool isSpace,
   bool isAdmin = false,
+  bool isLizaAssistant = false,
 }) {
+  if (isLizaAssistant) return LeaveActionKind.hidden;
   if (isMainRootSpace || companyKind == CompanyMembershipKind.own) {
     return isAdmin && membership == Membership.join
         ? LeaveActionKind.deleteCompanyViaSupport

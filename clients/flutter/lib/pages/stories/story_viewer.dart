@@ -30,6 +30,8 @@ import '../../widgets/share_scaffold_dialog.dart';
 import 'story_link_dialog.dart';
 import 'story_viewer_view.dart';
 import 'story_viewers_sheet.dart';
+import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 class StoryViewer extends StatefulWidget {
   const StoryViewer({
@@ -300,8 +302,10 @@ class StoryViewerController extends State<StoryViewer>
       // больше нет активных). Не выбрасываем молча - объясняем снэкбаром, как
       // openStoryByRef. Если контент уже показывали - это штатный конец, тихо.
       if (!_anyShown && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).storyUnavailable)),
+        showAppToast(
+          context,
+          L10n.of(context).storyUnavailable,
+          tone: AppToastTone.error,
         );
       }
       close();
@@ -665,8 +669,10 @@ class StoryViewerController extends State<StoryViewer>
     } catch (e, s) {
       Logs().w('Story reaction failed', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).oopsSomethingWentWrong)),
+        showAppToast(
+          context,
+          L10n.of(context).oopsSomethingWentWrong,
+          tone: AppToastTone.error,
         );
       }
     } finally {
@@ -751,7 +757,7 @@ class StoryViewerController extends State<StoryViewer>
   /// возобновляем сами.
   Future<void> copyStoryLink() async {
     if (segments.isEmpty) return;
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     try {
       final ref = _currentStoryLinkRef();
@@ -764,13 +770,16 @@ class StoryViewerController extends State<StoryViewer>
       final copied =
           result.copied || await StoryLinkDialog.show(context, result.url);
       if (!mounted || !copied) return;
-      messenger.showSnackBar(SnackBar(content: Text(l10n.storyLinkCopied)));
+      messenger.show(
+        l10n.storyLinkCopied,
+        tone: AppToastTone.success,
+        duration: copyToastDuration,
+        pillKey: const ValueKey('copy_toast_pill'),
+      );
     } catch (e, s) {
       Logs().w('Story link copy failed', e, s);
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
-      );
+      messenger.show(l10n.oopsSomethingWentWrong, tone: AppToastTone.error);
     } finally {
       if (mounted) resumeIfIdle();
     }
@@ -822,7 +831,7 @@ class StoryViewerController extends State<StoryViewer>
     if (r == null || name == null) return;
     _storyNotifyBusy = true;
     final client = Matrix.of(context).client;
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     final ownerName = _currentStoryOwnerName;
     final newValue = !isStoryNotifyEnabled;
@@ -854,21 +863,16 @@ class StoryViewerController extends State<StoryViewer>
       }
       if (!mounted) return;
       setState(() {});
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            newValue
-                ? l10n.storyNotifyEnabled(ownerName)
-                : l10n.storyNotifyDisabled(ownerName),
-          ),
-        ),
+      messenger.show(
+        newValue
+            ? l10n.storyNotifyEnabled(ownerName)
+            : l10n.storyNotifyDisabled(ownerName),
+        tone: AppToastTone.success,
       );
     } catch (e, s) {
       Logs().w('Story notify toggle failed', e, s);
       if (mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
-        );
+        messenger.show(l10n.oopsSomethingWentWrong, tone: AppToastTone.error);
       }
     } finally {
       _storyNotifyBusy = false;
@@ -912,7 +916,7 @@ class StoryViewerController extends State<StoryViewer>
     }
     _replySending = true;
     final client = Matrix.of(context).client;
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     try {
       final owner = client.storyOwnerOf(room!) ?? segments[index].senderId;
@@ -924,12 +928,10 @@ class StoryViewerController extends State<StoryViewer>
       await dm.sendEvent(currentStoryRefContent(userText: text));
       replyController.clear();
       replyFocus.unfocus();
-      messenger.showSnackBar(SnackBar(content: Text(l10n.storyReplySent)));
+      messenger.show(l10n.storyReplySent, tone: AppToastTone.success);
     } catch (e, s) {
       Logs().w('Story reply failed', e, s);
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
-      );
+      messenger.show(l10n.oopsSomethingWentWrong, tone: AppToastTone.error);
     } finally {
       _replySending = false;
     }
@@ -994,8 +996,10 @@ class StoryViewerController extends State<StoryViewer>
     } catch (e, s) {
       Logs().w('Story delete failed', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).oopsSomethingWentWrong)),
+        showAppToast(
+          context,
+          L10n.of(context).oopsSomethingWentWrong,
+          tone: AppToastTone.error,
         );
       }
     } finally {

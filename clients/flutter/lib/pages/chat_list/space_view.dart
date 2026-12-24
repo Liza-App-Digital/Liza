@@ -36,6 +36,7 @@ import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/hover_builder.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 enum AddRoomType { chat, subspace }
 
@@ -193,9 +194,11 @@ class _SpaceViewState extends State<SpaceView> {
     } catch (e, s) {
       Logs().w('Unable to load hierarchy', e, s);
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
       setState(() {
         _isLoading = false;
       });

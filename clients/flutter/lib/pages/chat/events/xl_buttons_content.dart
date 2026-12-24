@@ -18,6 +18,7 @@ import 'package:liza/utils/bot_interactive_consent.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'html_message.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class _XlButton {
   final String index;
@@ -306,8 +307,10 @@ class _XlButtonsContentState extends State<XlButtonsContent> {
       return;
     }
     if (identical(_pending[b.index], tap)) _endPending(b.index);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(L10n.of(context).botButtonTapFailed)),
+    showAppToast(
+      context,
+      L10n.of(context).botButtonTapFailed,
+      tone: AppToastTone.error,
     );
   }
 
@@ -324,9 +327,7 @@ class _XlButtonsContentState extends State<XlButtonsContent> {
           okLabel: L10n.of(context).ok,
         );
       } else {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(text)));
+        showAppToast(context, text, tone: AppToastTone.info);
       }
     }
     final url = answer.url;

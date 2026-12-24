@@ -47,6 +47,12 @@ class PasteResult {
         handledAsMedia = false;
 }
 
+/// Текст буфера — ссылка http(s): вставляется текстом, даже если рядом картинка.
+bool isUrlText(String? text) {
+  final uri = Uri.tryParse(text?.trim() ?? '');
+  return uri != null && (uri.scheme == 'http' || uri.scheme == 'https');
+}
+
 /// Чистая логика отбора файлов из буфера при вставке.
 ///
 /// Контракт «первый непустой источник побеждает» (антидубль: одна и та же
@@ -64,15 +70,7 @@ Future<PasteResult> collectPasteXFiles(PasteboardReader reader) async {
   // 1. URL в тексте буфера — вставить текстом, медиа НЕ трогаем (Safari на iOS
   //    кладёт превью-картинку рядом с URL; без этой проверки ссылка уехала бы
   //    картинкой). Проверка ПЕРВОЙ — инвариант, покрытый тестами URL-fix.
-  final text = await reader.text();
-  if (text != null && text.trim().isNotEmpty) {
-    final uri = Uri.tryParse(text.trim());
-    if (uri != null &&
-        uri.hasScheme &&
-        (uri.scheme == 'http' || uri.scheme == 'https')) {
-      return const PasteResult.notMedia();
-    }
-  }
+  if (isUrlText(await reader.text())) return const PasteResult.notMedia();
 
   // 2. Файлы из буфера (например, скопированы в Finder/Проводнике) — множественно.
   //    Ридер уже отдаёт читаемые XFile (Android — материализованные из content://).
@@ -85,10 +83,7 @@ Future<PasteResult> collectPasteXFiles(PasteboardReader reader) async {
   //    этого не умеет (берёт .first) — читаем через нативный канал.
   final images = await reader.images();
   if (images.isNotEmpty) {
-    return PasteResult.media([
-      for (var i = 0; i < images.length; i++)
-        _clipboardImageFile(images[i], 'clipboard_image_${i + 1}.png'),
-    ]);
+    return PasteResult.media(clipboardImagesToXFiles(images));
   }
 
   // 4. Одиночный растр (скриншот / «копировать изображение» / прочие платформы).
@@ -155,6 +150,93 @@ XFile _clipboardImageFile(Uint8List bytes, String name) => XFile.fromData(
       path: name,
       name: name,
     );
+
+/// Преобразует список растров PNG из буфера обмена в [XFile] с уникальными
+/// именами (`clipboard_image_1.png`, …).
+List<XFile> clipboardImagesToXFiles(List<Uint8List> images) => [
+      for (var i = 0; i < images.length; i++)
+        _clipboardImageFile(images[i], 'clipboard_image_${i + 1}.png'),
+    ];
+
+/// Мост нативной вставки изображений из буфера iOS 16+ (через системную кнопку
+/// «Вставить» / `UIResponderStandardEditActions.paste:` без повторного алерта
+/// доступа к `UIPasteboard`).
+///
+/// Активный [ChatController] регистрирует свой обработчик при открытии чата и
+/// снимает его в `dispose()`. Пока активен хотя бы один обработчик, нативный
+/// `ClipboardImagesPlugin` разрешает вставку изображений в `FlutterTextInputView`.
+typedef NativeImagePasteHandler = Future<void> Function(List<XFile> files);
+
+class NativeImagePasteBridge {
+  NativeImagePasteBridge._();
+
+  static const MethodChannel channel = MethodChannel('liza/clipboard');
+
+  static final List<(Object, NativeImagePasteHandler)> _handlers = [];
+  static bool _handlerInstalled = false;
+
+  static bool get _isIos =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+  /// Регистрирует обработчик для текущего редактируемого чата.
+  static void register(
+    Object token,
+    NativeImagePasteHandler handler, {
+    bool syncNative = true,
+  }) {
+    _installHandlerIfNeeded();
+    _handlers.removeWhere((entry) => identical(entry.$1, token));
+    _handlers.add((token, handler));
+    if (syncNative) {
+      unawaited(_syncEnabled(true));
+    }
+  }
+
+  /// Снимает обработчик при закрытии чата.
+  static void unregister(Object token, {bool syncNative = true}) {
+    _handlers.removeWhere((entry) => identical(entry.$1, token));
+    if (syncNative) {
+      unawaited(_syncEnabled(_handlers.isNotEmpty));
+    }
+  }
+
+  static void _installHandlerIfNeeded() {
+    if (_handlerInstalled) return;
+    _handlerInstalled = true;
+    channel.setMethodCallHandler(_handleNativeCall);
+  }
+
+  static Future<Object?> _handleNativeCall(MethodCall call) async {
+    if (call.method != 'nativeImagesPasted') return null;
+    final raw = call.arguments;
+    if (raw is! List) return null;
+    final images = raw.whereType<Uint8List>().toList();
+    if (images.isEmpty || _handlers.isEmpty) return null;
+    final files = clipboardImagesToXFiles(images);
+    await _handlers.last.$2(files);
+    return true;
+  }
+
+  static Future<void> _syncEnabled(bool enabled) async {
+    if (!_isIos) return;
+    try {
+      await channel.invokeMethod<void>('setNativeImagePasteEnabled', enabled);
+    } on PlatformException {
+      // Игнорируем на платформах/тестах без нативного канала.
+    } on MissingPluginException {
+      // Игнорируем в host-тестах.
+    }
+  }
+
+  @visibleForTesting
+  static Future<Object?> dispatchMethodCallForTest(MethodCall call) =>
+      _handleNativeCall(call);
+
+  @visibleForTesting
+  static void resetForTest() {
+    _handlers.clear();
+  }
+}
 
 /// Непустое имя для материализованного из `content://` файла. Android
 /// `OpenableColumns.DISPLAY_NAME` может вернуть `null`/пусто → у получателя

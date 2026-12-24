@@ -336,10 +336,10 @@ void main() {
         expect(secondary.prevBatch, 'secondary-e3');
         expect(primaryRoom.lastEvent?.eventId, r'$e3');
         expect(secondaryRoom.lastEvent?.eventId, r'$e3');
-        expect(dot('primary-row'), 20);
-        expect(dot('secondary-row'), 20);
-        // AC:RL-chat-list-unread-count-exact/1 — одно новое после квитанции: «1».
-        expect(find.text('1'), findsNWidgets(2));
+        // AC:RL-chat-list-unread-count-exact/4 — счётчик сервера 0: точка.
+        expect(dot('primary-row'), 14);
+        expect(dot('secondary-row'), 14);
+        expect(find.text('1'), findsNothing);
         expect(find.text('1+'), findsNothing);
         debugPrint('[lifecycle] e3 обоих аккаунтов подтверждён');
         await tester.runAsync(() async {
@@ -366,7 +366,7 @@ void main() {
           same(primary),
           reason: 'активный аккаунт не менялся',
         );
-        expect(dot('primary-row'), 20);
+        expect(dot('primary-row'), 14);
         expect(dot('secondary-row'), 0);
         expect(weight('Secondary'), isNull);
         expect(sessions.every((s) => s!.enabled == cohort), isTrue);

@@ -16,6 +16,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/bot_invoice_content.dart';
 import 'package:liza/utils/user_role_service.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
 import '../../../utils/test_client.dart';
@@ -151,7 +152,8 @@ void main() {
             AppConfig.lizaBotApiBaseForHomeserver(host),
           ).resolve('/bot-checkout'),
         ], reason: host);
-        expect(find.byType(SnackBar), findsOneWidget, reason: host);
+        expect(find.byType(AppToastPill), findsOneWidget, reason: host);
+        dismissActiveAppToast();
         await tester.pumpWidget(const SizedBox.shrink());
       }
     },

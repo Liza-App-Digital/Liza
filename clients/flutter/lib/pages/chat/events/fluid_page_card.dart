@@ -19,6 +19,7 @@ import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/fluid_page_export.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Ширина превью: фиксированная — пузырь держит ширину по содержимому
 /// (`IntrinsicWidth`), «сколько дадут» он не умеет.
@@ -174,8 +175,10 @@ class _FluidPageCardState extends State<FluidPageCard> {
   void _open() {
     if (!_canEmbed) {
       if (fluidPageProtectContent(widget.event)) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text(L10n.of(context).fluidPageProtected)),
+        showAppToast(
+          context,
+          L10n.of(context).fluidPageProtected,
+          tone: AppToastTone.info,
         );
         return;
       }
@@ -202,8 +205,7 @@ class _FluidPageCardState extends State<FluidPageCard> {
   Widget build(BuildContext context) {
     final screenW = MediaQuery.sizeOf(context).width;
     final v2 = _v2;
-    final desiredWidth =
-        v2 != null && v2.hasPreview && v2.previewWidth > 0
+    final desiredWidth = v2 != null && v2.hasPreview && v2.previewWidth > 0
         ? v2.previewWidth.toDouble().clamp(
             TgWidgetSize.minWidth,
             _FluidPageV2PreviewBubbleState._maxPreviewWidth,

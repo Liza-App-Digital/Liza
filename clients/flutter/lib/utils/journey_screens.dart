@@ -161,7 +161,14 @@ String unreadCountOutcome({required int shown, required int actual}) {
   return shown < real ? 'mismatch_low' : 'mismatch_high';
 }
 
-void recordUnreadCount({required int shown, required int actual}) {
+/// [reachesNewest] — в ленте есть новейшие сообщения. В куске вокруг места
+/// чтения непрочитанных не больше настоящего: доказать можно только занижение.
+void recordUnreadCount({
+  required int shown,
+  required int actual,
+  bool reachesNewest = true,
+}) {
+  if (!reachesNewest && shown >= actual) actual = -1;
   // Пусто и читать нечего, или точка ручной пометки без новых — сверять нечего.
   if (shown <= 0 && actual <= 0) return;
   try {

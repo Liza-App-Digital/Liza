@@ -78,6 +78,8 @@ import 'package:liza/utils/read_fragment.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/read_marker_sender.dart';
 import 'package:liza/utils/read_marker_target.dart';
+import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/widgets/read_version_witness.dart';
 import 'package:liza/utils/reply_draft_store.dart';
 import 'package:liza/utils/composer_draft.dart';
@@ -90,6 +92,7 @@ import 'package:liza/pages/chat/scheduled_messages.dart';
 import 'package:liza/pages/chat/scheduled_messages_page.dart';
 import 'package:liza/utils/video_prefetch_manager.dart';
 import 'package:liza/utils/voice_recording_codec.dart';
+import 'package:liza/utils/web_file_paste.dart';
 import 'package:liza/utils/scheduled_media.dart';
 import 'package:liza/pages/chat/recording_view_model.dart';
 import 'package:liza/pages/chat/scheduled_media_retry.dart';
@@ -228,6 +231,7 @@ class ChatController extends State<ChatPageWithRoom>
   final AutoScrollController scrollController = AutoScrollController();
 
   late final FocusNode inputFocus;
+  void Function()? _cancelWebFilePaste;
 
   Timer? typingCoolDown;
   Timer? typingTimeout;
@@ -319,7 +323,7 @@ class ChatController extends State<ChatPageWithRoom>
     // Гейт в самом методе, а не только на кнопке (см. copyEventsAction).
     if (room.isContentProtected) return;
     final l10n = L10n.of(context);
-    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final toast = AppToastMessenger.of(context);
     final events = selectedEvents
         .where((event) => _saveableMessageTypes.contains(event.messageType))
         .toList();
@@ -397,21 +401,19 @@ class ChatController extends State<ChatPageWithRoom>
     if (paths == null) return;
     // Часть пачки не сохранилась — говорим об этом, а не только об удачных.
     if (failed > 0) {
-      scaffoldMessenger.showSnackBar(
-        SnackBar(content: Text(l10n.filesNotSaved(failed, events.length))),
+      toast.show(
+        l10n.filesNotSaved(failed, events.length),
+        tone: AppToastTone.error,
       );
       return;
     }
     if (paths.isEmpty) return;
 
-    scaffoldMessenger.showSnackBar(
-      SnackBar(
-        content: Text(
-          paths.length == 1
-              ? savedFileMessage(l10n, paths.single)
-              : l10n.filesHaveBeenSaved(paths.length),
-        ),
-      ),
+    toast.show(
+      paths.length == 1
+          ? savedFileMessage(l10n, paths.single)
+          : l10n.filesHaveBeenSaved(paths.length),
+      tone: AppToastTone.success,
     );
   }
 
@@ -777,19 +779,12 @@ class ChatController extends State<ChatPageWithRoom>
     // в обход скрытого композера; otherPartyCanReceiveMessages для бот-DM = true).
     final deletedBot = isDeletedBotDm(room);
     if (deletedBot || !room.otherPartyCanReceiveMessages) {
-      final theme = Theme.of(context);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: theme.colorScheme.errorContainer,
-          closeIconColor: theme.colorScheme.onErrorContainer,
-          content: Text(
-            deletedBot
-                ? L10n.of(context).deletedAccountCannotWrite
-                : L10n.of(context).otherPartyNotLoggedIn,
-            style: TextStyle(color: theme.colorScheme.onErrorContainer),
-          ),
-          showCloseIcon: true,
-        ),
+      showAppToast(
+        context,
+        deletedBot
+            ? L10n.of(context).deletedAccountCannotWrite
+            : L10n.of(context).otherPartyNotLoggedIn,
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -813,6 +808,7 @@ class ChatController extends State<ChatPageWithRoom>
               groupMedia: submission.groupMedia,
               captionText: submission.caption,
               scaffoldMessenger: ScaffoldMessenger.of(context),
+              overlay: Overlay.maybeOf(context, rootOverlay: true),
               l10n: L10n.of(context),
               theme: Theme.of(context),
               inReplyTo: replyEvent,
@@ -865,6 +861,8 @@ class ChatController extends State<ChatPageWithRoom>
         evt.logicalKey == LogicalKeyboardKey.keyV &&
         (HardwareKeyboard.instance.isMetaPressed ||
             HardwareKeyboard.instance.isControlPressed)) {
+      // На Web вставляет сам браузер, файлы ловит [listenWebFilePaste].
+      if (PlatformInfos.isWeb) return KeyEventResult.ignored;
       _handleClipboardPaste();
       return KeyEventResult.handled;
     }
@@ -958,8 +956,17 @@ class ChatController extends State<ChatPageWithRoom>
 
     scrollController.addListener(_updateScrollController);
     inputFocus.addListener(_inputFocusListener);
+    _cancelWebFilePaste = listenWebFilePaste(
+      enabled: () => mounted && inputFocus.hasFocus,
+      onFiles: (files) {
+        if (!_blockedByUpdate()) unawaited(_openPastedFiles(files));
+      },
+    );
     composerPrefill.addListener(_applyComposerPrefill);
     UpdatePolicyController.current.addListener(_onUpdatePolicy);
+    if (!room.isArchived) {
+      NativeImagePasteBridge.register(this, _handleNativePastedImages);
+    }
 
     // Автозапуск цепочки голосовых/аудио: регистрируем резолвер «следующего
     // подряд идущего аудио» — только ChatController знает activeThreadId+timeline,
@@ -1578,6 +1585,7 @@ class ChatController extends State<ChatPageWithRoom>
       actual: anchor == null
           ? -1
           : countUnreadAfter(events, anchor, Matrix.of(context).client.userID),
+      reachesNewest: timeline?.allowNewEvent != false,
     );
   }
 
@@ -2733,6 +2741,7 @@ class ChatController extends State<ChatPageWithRoom>
 
   @override
   void dispose() {
+    _cancelWebFilePaste?.call();
     try {
       _roomOpenJourney?.left();
     } catch (_) {}
@@ -2777,6 +2786,7 @@ class ChatController extends State<ChatPageWithRoom>
     inputFocus.removeListener(_inputFocusListener);
     composerPrefill.removeListener(_applyComposerPrefill);
     UpdatePolicyController.current.removeListener(_onUpdatePolicy);
+    NativeImagePasteBridge.unregister(this);
     // Раньше sendController и inputFocus не диспоузились — утечка усиливается с
     // FormattingTextEditingController (слушатели/спаны). INV-7 спеки формата.
     sendController.dispose();
@@ -3035,14 +3045,12 @@ class ChatController extends State<ChatPageWithRoom>
       if (mounted) {
         final unsupported =
             error is MatrixException && error.errcode == 'M_UNRECOGNIZED';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              unsupported
-                  ? L10n.of(context).scheduledMessageUnsupported
-                  : L10n.of(context).scheduledMessageError,
-            ),
-          ),
+        showAppToast(
+          context,
+          unsupported
+              ? L10n.of(context).scheduledMessageUnsupported
+              : L10n.of(context).scheduledMessageError,
+          tone: AppToastTone.error,
         );
       }
     } finally {
@@ -3055,8 +3063,10 @@ class ChatController extends State<ChatPageWithRoom>
     if (_blockedByUpdate()) return;
     if (sendController.text.trim().isEmpty) return;
     if (BotInteractiveDraft.queryActive(room.client, room.id)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).botInlineResults)),
+      showAppToast(
+        context,
+        L10n.of(context).botInlineResults,
+        tone: AppToastTone.info,
       );
       return;
     }
@@ -3381,6 +3391,38 @@ class ChatController extends State<ChatPageWithRoom>
     }
   }
 
+  Future<void> _handleNativePastedImages(List<XFile> files) async {
+    if (!mounted ||
+        files.isEmpty ||
+        _blockedByUpdate() ||
+        room.isArchived ||
+        !room.canSendDefaultMessages) {
+      return;
+    }
+    await _openPastedFiles(files);
+  }
+
+  Future<void> _openPastedFiles(List<XFile> files) async {
+    if (!mounted || files.isEmpty) return;
+    if (await SendFileDialog.tryAppendToActive(room.id, files)) {
+      return;
+    }
+    if (!mounted) return;
+    final outerContext = context;
+    await showAdaptiveDialog(
+      context: context,
+      builder: (c) => SendFileDialog(
+        files: files,
+        room: room,
+        inReplyTo: replyEvent,
+        outerContext: outerContext,
+        onUnsentText: restoreUnsentText,
+        threadRootEventId: activeThreadId,
+        threadLastEventId: threadLastEventId,
+      ),
+    );
+  }
+
   /// Returns true if clipboard contained files or images and was handled.
   ///
   /// Логика отбора вынесена в чистую [collectPasteXFiles] (тестируется без
@@ -3396,23 +3438,7 @@ class ChatController extends State<ChatPageWithRoom>
       // распознали, поэтому возвращаем true (текстовую вставку НЕ делаем), но
       // диалог на мёртвом контексте не открываем.
       if (!mounted) return true;
-      if (await SendFileDialog.tryAppendToActive(room.id, result.files)) {
-        return true;
-      }
-      if (!mounted) return true;
-      final outerContext = context;
-      await showAdaptiveDialog(
-        context: context,
-        builder: (c) => SendFileDialog(
-          files: result.files,
-          room: room,
-          inReplyTo: replyEvent,
-          outerContext: outerContext,
-          onUnsentText: restoreUnsentText,
-          threadRootEventId: activeThreadId,
-          threadLastEventId: threadLastEventId,
-        ),
-      );
+      await _openPastedFiles(result.files);
       return true;
     } catch (e, s) {
       Logs().w('Failed to read clipboard', e, s);
@@ -3578,7 +3604,7 @@ class ChatController extends State<ChatPageWithRoom>
   ) async {
     if (_blockedByUpdate()) return;
     HumanInputTracker.mark(roomId);
-    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final toast = AppToastMessenger.of(context);
     final audioFile = XFile(path);
 
     final bytesResult = await showFutureLoadingDialog(
@@ -3655,7 +3681,7 @@ class ChatController extends State<ChatPageWithRoom>
           // Причина для тултипа пузыря + снекбар — под mounted (нужен context).
           final reason = err.toLocalizedString(context);
           UploadProgressTracker.instance.reportError(txid, reason);
-          scaffoldMessenger.showSnackBar(SnackBar(content: Text(reason)));
+          toast.show(reason, tone: AppToastTone.error);
         });
     return;
   }
@@ -3758,9 +3784,7 @@ class ChatController extends State<ChatPageWithRoom>
     Clipboard.setData(
       ClipboardData(text: link.url(via: room.client.userID?.domain)),
     );
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(L10n.of(context).messageLinkCopied)));
+    showCopyToast(context, L10n.of(context).messageLinkCopied);
   }
 
   void copyMessageLinkAction() {
@@ -3951,8 +3975,10 @@ class ChatController extends State<ChatPageWithRoom>
   /// в ошибке.
   bool _warnIfUnresendableMissingMedia(Event event) {
     if (!event.isUnresendableMissingMedia) return false;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(L10n.of(context).fileNoLongerAvailableToResend)),
+    showAppToast(
+      context,
+      L10n.of(context).fileNoLongerAvailableToResend,
+      tone: AppToastTone.error,
     );
     return true;
   }
@@ -4404,7 +4430,8 @@ class ChatController extends State<ChatPageWithRoom>
     // Гейт в самом методе, а не только на пункте меню (см. copyEventsAction).
     if (room.isContentProtected) return;
     final l10n = L10n.of(context);
-    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final toast = AppToastMessenger.of(context);
+    final overlay = toast.overlay;
     final result = await event.downloadWithProgress(context);
     final file = result.result;
     if (file == null) return; // ошибка уже показана диалогом
@@ -4412,14 +4439,18 @@ class ChatController extends State<ChatPageWithRoom>
       await Pasteboard.writeImage(file.bytes);
     } catch (e, s) {
       Logs().w('Failed to copy image to clipboard', e, s);
-      scaffoldMessenger.showSnackBar(
-        SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
-      );
+      toast.show(l10n.oopsSomethingWentWrong, tone: AppToastTone.error);
       return;
     }
-    scaffoldMessenger.showSnackBar(
-      SnackBar(content: Text(l10n.imageCopiedToClipboard)),
-    );
+    if (mounted) {
+      showCopyToast(context, l10n.imageCopiedToClipboard, overlay: overlay);
+    } else if (overlay != null && overlay.mounted) {
+      showCopyToast(
+        overlay.context,
+        l10n.imageCopiedToClipboard,
+        overlay: overlay,
+      );
+    }
   }
 
   Future<void> forwardEvent(Event event) async {
@@ -4504,8 +4535,10 @@ class ChatController extends State<ChatPageWithRoom>
     );
     if (result.error != null) return false;
     if (!mounted) return false;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(L10n.of(context).contentHasBeenReported)),
+    showAppToast(
+      context,
+      L10n.of(context).contentHasBeenReported,
+      tone: AppToastTone.success,
     );
     return true;
   }
@@ -4832,9 +4865,11 @@ class ChatController extends State<ChatPageWithRoom>
     try {
       await voipPlugin!.inviteToCall(room, callType);
     } catch (e) {
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
     }
   }
 

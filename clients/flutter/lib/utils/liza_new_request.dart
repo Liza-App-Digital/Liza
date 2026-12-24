@@ -15,6 +15,7 @@ import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/wait_for_room_in_sync.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Сколько ждём вступления Лизы в созданный чат запроса.
 const lizaJoinTimeout = Duration(seconds: 10);
@@ -47,7 +48,7 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
   final title = L10n.of(context).newLizaRequest;
   final errorText = L10n.of(context).oopsSomethingWentWrong;
   final router = GoRouter.of(context);
-  final messenger = ScaffoldMessenger.of(context);
+  final messenger = AppToastMessenger.of(context);
   final String roomId;
   try {
     roomId = await createLizaRequestRoom(
@@ -59,7 +60,7 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     );
   } catch (e, s) {
     Logs().w('[LizaRequest] чат-запрос не создан', e, s);
-    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    messenger.show(errorText, tone: AppToastTone.error);
     return false;
   }
   // Вопрос до join Лизы не попадает в её sync и остаётся невидимым в
@@ -84,7 +85,7 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     } catch (e, s) {
       Logs().w('[LizaRequest] вопрос в $roomId не отправлен', e, s);
       await writeComposerDraft(store, roomId, text);
-      messenger.showSnackBar(SnackBar(content: Text(errorText)));
+      messenger.show(errorText, tone: AppToastTone.error);
     }
   } else {
     // Лиза не вступила за таймаут: не теряем вопрос, оставляем в поле ввода.
@@ -94,7 +95,7 @@ Future<bool> sendNewLizaRequest(BuildContext context, String text) async {
     } catch (e, s) {
       Logs().w('[LizaRequest] черновик вопроса в $roomId не сохранён', e, s);
     }
-    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    messenger.show(errorText, tone: AppToastTone.error);
   }
   NewRequestTransition.arm(roomId);
   router.go('/rooms/$roomId');
@@ -121,7 +122,7 @@ Future<bool> sendNewLizaVoiceRequest(
   final title = L10n.of(context).newLizaRequest;
   final errorText = L10n.of(context).oopsSomethingWentWrong;
   final router = GoRouter.of(context);
-  final messenger = ScaffoldMessenger.of(context);
+  final messenger = AppToastMessenger.of(context);
   try {
     // Чат прошлой попытки удалили — повтор идёт в новый, иначе вечный сбой.
     if (roomId != null && !(await client.getJoinedRooms()).contains(roomId)) {
@@ -138,7 +139,7 @@ Future<bool> sendNewLizaVoiceRequest(
     }
   } catch (e, s) {
     Logs().w('[LizaRequest] чат-запрос для голосового не создан', e, s);
-    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    messenger.show(errorText, tone: AppToastTone.error);
     return false;
   }
   final room = await waitForRoomInSync(client, roomId, timeout: lizaJoinTimeout)
@@ -146,7 +147,7 @@ Future<bool> sendNewLizaVoiceRequest(
       : null;
   if (room == null) {
     Logs().w('[LizaRequest] чат-запрос $roomId не пришёл в sync');
-    messenger.showSnackBar(SnackBar(content: Text(errorText)));
+    messenger.show(errorText, tone: AppToastTone.error);
     return false;
   }
   if (!await waitForMemberJoin(

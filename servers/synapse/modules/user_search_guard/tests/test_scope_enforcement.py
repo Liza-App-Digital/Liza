@@ -237,14 +237,21 @@ def test_unavailable_registry_partial_state_and_cycles_do_not_widen_scope(guard)
     module, api, states, _ = guard
     for payload in [None, {}, dict(REGISTRY, space_id=SUB), dict(REGISTRY, agents=[OUTSIDE])]:
         api.http_client.get_json.return_value = payload
-        with pytest.raises(SynapseError):
+        with pytest.raises(SynapseError) as err:
             run(module.scope.directory(ROOT, ME))
-        assert not invite(guard, PEER)
+        assert err.value.code == 503
+        with pytest.raises(SynapseError) as err:
+            invite(guard, PEER)
+        assert err.value.code == 503
     api.http_client.get_json.side_effect = TimeoutError
-    assert not invite(guard, PEER)
+    with pytest.raises(SynapseError) as err:
+        invite(guard, PEER)
+    assert err.value.code == 503
     assert invite(guard, OUTSIDE, PERSONAL)
     api._store.is_partial_state_room.return_value = True
-    assert not invite(guard, PEER)
+    with pytest.raises(SynapseError) as err:
+        invite(guard, PEER)
+    assert err.value.code == 503
     api._store.is_partial_state_room.return_value = False
     states[SUB] = room(True, SUB)
     with pytest.raises(SynapseError):
@@ -326,7 +333,9 @@ def test_wrong_remote_root_cannot_make_a_company_room_personal(guard):
     with pytest.raises(SynapseError) as err:
         run(module.scope.resolve(CHAT, ME))
     assert err.value.code == 503
-    assert not invite(guard, OUTSIDE)
+    with pytest.raises(SynapseError) as err:
+        invite(guard, OUTSIDE)
+    assert err.value.code == 503
 
 
 def test_missing_root_or_multiple_companies_never_becomes_personal(guard):
@@ -371,9 +380,79 @@ def test_old_remote_and_unavailable_legacy_parent_cannot_widen_scope(guard):
     module._fed_client._fed_http = SimpleNamespace(
         get_json=AsyncMock(return_value={"hidden_company": False, "room_id": None}),
     )
-    assert not invite(guard, OUTSIDE)
+    with pytest.raises(SynapseError) as err:
+        invite(guard, OUTSIDE)
+    assert err.value.code == 503
     module._fed_client._fed_http.get_json.return_value = {"room_id": CHAT, "space_id": ROOT}
     module._main_root_id = ROOT
     assert invite(guard, OUTSIDE)
     assert not invite(guard, DISABLED)
     assert invite(guard, PEER)
+
+
+def test_cross_company_chat_owner_can_invite_liza_and_company_agents_without_root_membership(guard):
+    module, api, states, joined = guard
+    liza = "@liza:bots.liza.ru"
+    m2_root = "!m2root:m2.liza.ru"
+    m2_chat = "!m2chat:m2.liza.ru"
+    m2_creator = "@owner:m2.liza.ru"
+    m2_agent = "@m2bot:bots.liza.ru"
+    m2_disabled = "@m2off:bots.liza.ru"
+
+    states[m2_chat] = room(parent=m2_root)
+    states[m2_chat][("m.room.create", "")].sender = m2_creator
+    states[m2_chat][("m.room.power_levels", "")] = event({"users": {ME: 100}, "invite": 50})
+    states[m2_root] = {}
+    joined[m2_chat] = [ME, LOCAL_GUEST]
+    joined[m2_root] = []  # Приглашающий не состоит в чужом root-space и HS не хранит его состав
+
+    api.run_db_interaction = AsyncMock(return_value=set())
+    module._federation_whitelist = lambda: ["m2.liza.ru"]
+    module._fed_client.company_scope = AsyncMock(return_value=m2_root)
+    api.http_client.get_json = AsyncMock(return_value={
+        "space_id": m2_root,
+        "registered": [liza, m2_agent, m2_disabled, SERVICE],
+        "agents": [liza, m2_agent, SERVICE],
+    })
+
+    # Внешний владелец чата может добавить системную Лизу и разрешённого агента компании чата
+    assert invite(guard, liza, rid=m2_chat, sender=ME)
+    assert invite(guard, m2_agent, rid=m2_chat, sender=ME)
+
+    # Запрещённые боты, служебные аккаунты и агент с PL > 0 по-прежнему блокируются
+    assert not invite(guard, m2_disabled, rid=m2_chat, sender=ME)
+    assert not invite(guard, SERVICE, rid=m2_chat, sender=ME)
+    assert not invite(guard, "@unknown:bots.liza.ru", rid=m2_chat, sender=ME)
+    states[m2_chat][("m.room.power_levels", "")] = event({"users": {ME: 100, liza: 50}, "invite": 50})
+    assert not invite(guard, liza, rid=m2_chat, sender=ME)
+    states[m2_chat][("m.room.power_levels", "")] = event({"users": {ME: 100}, "invite": 50})
+
+    # Обычный участник (PL 0) без прав владельца/модератора пригласить Лизу не может
+    assert not invite(guard, liza, rid=m2_chat, sender=LOCAL_GUEST)
+
+    # Каталог чужой компании по-прежнему закрыт для неучастника
+    with pytest.raises(SynapseError) as err:
+        run(module.scope.directory(m2_root, ME))
+    assert err.value.code == 403
+
+
+def test_company_invite_blocks_already_joined_and_pending_invited_members(guard):
+    module, api, states, joined = guard
+    already_invited = "@invited:elsewhere"
+    already_knocking = "@knocking:elsewhere"
+    api._store.get_invited_users_in_room = AsyncMock(return_value=[already_invited])
+    states[ROOT][("m.room.member", already_knocking)] = event({"membership": "knock"})
+    states[ROOT][("m.room.member", PEER)] = event({"membership": "join"})
+
+    module.search_local_users = AsyncMock(return_value=[
+        {"user_id": OUTSIDE},
+        {"user_id": PEER},
+        {"user_id": already_invited},
+    ])
+    assert run(module.search("user", ME, space_id=ROOT, exclude_space_members=True)) == [
+        {"user_id": OUTSIDE},
+    ]
+    assert invite(guard, OUTSIDE, ROOT)
+    assert not invite(guard, PEER, ROOT)
+    assert not invite(guard, already_invited, ROOT)
+    assert not invite(guard, already_knocking, ROOT)

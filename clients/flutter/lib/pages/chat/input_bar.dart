@@ -236,10 +236,17 @@ class InputBar extends StatefulWidget {
 
   // Future-загрузки полного списка участников по room.id. Статика, чтобы
   // переживать пересоздания InputBar и не дёргать /members на каждый ввод
-  // `@`. Если future ещё не завершён — все вызовы `optionsBuilder` ожидают
-  // его. Если завершён — повторно не запрашиваем. При ошибке ключ
-  // удаляется, чтобы следующий ввод `@` ретрайнул загрузку.
+  // `@`. Если загрузка уже завершилась успешно, помечаем roomId в
+  // `_participantsLoaded`. При ошибке ключ удаляется, чтобы следующий ввод
+  // `@` ретрайнул загрузку.
   static final Map<String, Future<void>> _participantsLoad = {};
+  static final Set<String> _participantsLoaded = {};
+
+  @visibleForTesting
+  static void resetParticipantsLoadCache() {
+    _participantsLoad.clear();
+    _participantsLoaded.clear();
+  }
 
   @override
   State<InputBar> createState() => _InputBarState();
@@ -252,6 +259,38 @@ class _InputBarState extends State<InputBar> {
   FocusNode? get focusNode => widget.focusNode;
 
   final _highlightedAction = GlobalKey();
+  final _participantsRevision = ValueNotifier<int>(0);
+  Future<void>? _watchedParticipantsLoad;
+
+  @override
+  void initState() {
+    super.initState();
+    _preloadParticipantsIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant InputBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.room.id != widget.room.id) {
+      _watchedParticipantsLoad = null;
+      _preloadParticipantsIfNeeded();
+    }
+  }
+
+  @override
+  void dispose() {
+    _participantsRevision.dispose();
+    super.dispose();
+  }
+
+  void _preloadParticipantsIfNeeded() {
+    final target = widget.room;
+    if (InputBar._participantsLoaded.contains(target.id)) return;
+    final joinedCount = target.summary.mJoinedMemberCount ?? 0;
+    if (joinedCount > target.getParticipants(const [Membership.join]).length) {
+      unawaited(_ensureParticipantsLoaded());
+    }
+  }
 
   bool get _avatarRightsPending =>
       room.partial && room.getState(EventTypes.RoomPowerLevels) == null;
@@ -291,26 +330,69 @@ class _InputBarState extends State<InputBar> {
     });
   }
 
+  void _watchParticipantsLoad(String roomId, Future<void> future) {
+    if (identical(_watchedParticipantsLoad, future)) return;
+    _watchedParticipantsLoad = future;
+    unawaited(
+      future.whenComplete(() {
+        if (!mounted || widget.room.id != roomId) return;
+        _participantsRevision.value++;
+      }),
+    );
+  }
+
   Future<void> _ensureParticipantsLoaded() {
-    final roomId = widget.room.id;
+    final target = widget.room;
+    final roomId = target.id;
     final existing = InputBar._participantsLoad[roomId];
     if (existing != null) {
+      if (!InputBar._participantsLoaded.contains(roomId)) {
+        _watchParticipantsLoad(roomId, existing);
+      }
       return existing;
     }
-    final future = widget.room
+    final future = target
         .requestParticipants(
           [...Membership.values]..remove(Membership.leave),
           false, // suppressWarning
           true, // cache: true — кэшировать в БД и в неэнкрипт чатах
         )
-        .then((_) {})
+        .then((_) {
+          InputBar._participantsLoaded.add(roomId);
+        })
         .catchError((Object e, StackTrace st) {
           // Снимаем флаг, чтобы следующий ввод `@` ретрайнул запрос.
           InputBar._participantsLoad.remove(roomId);
+          InputBar._participantsLoaded.remove(roomId);
           Logs().w('requestParticipants failed for $roomId', e, st);
         });
     InputBar._participantsLoad[roomId] = future;
+    _watchParticipantsLoad(roomId, future);
     return future;
+  }
+
+  List<Map<String, String?>> _buildPinnedSuggestions(
+    TextEditingValue text,
+    BuildContext context,
+  ) {
+    final suggestions = getSuggestions(text);
+    // Pin AI accounts first in mention suggestions (Liza first among AI)
+    final matrix = Matrix.of(context);
+    final aiItems = suggestions
+        .where((s) => s['type'] == 'user' && matrix.isAiUser(s['mxid'] ?? ''))
+        .toList();
+    if (aiItems.isNotEmpty) {
+      suggestions.removeWhere(
+        (s) => s['type'] == 'user' && matrix.isAiUser(s['mxid'] ?? ''),
+      );
+      aiItems.sort((a, b) {
+        if (a['mxid'] == MatrixState.lizaMxid) return -1;
+        if (b['mxid'] == MatrixState.lizaMxid) return 1;
+        return 0;
+      });
+      suggestions.insertAll(0, aiItems);
+    }
+    return suggestions;
   }
 
   Future<List<Map<String, String?>>> _getSuggestionsWithAiPinning(
@@ -318,12 +400,18 @@ class _InputBarState extends State<InputBar> {
     BuildContext context,
   ) async {
     final target = room;
-    // Если пользователь начал упоминание (@…), сначала лениво дотягиваем
-    // полный список участников (один раз на чат за сессию). Autocomplete
-    // дождётся future и пересчитает options после загрузки — поэтому
-    // отдельный лоадер-tile в попровере не нужен.
+    // При вводе `@` сразу показываем уже закешированных локально участников
+    // комнаты без блокирующего ожидания сети; полный состав догружается в фоне
+    // и обновляет открытый поповер через `_participantsRevision`. Ждём сеть
+    // только если в локальном кеше вообще нет ни одного другого участника.
     if (_hasUserMatch(text)) {
-      await _ensureParticipantsLoaded();
+      final hasCachedParticipants = target.getParticipants().any(
+        (user) => user.id != target.client.userID,
+      );
+      final loadFuture = _ensureParticipantsLoaded();
+      if (!hasCachedParticipants) {
+        await loadFuture;
+      }
     }
     // «/» в личном чате: дождаться меню собеседника (setMyCommands), если его
     // ещё нет в кэше (загрузка бампает `BotCommandsRegistry.revision`), иначе
@@ -372,24 +460,7 @@ class _InputBarState extends State<InputBar> {
       }
     }
     if (!context.mounted || !identical(room, target)) return const [];
-    final suggestions = getSuggestions(text);
-    // Pin AI accounts first in mention suggestions (Liza first among AI)
-    final matrix = Matrix.of(context);
-    final aiItems = suggestions
-        .where((s) => s['type'] == 'user' && matrix.isAiUser(s['mxid'] ?? ''))
-        .toList();
-    if (aiItems.isNotEmpty) {
-      suggestions.removeWhere(
-        (s) => s['type'] == 'user' && matrix.isAiUser(s['mxid'] ?? ''),
-      );
-      aiItems.sort((a, b) {
-        if (a['mxid'] == MatrixState.lizaMxid) return -1;
-        if (b['mxid'] == MatrixState.lizaMxid) return 1;
-        return 0;
-      });
-      suggestions.insertAll(0, aiItems);
-    }
-    return suggestions;
+    return _buildPinnedSuggestions(text, context);
   }
 
   bool _hasCommandPrefix(TextEditingValue text) {
@@ -963,37 +1034,48 @@ class _InputBarState extends State<InputBar> {
         },
         textCapitalization: TextCapitalization.sentences,
       ),
-      optionsViewBuilder: (c, onSelected, s) {
-        final suggestions = s.toList();
-        final selected = AutocompleteHighlightedOption.of(c);
-        // Ограничиваем высоту попровера ~5 элементами; внутри уже есть скролл
-        // через ListView. Иначе при @ без фильтра список разворачивается на
-        // весь экран.
-        return Align(
-          alignment: Alignment.bottomCenter,
-          child: Material(
-            elevation: theme.appBarTheme.scrolledUnderElevation ?? 4,
-            shadowColor: theme.appBarTheme.shadowColor,
-            borderRadius: BorderRadius.circular(AppConfig.borderRadius),
-            clipBehavior: Clip.hardEdge,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 280),
-              child: ListView.builder(
-                shrinkWrap: true,
-                padding: EdgeInsets.zero,
-                itemCount: suggestions.length,
-                itemBuilder: (context, i) => buildSuggestion(
-                  c,
-                  suggestions[i],
-                  onSelected,
-                  Matrix.of(context).client,
-                  highlighted: i == selected,
+      optionsViewBuilder: (c, onSelected, s) => ValueListenableBuilder<int>(
+        valueListenable: _participantsRevision,
+        builder: (context, _, _) {
+          final currentValue = controller?.value;
+          final suggestions =
+              currentValue != null && _hasUserMatch(currentValue)
+                  ? _buildPinnedSuggestions(currentValue, context)
+                  : s.toList();
+          if (suggestions.isEmpty) return const SizedBox.shrink();
+          final selected = AutocompleteHighlightedOption.of(c).clamp(
+            0,
+            suggestions.length - 1,
+          );
+          // Ограничиваем высоту попровера ~5 элементами; внутри уже есть скролл
+          // через ListView. Иначе при @ без фильтра список разворачивается на
+          // весь экран.
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: Material(
+              elevation: theme.appBarTheme.scrolledUnderElevation ?? 4,
+              shadowColor: theme.appBarTheme.shadowColor,
+              borderRadius: BorderRadius.circular(AppConfig.borderRadius),
+              clipBehavior: Clip.hardEdge,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  itemCount: suggestions.length,
+                  itemBuilder: (context, i) => buildSuggestion(
+                    c,
+                    suggestions[i],
+                    onSelected,
+                    Matrix.of(context).client,
+                    highlighted: i == selected,
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
       displayStringForOption: insertSuggestion,
       optionsViewOpenDirection: OptionsViewOpenDirection.up,
     );

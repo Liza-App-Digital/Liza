@@ -20,12 +20,14 @@ import 'package:liza/utils/e2ee_media_proxy.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/foreground_witness.dart';
 import 'package:liza/utils/idle_timeout_stream.dart';
+import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/mp4_faststart.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/video_prefetch_cache.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/mpv_property.dart';
+import 'package:liza/utils/pending_send_echo.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/video_poster_cache.dart';
 import 'package:liza/widgets/blur_hash.dart';
@@ -453,6 +455,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       key: ObjectKey(_player),
       controller: _attempt.controller ??= VideoController(_player),
       fit: fit,
+      fill: widget.storyMode ? Colors.black : Colors.transparent,
       controls: NoVideoControls,
     );
   }
@@ -500,6 +503,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   // Постер из VideoPosterCache (первый кадр, извлечённый inline-bubble-ом
   // в ленте). Если есть — показываем мгновенно, без серверного thumbnail.
   File? _cachedPoster;
+  MediaDimensions? _posterDimensions;
 
   // Источник переключён на полностью скачанный локальный файл — поток-стриминг
   // больше не используется, дальше всё через filesystem.
@@ -737,15 +741,56 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         }
       },
     );
-    VideoPosterCache.instance.getCached(widget.event).then((file) {
-      if (file != null && mounted) setState(() => _cachedPoster = file);
-    });
+    _loadCachedPoster();
     if (widget.storyMode) {
       widget.mutedNotifier?.addListener(_onMutedChanged);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !_started) _onPlayPressed();
       });
     }
+  }
+
+  void _loadCachedPoster() {
+    final event = widget.event;
+    final eventId = event.eventId;
+    VideoPosterCache.instance.getCached(event).then((file) async {
+      if (file == null || !mounted || widget.event.eventId != eventId) return;
+      MediaDimensions? parsed;
+      try {
+        final bytes = await file.readAsBytes();
+        parsed = parseImageDimensions(bytes);
+      } catch (_) {}
+      if (!mounted || widget.event.eventId != eventId) return;
+      if (parsed != null) rememberVideoDimensions(eventId, parsed);
+      setState(() {
+        _cachedPoster = file;
+        if (parsed != null) _posterDimensions = parsed;
+      });
+    });
+  }
+
+  void _onPosterDimensions(MediaDimensions dims) {
+    rememberVideoDimensions(widget.event.eventId, dims);
+    if (!mounted || dims == _posterDimensions) return;
+    setState(() => _posterDimensions = dims);
+  }
+
+  MediaDimensions? _resolveViewerDimensions(Event event) {
+    final fromContent = extractVideoDimensionsFromContent(event.content);
+    if (fromContent != null) return fromContent;
+
+    final pendingThumb = event.room.pendingSendThumbnails[event.eventId];
+    if (pendingThumb != null) {
+      final pw = pendingThumb.width;
+      final ph = pendingThumb.height;
+      if (pw != null && ph != null && pw > 0 && ph > 0) {
+        return (width: pw, height: ph);
+      }
+      final parsed = parseImageDimensions(pendingThumb.bytes);
+      if (parsed != null) return parsed;
+    }
+
+    return _posterDimensions ?? cachedVideoDimensions(event.eventId);
   }
 
   /// Один реальный batch. Истёкший Future не отменяется платформой, поэтому
@@ -1132,6 +1177,9 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     }
     if (oldWidget.event.eventId != widget.event.eventId ||
         oldWidget.event.attachmentMxcUrl != widget.event.attachmentMxcUrl) {
+      _cachedPoster = null;
+      _posterDimensions = null;
+      _loadCachedPoster();
       _qoe?.finishExit();
       _retire(_attempt);
       if (_retrying != null) {
@@ -2004,38 +2052,53 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
 
   /// Постер видео до запуска: первый кадр из [VideoPosterCache] (если
   /// inline-bubble уже извлёк) → серверный thumbnail → BlurHash.
-  Widget _buildPoster(double width, double height, String blurHash) {
+  ///
+  /// В обычном просмотрщике (`!storyMode`) используем `BoxFit.contain` внутри
+  /// доступной области — так обложка сразу совпадает по масштабу и пропорциям
+  /// с `Video(fit: BoxFit.contain)` и не растягивается / не обрезается в 4:3
+  /// до запуска, даже если у старого видео отсутствуют `info.w/h`. В `storyMode`
+  /// сохраняем `widget.fit` (`BoxFit.cover`) для полноэкранного кадра сторис.
+  Widget _buildPoster({
+    required double availWidth,
+    required double availHeight,
+    required double blurWidth,
+    required double blurHeight,
+    required String blurHash,
+  }) {
+    final posterFit = widget.storyMode ? widget.fit : BoxFit.contain;
+    final blurPlaceholder = Center(
+      child: BlurHash(
+        key: const Key('video-viewer-poster-blurhash'),
+        blurhash: blurHash,
+        width: blurWidth,
+        height: blurHeight,
+        fit: BoxFit.cover,
+      ),
+    );
     final cached = _cachedPoster;
     final Widget child;
     if (cached != null) {
       child = Image.file(
         cached,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        errorBuilder: (_, _, _) => BlurHash(
-          blurhash: blurHash,
-          width: width,
-          height: height,
-          fit: BoxFit.cover,
-        ),
+        key: const Key('video-viewer-poster-file'),
+        width: availWidth,
+        height: availHeight,
+        fit: posterFit,
+        errorBuilder: (_, _, _) => blurPlaceholder,
       );
     } else if (widget.event.hasThumbnail) {
       child = MxcImage(
+        key: const Key('video-viewer-poster-mxc'),
         event: widget.event,
         isThumbnail: true,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        placeholder: (context) => BlurHash(
-          blurhash: blurHash,
-          width: width,
-          height: height,
-          fit: BoxFit.cover,
-        ),
+        width: availWidth,
+        height: availHeight,
+        fit: posterFit,
+        onImageDimensions: _onPosterDimensions,
+        placeholder: (_) => blurPlaceholder,
       );
     } else {
-      child = BlurHash(blurhash: blurHash, width: width, height: height);
+      child = blurPlaceholder;
     }
     return Center(
       child: Hero(tag: widget.event.eventId, child: child),
@@ -2049,101 +2112,137 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           'xyz.amorgan.blurhash',
         ) ??
         fallbackBlurHash;
-    final infoMap = widget.event.content.tryGetMap<String, Object?>('info');
-    final videoWidth = infoMap?.tryGet<int>('w') ?? 400;
-    final videoHeight = infoMap?.tryGet<int>('h') ?? 300;
-    final height = MediaQuery.sizeOf(context).height - 52;
-    final width = videoHeight == 0
-        ? MediaQuery.sizeOf(context).width
-        : videoWidth * (height / videoHeight);
 
-    if (_awaitingUpload) {
-      return _buildAwaitingUploadOverlay(width, height, blurHash);
-    }
-    if (_showErrorFallback) {
-      return _buildErrorOverlay(width, height, blurHash);
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final mediaSize = MediaQuery.sizeOf(context);
+        final availWidth =
+            constraints.hasBoundedWidth && constraints.maxWidth > 0
+            ? constraints.maxWidth
+            : mediaSize.width;
+        final availHeight =
+            constraints.hasBoundedHeight && constraints.maxHeight > 0
+            ? constraints.maxHeight
+            : (mediaSize.height - 52).clamp(1.0, double.infinity);
 
-    if (widget.storyMode) {
-      // Story-ветка: авто-play без контролов карусели, кнопки play и
-      // download-overlay. Только Video + постер до готовности.
-      // Video растягивается на весь бокс кадра (Positioned.fromRect +
-      // ClipRect задают кадр 9:16 в просмотрщике), widget.fit = cover —
-      // заполнение без полей (alignment center внутри media_kit).
-      // Кнопка mute (грамофон) живёт НЕ здесь, а в структурной шапке
-      // story_viewer_view (рядом с крестиком) — так она выравнивается
-      // layout-движком, а не «на глаз» из чужого поддерева (баг ①).
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          Positioned.fill(child: _videoSurface(widget.fit)),
-          if (!_ready) _buildPoster(width, height, blurHash),
-        ],
-      );
-    }
+        final dims = _resolveViewerDimensions(widget.event);
+        final blurBox = widget.storyMode
+            ? (width: availWidth, height: availHeight)
+            : videoViewerBox(
+                w: dims?.width,
+                h: dims?.height,
+                maxWidth: availWidth,
+                maxHeight: availHeight,
+              );
 
-    final showVideo = _started && _ready && !_swappingToLocal && _frameShown;
-    // Video-виджет ВСЕГДА в дереве (даже до _ready). Без этого media_kit
-    // на macOS не получает рабочий Flutter compositor tick → mpv VO не
-    // успевает инициализироваться к моменту selection track → libmpv
-    // выдаёт «No video or audio streams selected» на валидном файле.
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Center(
-          child: SizedBox(
-            width: width,
-            height: height,
-            child: _videoSurface(BoxFit.contain),
-          ),
-        ),
-        if (showVideo) CarouselVideoControls(_player),
-        // Честный индикатор буферизации поверх играющего видео: пауза-за-буфером
-        // ≠ зависание. Пришёл на смену баннеру «Скачать полностью?» (2026-08-31):
-        // на слабом канале показываем, что идёт добор буфера, а НЕ предлагаем
-        // бесполезное скачивание.
-        if (showVideo && _pausedForCache)
-          const Center(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: Colors.black45,
-                shape: BoxShape.circle,
-              ),
-              child: Padding(
-                padding: EdgeInsets.all(16),
-                child: SizedBox(
-                  width: 32,
-                  height: 32,
-                  child: CircularProgressIndicator.adaptive(),
+        if (_awaitingUpload) {
+          return _buildAwaitingUploadOverlay(
+            availWidth: availWidth,
+            availHeight: availHeight,
+            blurWidth: blurBox.width,
+            blurHeight: blurBox.height,
+            blurHash: blurHash,
+          );
+        }
+        if (_showErrorFallback) {
+          return _buildErrorOverlay(
+            availWidth: availWidth,
+            availHeight: availHeight,
+            blurWidth: blurBox.width,
+            blurHeight: blurBox.height,
+            blurHash: blurHash,
+          );
+        }
+
+        if (widget.storyMode) {
+          // Story-ветка: авто-play без контролов карусели, кнопки play и
+          // download-overlay. Только Video + постер до готовности.
+          // Video растягивается на весь бокс кадра (Positioned.fromRect +
+          // ClipRect задают кадр 9:16 в просмотрщике), widget.fit = cover —
+          // заполнение без полей (alignment center внутри media_kit).
+          // Кнопка mute (грамофон) живёт НЕ здесь, а в структурной шапке
+          // story_viewer_view (рядом с крестиком) — так она выравнивается
+          // layout-движком, а не «на глаз» из чужого поддерева (баг ①).
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fill(child: _videoSurface(widget.fit)),
+              if (!_ready)
+                _buildPoster(
+                  availWidth: availWidth,
+                  availHeight: availHeight,
+                  blurWidth: blurBox.width,
+                  blurHeight: blurBox.height,
+                  blurHash: blurHash,
                 ),
-              ),
-            ),
-          ),
-        if (!showVideo) ...[
-          _buildPoster(width, height, blurHash),
-          if (!_started)
-            Center(
-              child: Material(
-                color: Colors.black54,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: _onPlayPressed,
-                  child: const Padding(
-                    padding: EdgeInsets.all(16.0),
-                    child: Icon(
-                      Icons.play_arrow_rounded,
-                      size: 56,
-                      color: Colors.white,
+            ],
+          );
+        }
+
+        final showVideo = _started && _ready && !_swappingToLocal && _frameShown;
+        // Video-виджет ВСЕГДА в дереве (даже до _ready). Без этого media_kit
+        // на macOS не получает рабочий Flutter compositor tick → mpv VO не
+        // успевает инициализироваться к моменту selection track → libmpv
+        // выдаёт «No video or audio streams selected» на валидном файле.
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(child: _videoSurface(widget.fit)),
+            if (showVideo) CarouselVideoControls(_player),
+            // Честный индикатор буферизации поверх играющего видео: пауза-за-буфером
+            // ≠ зависание. Пришёл на смену баннеру «Скачать полностью?» (2026-08-31):
+            // на слабом канале показываем, что идёт добор буфера, а НЕ предлагаем
+            // бесполезное скачивание.
+            if (showVideo && _pausedForCache)
+              const Center(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black45,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.all(16),
+                    child: SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: CircularProgressIndicator.adaptive(),
                     ),
                   ),
                 ),
               ),
-            )
-          else
-            _buildDownloadOverlay(),
-        ],
-      ],
+            if (!showVideo) ...[
+              _buildPoster(
+                availWidth: availWidth,
+                availHeight: availHeight,
+                blurWidth: blurBox.width,
+                blurHeight: blurBox.height,
+                blurHash: blurHash,
+              ),
+              if (!_started)
+                Center(
+                  child: Material(
+                    color: Colors.black54,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: _onPlayPressed,
+                      child: const Padding(
+                        padding: EdgeInsets.all(16.0),
+                        child: Icon(
+                          Icons.play_arrow_rounded,
+                          size: 56,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                _buildDownloadOverlay(),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -2209,16 +2308,24 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   /// Без «Повторить» — `widget.event` здесь снимок локальной копии, повтор на нём
   /// дал бы тот же результат; после заливки пузырь в ленте сменится на
   /// отправленное событие, и его откроют заново.
-  Widget _buildAwaitingUploadOverlay(
-    double width,
-    double height,
-    String blurHash,
-  ) {
+  Widget _buildAwaitingUploadOverlay({
+    required double availWidth,
+    required double availHeight,
+    required double blurWidth,
+    required double blurHeight,
+    required String blurHash,
+  }) {
     return Stack(
       key: const Key('video-awaiting-upload-overlay'),
       fit: StackFit.expand,
       children: [
-        _buildPoster(width, height, blurHash),
+        _buildPoster(
+          availWidth: availWidth,
+          availHeight: availHeight,
+          blurWidth: blurWidth,
+          blurHeight: blurHeight,
+          blurHash: blurHash,
+        ),
         Center(
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
@@ -2257,13 +2364,25 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   }
 
   /// Error overlay: постер + кнопка «Повторить» (без «Скачать» — 2026-08-31).
-  Widget _buildErrorOverlay(double width, double height, String blurHash) {
+  Widget _buildErrorOverlay({
+    required double availWidth,
+    required double availHeight,
+    required double blurWidth,
+    required double blurHeight,
+    required String blurHash,
+  }) {
     final l10n = L10n.of(context);
     return Stack(
       key: const Key('video-error-overlay'),
       fit: StackFit.expand,
       children: [
-        _buildPoster(width, height, blurHash),
+        _buildPoster(
+          availWidth: availWidth,
+          availHeight: availHeight,
+          blurWidth: blurWidth,
+          blurHeight: blurHeight,
+          blurHash: blurHash,
+        ),
         Center(
           // Тёмная подложка (scrim) обязательна: оверлей лежит поверх постера
           // (BoxFit.cover), и белый текст на светлом кадре нечитаем — та же

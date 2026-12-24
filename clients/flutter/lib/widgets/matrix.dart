@@ -86,6 +86,7 @@ import '../utils/stories/frequent_contacts.dart';
 import '../utils/stories/stories_extension.dart';
 import '../utils/background_push.dart';
 import 'local_notifications_extension.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 // import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -525,8 +526,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     final messengerContext =
         LizaApp.router.routerDelegate.navigatorKey.currentContext ?? context;
     LizaApp.router.go('/rooms');
-    ScaffoldMessenger.of(messengerContext).showSnackBar(
-      SnackBar(content: Text(L10n.of(messengerContext).accountAlreadyAdded)),
+    showAppToast(
+      messengerContext,
+      L10n.of(messengerContext).accountAlreadyAdded,
+      tone: AppToastTone.info,
     );
   }
 
@@ -750,10 +753,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         _isExplicitLogout = false;
       }
       if (loggedInWithMultipleClients && state != LoginState.loggedIn) {
-        ScaffoldMessenger.of(
+        showAppToast(
           LizaApp.router.routerDelegate.navigatorKey.currentContext ?? context,
-        ).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).oneClientLoggedOut)),
+          L10n.of(context).oneClientLoggedOut,
+          tone: AppToastTone.info,
         );
 
         if (state != LoginState.loggedIn) {

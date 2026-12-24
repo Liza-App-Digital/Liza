@@ -208,6 +208,12 @@ class FrequentContactsCache {
     _computedAt[accountId] = DateTime.now();
   }
 
+  /// Подсчёт идёт, пока тест не завершит [pending].
+  @visibleForTesting
+  void holdForTest(String accountId, Completer<List<DmActivity>> pending) {
+    _inFlight[accountId] = pending.future;
+  }
+
   void reset() {
     _byAccount.clear();
     _computedAt.clear();

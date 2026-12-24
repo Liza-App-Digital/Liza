@@ -14,6 +14,7 @@ import '../../utils/stories/story_media_picker.dart';
 import '../../utils/stories/story_model.dart';
 import '../../widgets/matrix.dart';
 import 'story_composer_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class StoryComposer extends StatefulWidget {
   const StoryComposer({
@@ -269,8 +270,10 @@ class StoryComposerController extends State<StoryComposer> {
     } catch (e, s) {
       Logs().w('Story publish failed', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).storyPublishFailed)),
+        showAppToast(
+          context,
+          L10n.of(context).storyPublishFailed,
+          tone: AppToastTone.error,
         );
       }
     } finally {

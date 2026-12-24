@@ -22,6 +22,7 @@ import 'package:liza/utils/voice_recording_codec.dart';
 import 'package:liza/utils/voice_recording_guard.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'events/audio_player.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class RecordingViewModel extends StatefulWidget {
   final Widget Function(BuildContext, RecordingViewModelState) builder;
@@ -378,8 +379,10 @@ class RecordingViewModelState extends State<RecordingViewModel>
         'error_kind': 'no_file',
         ..._recordFields,
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).voiceRecordingFailed)),
+      showAppToast(
+        context,
+        L10n.of(context).voiceRecordingFailed,
+        tone: AppToastTone.error,
       );
       cancel();
       return;
@@ -420,8 +423,10 @@ class RecordingViewModelState extends State<RecordingViewModel>
           'timer_ms': '${timer.inMilliseconds}',
         },
       );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).voiceRecordingBroken)),
+      showAppToast(
+        context,
+        L10n.of(context).voiceRecordingBroken,
+        tone: AppToastTone.error,
       );
       cancel();
       return;
@@ -434,8 +439,10 @@ class RecordingViewModelState extends State<RecordingViewModel>
         recorded < minDuration &&
         (info == null || info.duration < minDuration)) {
       _journey?.finish('discarded_short', measured);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).voiceRecordingTooShort)),
+      showAppToast(
+        context,
+        L10n.of(context).voiceRecordingTooShort,
+        tone: AppToastTone.info,
       );
       if (kIsWeb) revokeObjectUrl(path);
       cancel();

@@ -217,10 +217,10 @@ class ApnsTestCase(testutils.TestCase):
                 "event_id": "$qTOWWTEL48yPm3uT-gdNhFcoHxfKbZuqRVnnWWSkGBs",
                 "aps": {
                     "alert": {
-                        "loc-key": "MSG_FROM_USER_IN_ROOM_WITH_CONTENT",
+                        "title": "Mission Control",
+                        "loc-key": "MSG_FROM_USER_WITH_CONTENT",
                         "loc-args": [
                             "Major Tom",
-                            "Mission Control",
                             "I'm floating in a most peculiar way.",
                         ],
                     },
@@ -335,10 +335,10 @@ class ApnsTestCase(testutils.TestCase):
                 "event_id": "$qTOWWTEL48yPm3uT-gdNhFcoHxfKbZuqRVnnWWSkGBs",
                 "aps": {
                     "alert": {
-                        "loc-key": "MSG_FROM_USER_IN_ROOM_WITH_CONTENT",
+                        "title": "Mission Control",
+                        "loc-key": "MSG_FROM_USER_WITH_CONTENT",
                         "loc-args": [
                             "Major Tom",
-                            "Mission Control",
                             "I'm floating in a most peculiar way.",
                         ],
                     },
@@ -450,10 +450,10 @@ class ApnsTestCase(testutils.TestCase):
                 "event_id": "$qTOWWTEL48yPm3uT-gdNhFcoHxfKbZuqRVnnWWSkGBs",
                 "aps": {
                     "alert": {
-                        "loc-key": "MSG_FROM_USER_IN_ROOM_WITH_CONTENT",
+                        "title": "Mission Control",
+                        "loc-key": "MSG_FROM_USER_WITH_CONTENT",
                         "loc-args": [
                             "Major Tom",
-                            "Mission Control",
                             "I'm floating in a most peculiar way.",
                         ],
                     },

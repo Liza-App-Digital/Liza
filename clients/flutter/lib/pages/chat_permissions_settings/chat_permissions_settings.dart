@@ -11,6 +11,7 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/permission_slider_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class ChatPermissionsSettings extends StatefulWidget {
   const ChatPermissionsSettings({super.key});
@@ -31,9 +32,11 @@ class ChatPermissionsSettingsController extends State<ChatPermissionsSettings> {
   }) async {
     final room = Matrix.of(context).client.getRoomById(roomId!)!;
     if (!room.canSendEvent(EventTypes.RoomPowerLevels)) {
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(L10n.of(context).noPermission)));
+        L10n.of(context).noPermission,
+        tone: AppToastTone.error,
+      );
       return;
     }
     final maxLevel = permissionThresholdMaxLevel(
@@ -53,9 +56,11 @@ class ChatPermissionsSettingsController extends State<ChatPermissionsSettings> {
     // Сервер пропустил бы users_default = 99 от админа (99 <= своего PL) —
     // граница роли только здесь, поэтому значение выше потолка не шлём.
     if (newLevel > maxLevel) {
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(L10n.of(context).noPermission)));
+        L10n.of(context).noPermission,
+        tone: AppToastTone.error,
+      );
       return;
     }
     final content = Map<String, dynamic>.from(

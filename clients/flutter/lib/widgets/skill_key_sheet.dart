@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Форма ввода ключа внешнего MCP, открытая кнопкой карточки.
 ///
@@ -68,15 +69,17 @@ class _SkillKeySheetState extends State<_SkillKeySheet> {
         'api_key': key,
       });
       if (!mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
+      final messenger = AppToastMessenger.of(context);
       final sent = L10n.of(context).skillKeySent;
       Navigator.of(context).pop();
-      messenger.showSnackBar(SnackBar(content: Text(sent)));
+      messenger.show(sent, tone: AppToastTone.success);
     } catch (_) {
       if (!mounted) return;
       setState(() => _saving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).skillKeyFailed)),
+      showAppToast(
+        context,
+        L10n.of(context).skillKeyFailed,
+        tone: AppToastTone.error,
       );
     }
   }

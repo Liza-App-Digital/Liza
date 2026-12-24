@@ -14,6 +14,7 @@ import 'package:liza/utils/bot_interactive_markup.dart';
 import 'package:liza/utils/bot_interactive_picker.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/widgets/interactive_reply_keyboard.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Клавиатура живёт у композера, а не у исторического пузыря сообщения.
 class InteractiveBotComposer extends StatefulWidget {
@@ -281,8 +282,10 @@ class _InteractiveBotComposerState extends State<InteractiveBotComposer> {
           );
           if (!current()) return;
           if (result.status == BotContactStatus.unavailable) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(L10n.of(context).botContactUnavailable)),
+            showAppToast(
+              context,
+              L10n.of(context).botContactUnavailable,
+              tone: AppToastTone.error,
             );
           }
           content = result.content;
@@ -384,8 +387,10 @@ class _InteractiveBotComposerState extends State<InteractiveBotComposer> {
       }
     } catch (_) {
       if (current()) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).botInteractiveFailed)),
+        showAppToast(
+          context,
+          L10n.of(context).botInteractiveFailed,
+          tone: AppToastTone.error,
         );
       }
     } finally {

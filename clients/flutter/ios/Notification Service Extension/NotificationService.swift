@@ -19,6 +19,10 @@ class NotificationService: UNNotificationServiceExtension {
     var readBannerSweep: (String?, UserDefaults?, @escaping (Int) -> Void) -> Void = {
         ReadBannerSweep.run(clientName: $0, defaults: $1, completion: $2)
     }
+    /// Для host-тестов: macOS не меняет title по интенту, проверяем сам интент.
+    var renderIntent: (UNNotificationContent, INSendMessageIntent) throws -> UNNotificationContent = {
+        try $0.updating(from: $1)
+    }
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         let journal = diagnosticJournal
@@ -108,8 +112,9 @@ class NotificationService: UNNotificationServiceExtension {
                 comment: "Default notification body"
             )
 
-            // Determine if this is a group chat (has room_name → group, otherwise DM)
-            let isGroupChat = roomName != nil && !roomName!.isEmpty
+            // Determine if this is a group chat (has room_name → group, otherwise DM).
+            // Чат назван именем автора → вид личного, иначе имя стояло бы дважды.
+            let isGroupChat = roomName != nil && !roomName!.isEmpty && roomName != senderName
 
             // Build title and body
             if let sender = senderName {
@@ -196,8 +201,7 @@ class NotificationService: UNNotificationServiceExtension {
                         content: bestAttemptContent,
                         senderName: senderName,
                         senderId: senderId,
-                        roomName: roomName,
-                        isGroupChat: isGroupChat,
+                        groupRoom: isGroupChat ? (id: roomId, name: roomName!) : nil,
                         avatarUrl: attachmentUrl
                     )
                     contentHandler(finalContent)
@@ -274,17 +278,22 @@ class NotificationService: UNNotificationServiceExtension {
 
     /// Wraps the notification content with INSendMessageIntent so the avatar
     /// appears on the LEFT side (like Liza), not just as a right-side attachment.
+    ///
+    /// ⚠️ iOS рисует заголовок такого уведомления из `INPerson.displayName`
+    /// отправителя, а не из `content.title`. Поэтому в группе «отправитель» —
+    /// сам чат (имя и id комнаты) с фото автора; автор назван в body (LABA-3272).
+    /// id комнаты, а не автора: иначе iOS запомнит человека под именем чата.
     @available(iOSApplicationExtension 15.0, macOSApplicationExtension 12.0, *)
     private func applyCommunicationNotification(
         content: UNMutableNotificationContent,
         senderName: String?,
         senderId: String?,
-        roomName: String?,
-        isGroupChat: Bool,
+        groupRoom: (id: String, name: String)?,
         avatarUrl: URL?
     ) -> UNNotificationContent {
+        let personId = groupRoom?.id ?? senderId
         let senderHandle = INPersonHandle(
-            value: senderId ?? "unknown",
+            value: personId ?? "unknown",
             type: .unknown
         )
 
@@ -297,26 +306,22 @@ class NotificationService: UNNotificationServiceExtension {
         let sender = INPerson(
             personHandle: senderHandle,
             nameComponents: nil,
-            displayName: senderName ?? "Unknown",
+            displayName: groupRoom?.name ?? senderName ?? "Unknown",
             image: avatarImage,
             contactIdentifier: nil,
-            customIdentifier: senderId
+            customIdentifier: personId
         )
 
         let intent = INSendMessageIntent(
             recipients: nil,
             outgoingMessageType: .outgoingMessageText,
             content: content.body,
-            speakableGroupName: isGroupChat ? INSpeakableString(spokenPhrase: roomName ?? "") : nil,
+            speakableGroupName: nil,
             conversationIdentifier: content.threadIdentifier,
             serviceName: nil,
             sender: sender,
             attachments: nil
         )
-
-        // Note: we don't set a group avatar here because the push payload only
-        // contains the sender's avatar, not the room avatar. Setting the sender's
-        // avatar as the group image would be misleading.
 
         let interaction = INInteraction(intent: intent, response: nil)
         interaction.direction = .incoming
@@ -327,7 +332,7 @@ class NotificationService: UNNotificationServiceExtension {
         }
 
         do {
-            let updatedContent = try content.updating(from: intent)
+            let updatedContent = try renderIntent(content, intent)
             // content.updating(from:) returns a new UNNotificationContent that may
             // discard the custom sound we set earlier. Re-apply sound and
             // interruptionLevel on the mutable copy so the notification plays audio.

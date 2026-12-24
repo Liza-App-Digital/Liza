@@ -23,6 +23,7 @@ import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../../utils/matrix_sdk_extensions/event_extension.dart';
 import '../../../utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Событие — воспроизводимое аудио (голосовое ИЛИ обычный аудиофайл).
 ///
@@ -803,9 +804,11 @@ class AudioAutoPlayService {
   void _showError(Object error) {
     final context = LizaApp.router.routerDelegate.navigatorKey.currentContext;
     if (context == null || !context.mounted) return;
-    ScaffoldMessenger.of(
+    showAppToast(
       context,
-    ).showSnackBar(SnackBar(content: Text(error.toLocalizedString(context))));
+      error.toLocalizedString(context),
+      tone: AppToastTone.error,
+    );
   }
 
   void dispose() {

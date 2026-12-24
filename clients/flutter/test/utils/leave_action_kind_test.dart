@@ -53,6 +53,20 @@ void main() {
       );
     });
 
+    test('основной чат ассистента Лизы: пункта выхода нет вовсе', () {
+      expect(
+        leaveActionKind(
+          membership: Membership.join,
+          companyKind: CompanyMembershipKind.none,
+          isMainRootSpace: false,
+          isChannel: false,
+          isSpace: false,
+          isLizaAssistant: true,
+        ),
+        LeaveActionKind.hidden,
+      );
+    });
+
     // AC:RL-delete-company-via-support/3
     test('админ своей компании: заявка в поддержку вместо пустоты', () {
       // LABA-2533: компания = инстанс, удаляет её поддержка. Оба детектора

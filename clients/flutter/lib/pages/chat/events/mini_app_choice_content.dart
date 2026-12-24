@@ -16,6 +16,7 @@ import 'package:liza/utils/composer_prefill.dart';
 import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/widgets/skill_key_sheet.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Перекодировать выбранное изображение в PNG (даунскейл до 512px) движком
 /// Flutter. `dart:ui` декодирует всё, что умеет ОС (на macOS/iOS — avif/heic
@@ -356,10 +357,10 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         } catch (e) {
           Logs().e('[MiniAppChoice] open_chat failed: $e');
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(L10n.of(context).miniAppOpenBotChatFailed),
-              ),
+            showAppToast(
+              context,
+              L10n.of(context).miniAppOpenBotChatFailed,
+              tone: AppToastTone.error,
             );
           }
         } finally {
@@ -419,11 +420,17 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         );
         final room = widget.event.room.client.getRoomById(roomId);
         if (room != null) {
-          await room.client.setRoomStateWithKey(roomId, 'com.liza.skill.task', '', {
-            'task_id': button.taskId!,
-            'room_id': roomId,
-          });
-          if (await waitForMemberJoin(widget.event.room.client, roomId, MatrixState.lizaMxid)) {
+          await room.client.setRoomStateWithKey(
+            roomId,
+            'com.liza.skill.task',
+            '',
+            {'task_id': button.taskId!, 'room_id': roomId},
+          );
+          if (await waitForMemberJoin(
+            widget.event.room.client,
+            roomId,
+            MatrixState.lizaMxid,
+          )) {
             await room.sendTextEvent(title);
           }
         }
@@ -471,8 +478,9 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
           // Привязали app к боту → обновляем реестр, чтобы «Открыть»/«Миниапп»
           // у бота появились сразу, а не по TTL (эндпоинт не пушит события).
           if (button.buttonId.startsWith('myapps.attach.pick.')) {
-            BotMiniAppRegistry.instance
-                .scheduleRefresh(widget.event.room.client);
+            BotMiniAppRegistry.instance.scheduleRefresh(
+              widget.event.room.client,
+            );
           }
         } catch (e) {
           Logs().e('[MiniAppChoice] callback send failed: $e');
@@ -486,16 +494,25 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
   static String _imageMime(String name) {
     final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
     const map = {
-      'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'jfif': 'image/jpeg',
-      'png': 'image/png', 'apng': 'image/apng', 'gif': 'image/gif',
-      'webp': 'image/webp', 'heic': 'image/heic', 'heif': 'image/heif',
-      'avif': 'image/avif', 'bmp': 'image/bmp', 'tif': 'image/tiff',
-      'tiff': 'image/tiff', 'ico': 'image/x-icon', 'svg': 'image/svg+xml',
+      'jpg': 'image/jpeg',
+      'jpeg': 'image/jpeg',
+      'jfif': 'image/jpeg',
+      'png': 'image/png',
+      'apng': 'image/apng',
+      'gif': 'image/gif',
+      'webp': 'image/webp',
+      'heic': 'image/heic',
+      'heif': 'image/heif',
+      'avif': 'image/avif',
+      'bmp': 'image/bmp',
+      'tif': 'image/tiff',
+      'tiff': 'image/tiff',
+      'ico': 'image/x-icon',
+      'svg': 'image/svg+xml',
       'jxl': 'image/jxl',
     };
     return map[ext] ?? 'application/octet-stream';
   }
-
 
   /// Выбор картинки с диска (файловый пикер) и отправка как m.image в комнату.
   /// FileType.custom+whitelist — на macOS FileType.image (file_picker 10.x)
@@ -510,8 +527,22 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: const [
-          'jpg', 'jpeg', 'jfif', 'png', 'apng', 'gif', 'webp',
-          'heic', 'heif', 'avif', 'bmp', 'tif', 'tiff', 'ico', 'svg', 'jxl',
+          'jpg',
+          'jpeg',
+          'jfif',
+          'png',
+          'apng',
+          'gif',
+          'webp',
+          'heic',
+          'heif',
+          'avif',
+          'bmp',
+          'tif',
+          'tiff',
+          'ico',
+          'svg',
+          'jxl',
         ],
         withData: true,
       );
@@ -533,7 +564,11 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         mime = _imageMime(name);
       }
       final client = widget.event.room.client;
-      final uri = await client.uploadContent(bytes, filename: name, contentType: mime);
+      final uri = await client.uploadContent(
+        bytes,
+        filename: name,
+        contentType: mime,
+      );
       await widget.event.room.sendEvent({
         'msgtype': 'm.image',
         'body': name,
@@ -543,8 +578,10 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
     } catch (e) {
       Logs().e('[MiniAppChoice] avatar upload failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).miniAppUploadImageFailed)),
+        showAppToast(
+          context,
+          L10n.of(context).miniAppUploadImageFailed,
+          tone: AppToastTone.error,
         );
       }
     } finally {
@@ -580,11 +617,7 @@ class _MiniAppChoiceContentState extends State<MiniAppChoiceContent> {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: Text(
           widget.event.body,
-          style: TextStyle(
-            color: widget.textColor,
-            fontSize: 14,
-            height: 1.35,
-          ),
+          style: TextStyle(color: widget.textColor, fontSize: 14, height: 1.35),
         ),
       );
     }
@@ -830,8 +863,8 @@ class _MiniAppChoiceButtonState extends State<_MiniAppChoiceButton> {
       final boost = _pressed
           ? (isDark ? 0.12 : 0.09)
           : _hovered
-              ? (isDark ? 0.06 : 0.05)
-              : 0.0;
+          ? (isDark ? 0.06 : 0.05)
+          : 0.0;
       fillColor = cs.onSurface.withValues(alpha: base + boost);
       // Первая (основная) кнопка — текст primary, как «Open» в Liza.
       contentColor = widget.accent ? cs.primary : cs.onSurface;

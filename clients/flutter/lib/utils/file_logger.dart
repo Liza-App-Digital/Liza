@@ -12,6 +12,8 @@ import 'package:share_plus/share_plus.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/monitoring.dart';
+import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 /// Persistent file logger that captures all [Logs] output events
 /// and writes them to a rotating log file on disk.
@@ -181,8 +183,9 @@ class FileLogger {
     await SharePlus.instance.share(
       ShareParams(
         files: files,
-        sharePositionOrigin:
-            box == null ? null : box.localToGlobal(Offset.zero) & box.size,
+        sharePositionOrigin: box == null
+            ? null
+            : box.localToGlobal(Offset.zero) & box.size,
       ),
     );
   }
@@ -255,11 +258,11 @@ class FileLogger {
   /// в буфер ложится именно текст — его можно вставить в чат поддержки.
   Future<void> copyLogsToClipboard(BuildContext context) async {
     // Захватываем до await — нельзя трогать context через async gap.
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     final full = await readLogsText();
     if (full.trim().isEmpty) {
-      messenger.showSnackBar(SnackBar(content: Text(l10n.logsEmpty)));
+      messenger.show(l10n.logsEmpty, tone: AppToastTone.info);
       return;
     }
     var text = full;
@@ -276,10 +279,11 @@ class FileLogger {
       truncated = true;
     }
     await Clipboard.setData(ClipboardData(text: text));
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(truncated ? l10n.logsCopiedTruncated : l10n.logsCopied),
-      ),
+    messenger.show(
+      truncated ? l10n.logsCopiedTruncated : l10n.logsCopied,
+      tone: AppToastTone.success,
+      duration: copyToastDuration,
+      pillKey: const ValueKey('copy_toast_pill'),
     );
   }
 

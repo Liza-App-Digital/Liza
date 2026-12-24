@@ -12,6 +12,7 @@ import 'package:liza/utils/push_probe_api.dart';
 import 'package:liza/utils/test_push_probe.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/update_gate.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Р8: строки «причина → одна кнопка» и тестовый пуш. Живёт в полной панели
 /// здоровья уведомлений (экран настроек уведомлений).
@@ -94,10 +95,10 @@ class _NotificationCheckupSectionState
     } catch (e, s) {
       Logs().w('[Push] checkup action failed', e, s);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(L10n.of(context).notificationHealthActionFailed),
-          ),
+        showAppToast(
+          context,
+          L10n.of(context).notificationHealthActionFailed,
+          tone: AppToastTone.error,
         );
       }
     } finally {

@@ -7,6 +7,7 @@ import 'package:liza/pages/chat/news_poll_results_page.dart';
 import 'package:liza/utils/news_poll.dart';
 import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Карточка опроса Liza News (`msgtype: com.liza.news.poll`).
 ///
@@ -86,11 +87,11 @@ class _NewsPollContentState extends State<NewsPollContent> {
   // Тап по закрытому опросу раньше молча игнорировался (onTap: null), и казалось,
   // что выбор «не выбирается» (разбор 2026-09-25) — теперь объясняем.
   void _onTapClosed() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(content: Text(L10n.of(context).newsPollClosedTap)),
-      );
+    showAppToast(
+      context,
+      L10n.of(context).newsPollClosedTap,
+      tone: AppToastTone.info,
+    );
   }
 
   void _onTapAnswer(NewsPollData poll, NewsPollVoteState state, String id) {

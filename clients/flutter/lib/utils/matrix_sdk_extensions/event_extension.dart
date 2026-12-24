@@ -17,6 +17,7 @@ import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/media_download_journey.dart';
 import 'package:liza/utils/size_string.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 import 'matrix_file_extension.dart';
@@ -931,24 +932,33 @@ extension LocalizedBody on Event {
 
   void saveFile(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final l10n = L10n.of(context);
     final attempt = _downloadAttempt('save');
     final file = await _getFileFor(context, attempt);
     if (file == null) return;
     attempt.complete(
-      await file.saveWith(messenger, l10n, onStage: attempt.stage),
+      await file.saveWith(
+        messenger,
+        l10n,
+        onStage: attempt.stage,
+        overlay: overlay,
+      ),
     );
   }
 
   void shareFile(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final l10n = L10n.of(context);
     final origin = sharePositionOrigin(context);
     final attempt = _downloadAttempt('share');
     final file = await _getFileFor(context, attempt);
     if (file == null) return;
     attempt.stage('dialog');
-    attempt.complete(await file.shareWith(messenger, l10n, origin));
+    attempt.complete(
+      await file.shareWith(messenger, l10n, origin, overlay: overlay),
+    );
   }
 
   /// Стабильный уникальный сегмент пути под вложение в temp-каталоге.
@@ -972,7 +982,7 @@ extension LocalizedBody on Event {
       saveFile(context);
       return;
     }
-    final messenger = ScaffoldMessenger.of(context);
+    final toast = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     final attempt = _downloadAttempt('open');
     final file = await _getFileFor(context, attempt);
@@ -982,9 +992,8 @@ extension LocalizedBody on Event {
         file,
         _attachmentTmpKey,
         onStage: attempt.stage,
-        onError: () => messenger.showSnackBar(
-          SnackBar(content: Text(l10n.couldNotOpenFile)),
-        ),
+        onError: () =>
+            toast.show(l10n.couldNotOpenFile, tone: AppToastTone.error),
       ),
     );
   }

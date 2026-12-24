@@ -57,6 +57,7 @@ import 'package:liza/utils/owner_leave.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/utils/leave_room.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 enum PopupMenuAction {
   settings,
@@ -558,8 +559,10 @@ class ChatListController extends State<ChatList>
     }
 
     if (room.membership == Membership.ban) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).youHaveBeenBannedFromThisChat)),
+      showAppToast(
+        context,
+        L10n.of(context).youHaveBeenBannedFromThisChat,
+        tone: AppToastTone.error,
       );
       return;
     }
@@ -794,9 +797,11 @@ class ChatListController extends State<ChatList>
         if (!current()) return;
         Logs().w('Room search has crashed', e, s);
         if (mounted) {
-          ScaffoldMessenger.of(
+          showAppToast(
             context,
-          ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+            e.toLocalizedString(context),
+            tone: AppToastTone.error,
+          );
         }
       }
     } else {
@@ -899,9 +904,11 @@ class ChatListController extends State<ChatList>
         return;
       }
       if (mounted) {
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
     }
     if (!current()) return;
@@ -1320,6 +1327,7 @@ class ChatListController extends State<ChatList>
         .toList();
 
     final leaveKind = leaveActionKindFor(context, room);
+    final isLizaAssistant = isLizaAssistantRoom(room, MatrixState.lizaMxid);
 
     // Снимок на момент открытия: не помечаем прочитанным то, что пришло позже.
     final readAction = ChatReadAction(room);
@@ -1370,27 +1378,28 @@ class ChatListController extends State<ChatList>
             ),
           ),
         if (room.membership == Membership.join) ...[
-          PopupMenuItem(
-            value: ChatContextAction.mute,
-            child: Row(
-              mainAxisSize: .min,
-              children: [
-                Icon(
-                  room.pushRuleState == PushRuleState.notify
-                      ? Icons.notifications_off_outlined
-                      : Icons.notifications_off,
-                ),
-                const SizedBox(width: 12),
-                Flexible(
-                  child: Text(
+          if (!isLizaAssistant || room.pushRuleState != PushRuleState.notify)
+            PopupMenuItem(
+              value: ChatContextAction.mute,
+              child: Row(
+                mainAxisSize: .min,
+                children: [
+                  Icon(
                     room.pushRuleState == PushRuleState.notify
-                        ? L10n.of(context).muteChat
-                        : L10n.of(context).unmuteChat,
+                        ? Icons.notifications_off_outlined
+                        : Icons.notifications_off,
                   ),
-                ),
-              ],
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Text(
+                      room.pushRuleState == PushRuleState.notify
+                          ? L10n.of(context).muteChat
+                          : L10n.of(context).unmuteChat,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
           PopupMenuItem(
             value: ChatContextAction.markUnread,
             child: readAction.label(L10n.of(context)),
@@ -1448,7 +1457,7 @@ class ChatListController extends State<ChatList>
                 ],
               ),
             ),
-          if (spacesWithPowerLevels.isNotEmpty)
+          if (!isLizaAssistant && spacesWithPowerLevels.isNotEmpty)
             PopupMenuItem(
               value: ChatContextAction.addToSpace,
               child: Row(
@@ -1461,7 +1470,12 @@ class ChatListController extends State<ChatList>
               ),
             ),
         ],
-        if (shouldShowBlockAction(isDirectChat: room.isDirectChat))
+        if (shouldShowBlockAction(
+          isDirectChat: room.isDirectChat,
+          isLizaDirectChat:
+              isLizaAssistant ||
+              room.directChatMatrixID == MatrixState.lizaMxid,
+        ))
           PopupMenuItem(
             value: ChatContextAction.block,
             child: Row(
@@ -1841,4 +1855,7 @@ enum ChatContextAction {
   block,
 }
 
-bool shouldShowBlockAction({required bool isDirectChat}) => isDirectChat;
+bool shouldShowBlockAction({
+  required bool isDirectChat,
+  bool isLizaDirectChat = false,
+}) => isDirectChat && !isLizaDirectChat;

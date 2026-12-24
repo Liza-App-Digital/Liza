@@ -29,6 +29,7 @@ import 'package:liza/utils/transcription_service.dart';
 import '../../../utils/matrix_sdk_extensions/event_extension.dart';
 import '../../../widgets/liza_app.dart';
 import '../../../widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class AudioPlayerWidget extends StatefulWidget {
   final Color color;
@@ -329,9 +330,11 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
           _downloadProgress = null;
         });
         if (!suspended) {
-          ScaffoldMessenger.of(
+          showAppToast(
             context,
-          ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+            e.toLocalizedString(context),
+            tone: AppToastTone.error,
+          );
         }
       }
       if (matrix.voiceMessageEventId.value == widget.event.eventId) {
@@ -379,9 +382,11 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
           status = AudioPlayerStatus.notDownloaded;
           _downloadProgress = null;
         });
-        ScaffoldMessenger.of(
+        showAppToast(
           context,
-        ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
       }
       return;
     }
@@ -548,9 +553,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
       if (mounted && widget.event.eventId == event.eventId) {
         setState(() => _isTranscribing = false);
         final message = transcriptionErrorText(L10n.of(context), e);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
+        showAppToast(context, message, tone: AppToastTone.error);
       }
     }
   }

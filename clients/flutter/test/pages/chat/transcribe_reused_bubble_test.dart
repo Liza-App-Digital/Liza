@@ -23,6 +23,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/audio_player.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/transcription_service.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../../utils/test_client.dart';
@@ -135,6 +136,7 @@ void main() {
       gate.completeError(busy);
       await drain(tester);
 
+      expect(find.byType(AppToastPill), findsNothing);
       expect(find.byType(SnackBar), findsNothing);
       expect(find.byIcon(Icons.text_fields_outlined), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
@@ -152,7 +154,7 @@ void main() {
     gate.completeError(busy);
     await drain(tester);
 
-    expect(find.byType(SnackBar), findsOneWidget);
+    expect(find.byType(AppToastPill), findsOneWidget);
     expect(find.text('Ошибка сервера. Попробуйте позже.'), findsOneWidget);
     expect(find.byIcon(Icons.text_fields_outlined), findsOneWidget);
     await tester.pumpWidget(const SizedBox());

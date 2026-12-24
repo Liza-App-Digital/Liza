@@ -20,6 +20,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/mxc_image.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 import '../../../widgets/blur_hash.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Имя кастомного поля альбома в `content` события `m.image`.
 const String galleryContentKey = 'com.liza.gallery';
@@ -328,7 +329,7 @@ Future<void> showAlbumUnsentMenu(
   GallerySendSummary album,
 ) async {
   final l10n = L10n.of(context);
-  final messenger = ScaffoldMessenger.of(context);
+  final messenger = AppToastMessenger.of(context);
   final count = album.failed.length;
   if (count == 0) return;
   final action = await showModalActionPopup<_AlbumUnsentAction>(
@@ -354,8 +355,9 @@ Future<void> showAlbumUnsentMenu(
     case _AlbumUnsentAction.resend:
       final missing = album.failed.where((e) => e.isUnresendableMissingMedia);
       if (missing.length == count) {
-        messenger.showSnackBar(
-          SnackBar(content: Text(l10n.fileNoLongerAvailableToResend)),
+        messenger.show(
+          l10n.fileNoLongerAvailableToResend,
+          tone: AppToastTone.error,
         );
         return;
       }

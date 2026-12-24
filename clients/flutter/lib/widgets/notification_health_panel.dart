@@ -9,6 +9,7 @@ import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/notification_checkup_section.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Один наблюдатель для панели настроек и предупреждения над чатами.
 /// Чтение не зависит от build; несколько поверхностей разделяют single-flight.
@@ -107,10 +108,10 @@ class _NotificationHealthPanelState extends State<NotificationHealthPanel> {
   Future<void> _openSettings() async {
     final opened = await _health.openSettings();
     if (!opened && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(L10n.of(context).notificationHealthSettingsFailed),
-        ),
+      showAppToast(
+        context,
+        L10n.of(context).notificationHealthSettingsFailed,
+        tone: AppToastTone.error,
       );
     }
   }

@@ -124,8 +124,8 @@ void main() {
       await tester.pumpWidget(app(EventVideoPlayer(video)));
       await settle(tester);
 
-      expect(find.byIcon(Icons.play_arrow_outlined), findsOneWidget);
-      expect(find.byIcon(Icons.file_download_outlined), findsNothing);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.file_download_rounded), findsNothing);
 
       await tester.tap(find.byType(EventVideoPlayer));
       await settle(tester);

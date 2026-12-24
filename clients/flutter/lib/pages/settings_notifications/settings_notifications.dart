@@ -18,6 +18,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../../widgets/matrix.dart';
 import 'settings_notifications_view.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class SettingsNotifications extends StatefulWidget {
   const SettingsNotifications({super.key});
@@ -83,9 +84,11 @@ class SettingsNotificationsController extends State<SettingsNotifications> {
     } catch (e, s) {
       Logs().w('Unable to toggle push rule', e, s);
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
     } finally {
       if (mounted) {
         setState(() {
@@ -120,9 +123,11 @@ class SettingsNotificationsController extends State<SettingsNotifications> {
     } catch (e, s) {
       Logs().w('Unable to reset push rules', e, s);
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
     } finally {
       if (mounted) {
         setState(() {
@@ -204,9 +209,11 @@ class SettingsNotificationsController extends State<SettingsNotifications> {
         } catch (e, s) {
           Logs().w('Unable to delete push rule', e, s);
           if (!mounted) return;
-          ScaffoldMessenger.of(
+          showAppToast(
             context,
-          ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+            e.toLocalizedString(context),
+            tone: AppToastTone.error,
+          );
         } finally {
           if (mounted) {
             setState(() {
@@ -258,14 +265,18 @@ class SettingsNotificationsController extends State<SettingsNotifications> {
       );
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).testNotificationSent)),
+      showAppToast(
+        context,
+        L10n.of(context).testNotificationSent,
+        tone: AppToastTone.success,
       );
     } catch (e) {
       Logs().w('Test push failed', e);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).testNotificationError('$e'))),
+      showAppToast(
+        context,
+        L10n.of(context).testNotificationError('$e'),
+        tone: AppToastTone.error,
       );
     } finally {
       if (mounted) setState(() => isSendingTestPush = false);

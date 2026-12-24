@@ -11,6 +11,7 @@ import '../../widgets/layouts/max_width_body.dart';
 import '../../widgets/matrix.dart';
 import '../../widgets/user_identifier.dart';
 import 'blocked_members.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class BlockedMembersView extends StatelessWidget {
   final BlockedMembersController controller;
@@ -42,9 +43,11 @@ class BlockedMembersView extends StatelessWidget {
     );
     if (result.error != null) return;
     if (!context.mounted) return;
-    ScaffoldMessenger.of(
+    showAppToast(
       context,
-    ).showSnackBar(SnackBar(content: Text(L10n.of(context).memberRestored)));
+      L10n.of(context).memberRestored,
+      tone: AppToastTone.success,
+    );
   }
 
   @override

@@ -8,6 +8,7 @@ import 'package:liza/pages/chat/mini_app_registry.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 enum _CatalogState { loading, data, empty, error }
 
@@ -81,10 +82,10 @@ class _MiniAppCatalogPageState extends State<MiniAppCatalogPage> {
   void _openApp(CatalogApp app) {
     final room = _anchorRoom();
     if (room == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(L10n.of(context).miniAppCatalogOpenChatToLaunch),
-        ),
+      showAppToast(
+        context,
+        L10n.of(context).miniAppCatalogOpenChatToLaunch,
+        tone: AppToastTone.info,
       );
       return;
     }
@@ -253,10 +254,10 @@ class _MiniAppCatalogPageState extends State<MiniAppCatalogPage> {
   void _openDeveloperPortal() {
     final room = _anchorRoom();
     if (room == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(L10n.of(context).miniAppCatalogOpenChatToCabinet),
-        ),
+      showAppToast(
+        context,
+        L10n.of(context).miniAppCatalogOpenChatToCabinet,
+        tone: AppToastTone.info,
       );
       return;
     }

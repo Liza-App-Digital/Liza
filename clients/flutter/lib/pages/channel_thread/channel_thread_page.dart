@@ -15,6 +15,7 @@ import 'package:liza/utils/room_status_extension.dart';
 import 'package:liza/utils/secure_screen.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Потолок итераций подгрузки истории обсуждения.
 ///
@@ -325,7 +326,7 @@ class _ChannelThreadPageState extends State<ChannelThreadPage> {
     setState(() => _sending = true);
     final failedText = L10n.of(context).channelDiscussionOpenFailed;
     final slowText = L10n.of(context).channelDiscussionOpenSlow;
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     try {
       final joinResult = await channel.ensureDiscussionMembershipResult();
       final discussion = joinResult.room;
@@ -333,14 +334,11 @@ class _ChannelThreadPageState extends State<ChannelThreadPage> {
         if (mounted) {
           // «join принят, комната не приехала в sync» — не «нет доступа»:
           // предлагаем повторить, а не сообщаем о запрете.
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text(
-                joinResult.outcome == DiscussionJoinOutcome.timedOut
-                    ? slowText
-                    : failedText,
-              ),
-            ),
+          messenger.show(
+            joinResult.outcome == DiscussionJoinOutcome.timedOut
+                ? slowText
+                : failedText,
+            tone: AppToastTone.error,
           );
         }
         return;
@@ -351,7 +349,7 @@ class _ChannelThreadPageState extends State<ChannelThreadPage> {
       if (!mounted) return;
       final mirrorId = _mirrorId;
       if (mirrorId == null) {
-        messenger.showSnackBar(SnackBar(content: Text(failedText)));
+        messenger.show(failedText, tone: AppToastTone.error);
         return;
       }
       // Адресат ответа: обычный комментарий → зеркало; ответ на комментарий →
@@ -366,7 +364,7 @@ class _ChannelThreadPageState extends State<ChannelThreadPage> {
           await discussion.getEventById(mirrorId);
       if (!mounted) return;
       if (anchor == null) {
-        messenger.showSnackBar(SnackBar(content: Text(failedText)));
+        messenger.show(failedText, tone: AppToastTone.error);
         return;
       }
       await discussion.sendTextEvent(text, inReplyTo: anchor);
@@ -375,7 +373,7 @@ class _ChannelThreadPageState extends State<ChannelThreadPage> {
       setState(() => _replyTo = null);
     } catch (e, s) {
       Logs().w('Тред: отправка комментария не удалась', e, s);
-      if (mounted) messenger.showSnackBar(SnackBar(content: Text(failedText)));
+      if (mounted) messenger.show(failedText, tone: AppToastTone.error);
     } finally {
       if (mounted) setState(() => _sending = false);
     }

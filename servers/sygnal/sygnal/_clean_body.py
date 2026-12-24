@@ -68,6 +68,14 @@ def is_media_msgtype(content: Dict[str, Any]) -> bool:
     return content.get("msgtype") in _MEDIA_MSGTYPES
 
 
+def is_room_message(event_type: Optional[str]) -> bool:
+    """Сообщение чата — в т.ч. стикер и опрос, у которых свой тип события.
+
+    Не сообщения: приглашения и звонки — у них собственный текст.
+    """
+    return bool(event_type) and not event_type.startswith(("m.room.member", "m.call."))
+
+
 def is_story(content: Any) -> bool:
     """Событие — публикация сторис (LABA-1970)? Маркер — объект com.liza.story."""
     return isinstance(content, dict) and isinstance(

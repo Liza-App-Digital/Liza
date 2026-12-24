@@ -14,6 +14,7 @@ import 'package:liza/pages/chat/external_link_web_view.dart'
 import 'package:liza/pages/settings_email/sbp_methods.dart';
 import 'package:liza/utils/phone_number.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Одна позиция заказа в карточке инвойса бота.
 class BotInvoiceItem {
@@ -247,8 +248,11 @@ class _BotInvoiceContentState extends State<BotInvoiceContent> {
 
   void _snack(String text) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(text), duration: const Duration(seconds: 3)),
+    showAppToast(
+      context,
+      text,
+      tone: AppToastTone.error,
+      duration: const Duration(seconds: 3),
     );
   }
 
@@ -310,8 +314,10 @@ class _BotInvoiceContentState extends State<BotInvoiceContent> {
                 onPressed: () {
                   final v = completePhoneOrNull(controller.text);
                   if (v == null) {
-                    ScaffoldMessenger.of(sheetContext).showSnackBar(
-                      SnackBar(content: Text(l10n.botInvoicePhoneInvalid)),
+                    showAppToast(
+                      sheetContext,
+                      l10n.botInvoicePhoneInvalid,
+                      tone: AppToastTone.error,
                     );
                     return;
                   }

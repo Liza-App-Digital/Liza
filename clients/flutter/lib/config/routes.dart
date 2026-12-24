@@ -67,6 +67,7 @@ import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/log_view.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/share_scaffold_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 abstract class AppRoutes {
   /// Канонический адрес витрины MCP-подключений.
@@ -1061,9 +1062,11 @@ void _showChannelLinkError(String Function(L10n l10n) message) {
     final navContext =
         LizaApp.router.routerDelegate.navigatorKey.currentContext;
     if (navContext == null) return;
-    ScaffoldMessenger.of(
+    showAppToast(
       navContext,
-    ).showSnackBar(SnackBar(content: Text(message(L10n.of(navContext)))));
+      message(L10n.of(navContext)),
+      tone: AppToastTone.error,
+    );
   });
 }
 

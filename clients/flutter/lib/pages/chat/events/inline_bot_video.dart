@@ -76,6 +76,8 @@ class InlineBotVideo extends StatefulWidget {
   final bool muted;
   final String label;
   final Widget? timeOverlay;
+  final double? width;
+  final double? height;
   final InlineVideoSession Function()? sessionFactory;
   const InlineBotVideo({
     required this.event,
@@ -85,6 +87,8 @@ class InlineBotVideo extends StatefulWidget {
     this.loop = false,
     this.round = false,
     this.muted = true,
+    this.width,
+    this.height,
     this.timeOverlay,
     this.sessionFactory,
     super.key,
@@ -241,8 +245,8 @@ class _InlineBotVideoState extends State<InlineBotVideo>
   Widget build(BuildContext context) {
     final media = SizedBox(
       key: _visibilityKey,
-      width: widget.round ? 240 : 280,
-      height: widget.round ? 240 : 280,
+      width: widget.round ? 240 : (widget.width ?? 280),
+      height: widget.round ? 240 : (widget.height ?? 280),
       child: Stack(
         fit: StackFit.expand,
         children: [

@@ -14,6 +14,7 @@ import '../../widgets/matrix.dart';
 import 'chat_members_view.dart';
 import 'company_member_entry.dart';
 import 'member_role_filter.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class ChatMembersPage extends StatefulWidget {
   final String roomId;
@@ -276,7 +277,7 @@ class ChatMembersController extends State<ChatMembersPage> {
     );
     if (confirmed != OkCancelResult.ok) return;
 
-    final messenger = ScaffoldMessenger.of(context);
+    final messenger = AppToastMessenger.of(context);
     final successLabel = reactivating
         ? l10n.accessAccountReactivated
         : l10n.accessAccountDeactivated;
@@ -287,7 +288,7 @@ class ChatMembersController extends State<ChatMembersPage> {
     );
     if (result.error != null || !mounted) return;
 
-    messenger.showSnackBar(SnackBar(content: Text(successLabel)));
+    messenger.show(successLabel, tone: AppToastTone.success);
     await _loadDossier(userId);
   }
 

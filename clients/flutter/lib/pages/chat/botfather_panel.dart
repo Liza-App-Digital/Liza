@@ -13,6 +13,7 @@ import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/widgets/avatar.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Панель BotFather: по кнопке
 /// «☰ Меню» в композере открывается оверлей со списком ботов и mini App
@@ -219,8 +220,10 @@ class _BotFatherPanelState extends State<BotFatherPanel> {
     } catch (e) {
       Logs().e('[BotFatherPanel] open bot failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(L10n.of(context).miniAppOpenBotChatFailed)),
+        showAppToast(
+          context,
+          L10n.of(context).miniAppOpenBotChatFailed,
+          tone: AppToastTone.error,
         );
       }
     }

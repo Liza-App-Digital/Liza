@@ -563,6 +563,7 @@ void main() {
         bool sawNewest = false,
         int stayMs = 5000,
         void Function()? before,
+        void Function()? during,
       }) {
         fakeAsync((fa) {
           Journey.clock = () => 1000000 + fa.elapsed.inMilliseconds;
@@ -570,6 +571,7 @@ void main() {
           final v = JourneyUnreadDot.enter(room);
           if (gate != null) v.sawBottom(gate);
           if (latched) v.sawNewest();
+          during?.call();
           fa.elapse(Duration(milliseconds: stayMs));
           v.leave(sawNewest: sawNewest);
           int count() =>
@@ -604,6 +606,30 @@ void main() {
           expect(blocked(latched: true).single.containsKey('gate'), isFalse);
         },
       );
+
+      // AC:RL-etalon-unread-dot/32
+      test('∀ gate: своя квитанция дошла до последнего → погасла, а не '
+          'read_blocked', () {
+        for (final gate in ['positioning', 'thread', 'banner', 'lifecycle']) {
+          sink.finishes.clear();
+          JourneyUnreadDot.resetForTest();
+          _ownReceipt(room, r'$m0');
+          final e = blocked(
+            gate: gate,
+            during: () => _ownReceipt(room, room.lastEvent!.eventId),
+          ).single;
+          expect(e['outcome'], 'read_cleared', reason: gate);
+          expect(e['receipt'], 'last');
+          expect(e.containsKey('gate'), isFalse);
+
+          sink.finishes.clear();
+          JourneyUnreadDot.resetForTest();
+          _ownReceipt(room, r'$m0');
+          final older = blocked(gate: gate).single;
+          expect(older['outcome'], 'read_blocked', reason: gate);
+          expect(older['receipt'], 'older');
+        }
+      });
 
       test('видел новейшие на выходе → обычная проверка', () {
         expect(blocked(sawNewest: true).single['outcome'], 'read_stuck');

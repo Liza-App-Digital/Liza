@@ -27,7 +27,9 @@ from synapse.api.errors import HttpResponseException
 from synapse.events import EventBase
 from synapse.federation.persistence import TransactionActions
 from synapse.federation.units import Edu, Transaction, serialize_and_filter_pdus
-from synapse.handlers.liza_history_access import get_protected_history_rooms
+from synapse.handlers.liza_history_access import (
+    filter_outbound_pdus_for_history_rooms,
+)
 from synapse.logging.opentracing import (
     extract_text_map,
     set_tag,
@@ -100,13 +102,11 @@ class TransactionManager:
             return
 
         if pdus:
-            protected_rooms = await get_protected_history_rooms(
-                self._store, {pdu.room_id for pdu in pdus}
+            pdus = await filter_outbound_pdus_for_history_rooms(
+                self._store, destination, pdus
             )
-            if protected_rooms:
-                pdus = [pdu for pdu in pdus if pdu.room_id not in protected_rooms]
-                if not pdus and not edus:
-                    return
+            if not pdus and not edus:
+                return
 
         # Make a transaction-sending opentracing span. This span follows on from
         # all the edus in that transaction. This needs to be done since there is

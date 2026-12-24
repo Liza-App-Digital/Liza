@@ -37,6 +37,7 @@ from sygnal._clean_body import (
     clean_message_body,
     has_voice_marker,
     is_media_msgtype,
+    is_room_message,
     is_story,
     media_caption,
 )
@@ -201,6 +202,8 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
     SEND_TIMEOUT = 5.0
 
     MAX_FIELD_LENGTH = 1024
+    # apnstruncate не режет alert.title: длинное имя чата съело бы весь payload.
+    MAX_TITLE_LENGTH = 128
     MAX_JSON_BODY_SIZE = 4096
 
     UNDERSTOOD_CONFIG_FIELDS = {
@@ -943,13 +946,18 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
 
         loc_key = None
         loc_args = None
+        # Группа: первая строка — чат, ниже «Имя: текст» (LABA-3272). Его видно
+        # там, где баннер рисует система: на Маке и на iPhone при сбое NSE.
+        # Чат, названный именем автора, — без заголовка: имя уже в тексте.
+        title = None
+        room_display = n.room_name or n.room_alias
+        if (
+            room_display
+            and room_display != from_display
+            and is_room_message(n.type)
+        ):
+            title = room_display[0 : self.MAX_TITLE_LENGTH]
         if n.type == "m.room.message" or n.type == "m.room.encrypted":
-            room_display = None
-            if n.room_name:
-                room_display = n.room_name[0 : self.MAX_FIELD_LENGTH]
-            elif n.room_alias:
-                room_display = n.room_alias[0 : self.MAX_FIELD_LENGTH]
-
             content_display = None
             action_display = None
             is_image = False
@@ -980,32 +988,18 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
                 if n.content["msgtype"] == "m.image":
                     is_image = True
 
-            if room_display:
-                if is_image:
-                    loc_key = "IMAGE_FROM_USER_IN_ROOM"
-                    loc_args = [from_display, content_display, room_display]
-                elif content_display:
-                    loc_key = "MSG_FROM_USER_IN_ROOM_WITH_CONTENT"
-                    loc_args = [from_display, room_display, content_display]
-                elif action_display:
-                    loc_key = "ACTION_FROM_USER_IN_ROOM"
-                    loc_args = [room_display, from_display, action_display]
-                else:
-                    loc_key = "MSG_FROM_USER_IN_ROOM"
-                    loc_args = [from_display, room_display]
+            if is_image:
+                loc_key = "IMAGE_FROM_USER"
+                loc_args = [from_display, content_display]
+            elif content_display:
+                loc_key = "MSG_FROM_USER_WITH_CONTENT"
+                loc_args = [from_display, content_display]
+            elif action_display:
+                loc_key = "ACTION_FROM_USER"
+                loc_args = [from_display, action_display]
             else:
-                if is_image:
-                    loc_key = "IMAGE_FROM_USER"
-                    loc_args = [from_display, content_display]
-                elif content_display:
-                    loc_key = "MSG_FROM_USER_WITH_CONTENT"
-                    loc_args = [from_display, content_display]
-                elif action_display:
-                    loc_key = "ACTION_FROM_USER"
-                    loc_args = [from_display, action_display]
-                else:
-                    loc_key = "MSG_FROM_USER"
-                    loc_args = [from_display]
+                loc_key = "MSG_FROM_USER"
+                loc_args = [from_display]
 
         elif n.type == "m.call.invite":
             is_video_call = False
@@ -1071,6 +1065,9 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
 
         if loc_args:
             payload["aps"].setdefault("alert", {})["loc-args"] = loc_args
+
+        if title:
+            payload["aps"].setdefault("alert", {})["title"] = title
 
         if badge is not None:
             payload["aps"]["badge"] = badge

@@ -66,6 +66,7 @@ from synapse.federation.units import Edu, Transaction, serialize_and_filter_pdus
 from synapse.handlers.liza_history_access import (
     HISTORY_ROOM_ADMISSION_LOCK,
     assert_federation_allowed_for_history_room,
+    is_federation_pdu_allowed_for_history_room,
     is_protected_history_room,
 )
 from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
@@ -97,6 +98,7 @@ from synapse.util.async_helpers import Linearizer, concurrently_execute, gather_
 from synapse.util.caches.response_cache import ResponseCache
 from synapse.util.duration import Duration
 from synapse.util.stringutils import parse_server_name
+from synapse.visibility import filter_events_for_server
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -280,6 +282,23 @@ class FederationServer(FederationBase):
                 event = await self.store.get_event(
                     event_id, allow_none=False, allow_rejected=False
                 )
+                if await is_protected_history_room(self.store, room_id):
+                    visible = await filter_events_for_server(
+                        self._storage_controllers,
+                        origin_host,
+                        self.server_name,
+                        [event],
+                        redact=False,
+                        filter_out_erased_senders=True,
+                        filter_out_remote_partial_state_events=True,
+                    )
+                    if not visible:
+                        raise SynapseError(
+                            404,
+                            "Unable to find event from %s in direction %s"
+                            % (timestamp, direction),
+                            errcode=Codes.NOT_FOUND,
+                        )
 
                 return 200, {
                     "event_id": event_id,
@@ -724,7 +743,13 @@ class FederationServer(FederationBase):
             update=False,
         )
         pdu = await self.handler.on_make_join_request(origin, room_id, user_id)
-        await assert_federation_allowed_for_history_room(self.store, room_id)
+        await assert_federation_allowed_for_history_room(
+            self.store,
+            room_id,
+            target_server=origin_host,
+            target_user_id=user_id,
+            require_admitted=True,
+        )
         return {"event": pdu.get_templated_pdu_json(), "room_version": room_version}
 
     async def on_invite_request(
@@ -1039,7 +1064,13 @@ class FederationServer(FederationBase):
         async with self._worker_lock_handler.acquire_read_write_lock(
             HISTORY_ROOM_ADMISSION_LOCK, room_id, write=False
         ):
-            await assert_federation_allowed_for_history_room(self.store, room_id)
+            await assert_federation_allowed_for_history_room(
+                self.store,
+                room_id,
+                target_server=origin_host,
+                target_user_id=event.state_key,
+                require_admitted=True,
+            )
 
             try:
                 return await self._federation_event_handler.on_send_membership_event(
@@ -1336,7 +1367,9 @@ class FederationServer(FederationBase):
                             )
                         ):
                             # Событие могло попасть в очередь до включения защиты.
-                            if not await is_protected_history_room(self.store, room_id):
+                            if await is_federation_pdu_allowed_for_history_room(
+                                self.store, room_id, origin, event
+                            ):
                                 await self._federation_event_handler.on_receive_pdu(
                                     origin, event
                                 )
@@ -1424,7 +1457,12 @@ class FederationServer(FederationBase):
         Raises:
             AuthError if the server does not match the ACL
         """
-        await assert_federation_allowed_for_history_room(self.store, room_id)
+        await assert_federation_allowed_for_history_room(
+            self.store,
+            room_id,
+            target_server=server_name,
+            require_admitted=True,
+        )
 
         server_acl_evaluator = (
             await self._storage_controllers.state.get_server_acl_for_room(room_id)

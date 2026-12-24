@@ -6,6 +6,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_membership.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
+import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/support_chat.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -28,6 +29,7 @@ LeaveActionKind leaveActionKindFor(BuildContext context, Room room) =>
       isChannel: room.isChannel,
       isSpace: room.isSpace,
       isAdmin: room.ownPowerLevel.level >= adminPowerLevel,
+      isLizaAssistant: isLizaAssistantRoom(room, MatrixState.lizaMxid),
     );
 
 /// «Удалить компанию через поддержку» (LABA-2533): подтверждение → DM с

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/demo_auth/demo_auth_service.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Максимальная длина текста обращения — зеркало `MAX_TEXT_LENGTH` в auth-proxy.
 const _kSupportMaxTextLength = 4000;
@@ -61,8 +62,9 @@ class _SupportDialog extends StatefulWidget {
 
 class _SupportDialogState extends State<_SupportDialog> {
   late final DemoAuthService _service = widget.service ?? DemoAuthService();
-  late final TextEditingController _email =
-      TextEditingController(text: widget.initialEmail ?? '');
+  late final TextEditingController _email = TextEditingController(
+    text: widget.initialEmail ?? '',
+  );
   final TextEditingController _text = TextEditingController();
 
   bool _sending = false;
@@ -95,8 +97,10 @@ class _SupportDialogState extends State<_SupportDialog> {
       );
       if (!mounted) return;
       Navigator.of(context).pop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).supportContactSent)),
+      showAppToast(
+        context,
+        L10n.of(context).supportContactSent,
+        tone: AppToastTone.success,
       );
     } on DemoAuthException catch (err) {
       if (!mounted) return;

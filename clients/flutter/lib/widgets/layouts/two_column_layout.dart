@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/pages/chat_list/compact_chat_list_column.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/layouts/mini_app_host_scope.dart';
 
 class TwoColumnLayout extends StatelessWidget {
@@ -38,7 +39,11 @@ class TwoColumnLayout extends StatelessWidget {
               child: mainView,
             ),
             Container(width: 1.0, color: theme.dividerColor),
-            Expanded(child: ClipRRect(child: sideView)),
+            Expanded(
+              child: ClipRRect(
+                child: AppToastAnchor.contentPane(child: sideView),
+              ),
+            ),
           ],
         ),
       ),

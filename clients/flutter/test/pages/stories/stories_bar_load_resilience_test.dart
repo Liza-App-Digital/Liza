@@ -342,6 +342,48 @@ void main() {
   );
 
   testWidgets(
+    'AC:RL-stories-bar-load-resilience/23 — подсчёт собеседников завис: лента '
+    'обновляется, упавшая комната перечитывается, поздний результат применяется',
+    (tester) async {
+      late Room alice;
+      late Room bob;
+      final stuck = Completer<List<DmActivity>>();
+      await pumpBar(
+        tester,
+        seed: () async {
+          FrequentContactsCache.instance.holdForTest(client.userID!, stuck);
+          alice = stories('alice');
+          await publish(alice);
+          (alice as _FlakyRoom).broken = true;
+          bob = stories('bob');
+        },
+      );
+      expect(_author(alice.id), findsNothing);
+      (alice as _FlakyRoom).broken = false;
+      await tester.runAsync(() => publish(bob));
+      sync(alice);
+      for (var i = 0; i < 6; i++) {
+        await reload(tester, bob);
+      }
+      expect(_author(bob.id), findsOneWidget);
+      expect(_author(alice.id), findsOneWidget);
+      const late = ValueKey('frequentContact:@carol:example.invalid');
+      expect(find.byKey(late), findsNothing);
+      stuck.complete([
+        DmActivity(
+          userId: '@carol:example.invalid',
+          roomId: '!dm-carol:example.invalid',
+          messageCount: 5,
+          lastMessageTs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      ]);
+      await settle(tester);
+      expect(find.byKey(late), findsOneWidget);
+      await teardown(tester);
+    },
+  );
+
+  testWidgets(
     'AC:RL-stories-bar-load-resilience/12 — после limited sync история не '
     'пришла: автор остаётся в ленте, причина записана',
     (tester) async {

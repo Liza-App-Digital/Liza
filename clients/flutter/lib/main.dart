@@ -25,6 +25,7 @@ import 'package:liza/utils/http_stack.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/notification_background_handler.dart';
+import 'package:liza/utils/orphan_keyboard_guard.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/app_restart.dart';
 import 'package:liza/utils/browser_context_menu.dart';
@@ -35,6 +36,7 @@ import 'utils/app_exit/app_exit_boot.dart';
 import 'utils/app_exit/app_exit_tracker.dart';
 import 'utils/background_push.dart';
 import 'utils/startup_gate.dart';
+import 'utils/web_drop_guard.dart';
 import 'widgets/liza_app.dart';
 
 ReceivePort? mainIsolateReceivePort;
@@ -97,6 +99,8 @@ void main([List<String> args = const []]) async {
           disable: BrowserContextMenu.disableContextMenu,
         ),
       );
+
+      await _optional('web drop', installWebDropGuard);
 
       // Initialize file logger early to capture all startup logs
       await _optional('FileLogger', FileLogger.instance.init);
@@ -376,6 +380,7 @@ Future<void> startGui(List<Client> clients, SharedPreferences store) async {
     MiniAppWindows.instance.start();
   }
 
+  OrphanKeyboardGuard.install();
   runApp(LizaApp(clients: clients, pincode: pin, store: store));
 }
 

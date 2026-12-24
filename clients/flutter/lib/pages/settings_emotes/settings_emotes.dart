@@ -13,6 +13,7 @@ import 'package:liza/utils/file_selector.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../../widgets/matrix.dart';
 import 'import_archive_dialog.dart';
@@ -262,8 +263,10 @@ class EmotesSettingsController extends State<EmotesSettings> {
     final keyName = name.toLowerCase().replaceAll(' ', '_');
 
     if (packKeys?.contains(name) ?? false) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L10n.of(context).stickerPackNameAlreadyExists)),
+      showAppToast(
+        context,
+        L10n.of(context).stickerPackNameAlreadyExists,
+        tone: AppToastTone.error,
       );
       return;
     }

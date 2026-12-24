@@ -16,6 +16,7 @@ import 'package:liza/utils/file_download_helper.dart';
 import 'package:liza/utils/media_download_journey.dart';
 import 'package:liza/utils/object_url.dart';
 import 'package:liza/utils/size_string.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Достоверный mime-тип скачанного вложения.
 ///
@@ -212,12 +213,14 @@ extension MatrixFileExtension on MatrixFile {
     ScaffoldMessenger.of(context),
     L10n.of(context),
     onStage: onStage,
+    overlay: Overlay.maybeOf(context, rootOverlay: true),
   );
 
   Future<FileActionResult> saveWith(
     ScaffoldMessengerState scaffoldMessenger,
     L10n l10n, {
     void Function(String stage)? onStage,
+    OverlayState? overlay,
   }) async {
     // Одиночное скачивание — всегда системный диалог «Сохранить как»
     // (directory: null). Пакетное скачивание (LABA-2202) отдельно вызывает
@@ -229,8 +232,11 @@ extension MatrixFileExtension on MatrixFile {
       // Результат `save` часто никто не ждёт: без catch исключение ушло бы в
       // zone, и пользователь не увидел бы ничего (заявка №51).
       Logs().e('Failed to save file', e, s);
-      scaffoldMessenger.showSnackBar(
-        SnackBar(content: Text(l10n.fileSaveFailed)),
+      showAppToastFromHost(
+        overlay: overlay,
+        fallbackMessenger: scaffoldMessenger,
+        message: l10n.fileSaveFailed,
+        tone: AppToastTone.error,
       );
       return FileActionResult.failed('write', e);
     }
@@ -241,8 +247,11 @@ extension MatrixFileExtension on MatrixFile {
           : const FileActionResult.canceled();
     }
 
-    scaffoldMessenger.showSnackBar(
-      SnackBar(content: Text(savedFileMessage(l10n, downloadPath))),
+    showAppToastFromHost(
+      overlay: overlay,
+      fallbackMessenger: scaffoldMessenger,
+      message: savedFileMessage(l10n, downloadPath),
+      tone: AppToastTone.success,
     );
     return const FileActionResult.ok();
   }
@@ -258,13 +267,15 @@ extension MatrixFileExtension on MatrixFile {
     ScaffoldMessenger.of(context),
     L10n.of(context),
     sharePositionOrigin(context),
+    overlay: Overlay.maybeOf(context, rootOverlay: true),
   );
 
   Future<FileActionResult> shareWith(
     ScaffoldMessengerState scaffoldMessenger,
     L10n l10n,
-    Rect? origin,
-  ) async {
+    Rect? origin, {
+    OverlayState? overlay,
+  }) async {
     // `XFile.fromData` на IO игнорирует `name`, и получатель видит случайное
     // имя — задаём его через fileNameOverrides.
     final fileName = safeSaveFileName(this);
@@ -282,8 +293,11 @@ extension MatrixFileExtension on MatrixFile {
           : const FileActionResult.canceled();
     } catch (e, s) {
       Logs().e('Failed to share file', e, s);
-      scaffoldMessenger.showSnackBar(
-        SnackBar(content: Text(l10n.oopsSomethingWentWrong)),
+      showAppToastFromHost(
+        overlay: overlay,
+        fallbackMessenger: scaffoldMessenger,
+        message: l10n.oopsSomethingWentWrong,
+        tone: AppToastTone.error,
       );
       return FileActionResult.failed('handoff', e);
     }

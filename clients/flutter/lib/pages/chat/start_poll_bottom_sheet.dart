@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 class StartPollBottomSheet extends StatefulWidget {
   final Room room;
@@ -58,9 +59,11 @@ class _StartPollBottomSheetState extends State<StartPollBottomSheet> {
     } catch (e, s) {
       Logs().w('Unable to create poll', e, s);
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toLocalizedString(context))));
+        e.toLocalizedString(context),
+        tone: AppToastTone.error,
+      );
     }
   }
 

@@ -5,6 +5,7 @@ import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/settings_integrations/settings_integrations.dart';
 import 'package:liza/utils/mcp_connections.dart';
+import 'package:liza/widgets/copy_toast.dart';
 
 /// Витрина MCP-подключений: «Подключенные» + «Каталог расширений».
 class SettingsIntegrationsView extends StatelessWidget {
@@ -418,9 +419,7 @@ class _ExampleRow extends StatelessWidget {
         onTap: () async {
           await Clipboard.setData(ClipboardData(text: text));
           if (!context.mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(l10n.settingsMcpExampleCopied)),
-          );
+          showCopyToast(context, l10n.settingsMcpExampleCopied);
         },
         child: Container(
           width: double.infinity,

@@ -3,7 +3,7 @@
 from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Final
 
-from synapse.api.constants import Membership
+from synapse.api.constants import EventTypes, Membership
 from synapse.api.errors import AuthError
 from synapse.handlers.liza_history_import_content import IMPORT_FIELD
 from synapse.storage.database import make_in_list_sql_clause
@@ -18,6 +18,49 @@ if TYPE_CHECKING:
 
 HISTORY_ROOM_ADMISSION_LOCK: Final = "liza_history_room_admission"
 HISTORY_IMPORT_AUTHOR_FIELD: Final = "ru.liza.history_import.author"
+ASSISTANT_USER_ID: Final = "@liza:bots.liza.ru"
+ASSISTANT_SERVER_NAME: Final = "bots.liza.ru"
+
+
+def is_assistant_user(user_id: str | None) -> bool:
+    return user_id == ASSISTANT_USER_ID
+
+
+def is_assistant_server(server_name: str | None) -> bool:
+    return server_name == ASSISTANT_SERVER_NAME
+
+
+async def get_assistant_admitted_rooms(
+    store: "DataStore", room_ids: Collection[str]
+) -> set[str]:
+    """Возвращает защищённые комнаты, где ассистент сейчас приглашён или состоит."""
+    if not room_ids:
+        return set()
+    admitted: set[str] = set()
+    for batch in batch_iter(room_ids, 500):
+        clause, args = make_in_list_sql_clause(
+            store.database_engine, "room_id", batch
+        )
+        rows = await store.db_pool.execute(
+            "get_assistant_admitted_rooms",
+            f"""
+            SELECT DISTINCT room_id
+            FROM current_state_events
+            WHERE type = ? AND state_key = ? AND membership IN (?, ?)
+              AND {clause}
+            """,
+            EventTypes.Member,
+            ASSISTANT_USER_ID,
+            Membership.JOIN,
+            Membership.INVITE,
+            *args,
+        )
+        admitted.update(room_id for (room_id,) in rows)
+    return admitted
+
+
+async def is_assistant_admitted_to_room(store: "DataStore", room_id: str) -> bool:
+    return bool(await get_assistant_admitted_rooms(store, (room_id,)))
 
 
 async def is_protected_history_room(store: "DataStore", room_id: str) -> bool:
@@ -34,10 +77,79 @@ async def is_protected_history_room(store: "DataStore", room_id: str) -> bool:
 
 
 async def assert_federation_allowed_for_history_room(
-    store: "DataStore", room_id: str
+    store: "DataStore",
+    room_id: str,
+    *,
+    target_server: str | None = None,
+    target_user_id: str | None = None,
+    require_admitted: bool = True,
 ) -> None:
-    if await is_protected_history_room(store, room_id):
-        raise AuthError(403, "Federation is disabled in this room")
+    if not await is_protected_history_room(store, room_id):
+        return
+    if target_user_id is not None:
+        if is_assistant_user(target_user_id) and (
+            target_server is None or is_assistant_server(target_server)
+        ):
+            if not require_admitted or await is_assistant_admitted_to_room(
+                store, room_id
+            ):
+                return
+    elif target_server is not None and is_assistant_server(target_server):
+        if not require_admitted or await is_assistant_admitted_to_room(store, room_id):
+            return
+    raise AuthError(403, "Federation is disabled in this room")
+
+
+async def is_federation_pdu_allowed_for_history_room(
+    store: "DataStore",
+    room_id: str,
+    origin: str,
+    event: "EventBase",
+) -> bool:
+    if not await is_protected_history_room(store, room_id):
+        return True
+    if not (is_assistant_server(origin) and is_assistant_user(event.sender)):
+        return False
+    if (
+        event.type == EventTypes.Member
+        and event.state_key != ASSISTANT_USER_ID
+        and event.content.get("membership") in (Membership.JOIN, Membership.INVITE)
+    ):
+        return False
+    return await is_assistant_admitted_to_room(store, room_id)
+
+
+async def filter_outbound_pdus_for_history_rooms(
+    store: "DataStore",
+    destination: str,
+    pdus: list["EventBase"],
+) -> list["EventBase"]:
+    if not pdus:
+        return pdus
+    protected_rooms = await get_protected_history_rooms(
+        store, {pdu.room_id for pdu in pdus}
+    )
+    if not protected_rooms:
+        return pdus
+    if not is_assistant_server(destination):
+        return [pdu for pdu in pdus if pdu.room_id not in protected_rooms]
+
+    admitted_rooms = await get_assistant_admitted_rooms(store, protected_rooms)
+    protected_pdus = [pdu for pdu in pdus if pdu.room_id in protected_rooms]
+    imported_ids = await get_imported_event_ids(store, protected_pdus)
+
+    def _allow(pdu: "EventBase") -> bool:
+        if pdu.room_id not in protected_rooms:
+            return True
+        if pdu.event_id in imported_ids or IMPORT_FIELD in pdu.content:
+            return False
+        if pdu.room_id in admitted_rooms:
+            return True
+        # Пропускаем собственное событие членства ассистента (например, исключение
+        # или выход), чтобы сервер ботов получил актуальный статус участия.
+        return pdu.type == EventTypes.Member and pdu.state_key == ASSISTANT_USER_ID
+
+    return [pdu for pdu in pdus if _allow(pdu)]
 
 
 async def get_protected_history_rooms(

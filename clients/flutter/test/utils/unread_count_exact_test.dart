@@ -1,10 +1,12 @@
 // ledger:RL-chat-list-unread-count-exact
 // guard.render:real-widget
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -19,6 +21,28 @@ import 'package:liza/utils/unseen_messages.dart';
 import 'media_qoe_test_support.dart';
 import 'test_client.dart';
 
+/// Отдаёт [nextSync] на `/sync`, когда откроют [gate]: запрос уже ушёл, а
+/// приложение ещё подключает подписки — как при запуске.
+class _GatedSyncApi extends FakeMatrixApi {
+  Map<String, dynamic>? nextSync;
+  Completer<void>? asked;
+  Completer<void>? gate;
+
+  @override
+  FutureOr<http.Response> mockIntercept(http.Request request) async {
+    if (request.url.path.endsWith('/filter') && request.method == 'POST') {
+      return http.Response('{"filter_id":"count-filter"}', 200);
+    }
+    final next = nextSync;
+    if (request.url.path.endsWith('/sync') && next != null) {
+      if (asked?.isCompleted == false) asked!.complete();
+      await gate?.future;
+      return http.Response(jsonEncode(next), 200);
+    }
+    return super.mockIntercept(request);
+  }
+}
+
 /// Пилюля в списке чатов показывает настоящее число непрочитанных: 1…99
 /// цифрой, больше — «99+», «N+» ниже 99 нет, всё прочитано — пусто
 /// (владелец 21.12, LABA-3258). Все проверки — на настоящем `UnreadBubble`.
@@ -26,6 +50,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Client client;
   late Room room;
+  late _GatedSyncApi api;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -33,7 +58,8 @@ void main() {
     UnseenOrderCache.reset();
     UnreadCountFetch.reset();
     UnreadCountFetch.inForeground = () => true;
-    client = await prepareTestClient(loggedIn: true);
+    api = _GatedSyncApi();
+    client = await prepareTestClient(loggedIn: true, httpClient: api);
     client.backgroundSync = false;
     await client.abortSync();
     client.rooms.clear();
@@ -152,8 +178,8 @@ void main() {
   // AC:RL-chat-list-unread-count-exact/1 — 1…99 цифрой, без «+».
   // AC:RL-chat-list-unread-count-exact/2 — больше 99 — «99+».
   for (final n in [1, 5, 30, 98, 99, 100, 150]) {
-    testWidgets('$n непрочитанных при счётчике сервера 0', (tester) async {
-      await seed(tester, messages(n));
+    testWidgets('$n непрочитанных, счётчик сервера 1', (tester) async {
+      await seed(tester, messages(n), nc: 1);
       await show(tester);
       expect(height(tester), 20);
       expect(label(tester), n > 99 ? '99+' : '$n');
@@ -170,8 +196,173 @@ void main() {
     expect(label(tester), isNull);
   });
 
-  // AC:RL-chat-list-unread-count-exact/4 — заглушённый чат: настоящее число.
-  testWidgets('заглушённый чат показывает число', (tester) async {
+  // AC:RL-chat-list-unread-count-exact/18 — прод 22–23.12 (3836): яркая строка
+  // с 2/3/10/16 непрочитанными показывала точку. Пересчёт яркой комнаты читает
+  // базу без блокировки; в середине записи sync новые события видны в списке
+  // ленты, но ещё не в таблице событий — счёт давал 0.
+  testWidgets('чтение во время записи sync: яркая строка держит число', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final db = client.database as MatrixSdkDatabase;
+      final anchor = message(r'$anchor');
+      // Как после перезапуска: старое событие лежит в базе, но не в кэше SDK.
+      await db.database!.insert('box_events', {
+        'k': '${room.id}|${anchor.eventId}',
+        'v': jsonEncode(anchor.toJson()),
+      });
+      await db.database!.insert('box_timeline_fragments', {
+        'k': '${room.id}|',
+        'v': jsonEncode([anchor.eventId]),
+      });
+      await receipt(anchor.eventId);
+      final fresh = messages(2);
+      final written = Completer<void>();
+      final release = Completer<void>();
+      final sync = db.transaction(() async {
+        await store(fresh);
+        written.complete();
+        await release.future;
+      });
+      await written.future;
+      room.lastEvent = fresh.last;
+      // Не равно числу новых: иначе запасное серверное число скрыло бы сбой.
+      room.notificationCount = 7;
+      final recount = UnseenOrderCache.reconcileRoom(room);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      release.complete();
+      await sync;
+      await recount;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await show(tester);
+    expect(height(tester), 20);
+    expect(label(tester), '2');
+  });
+
+  /// Старое событие-квитанция лежит в базе, но не в кэше SDK — как после
+  /// перезапуска.
+  Future<void> storedBeforeRestart(Event anchor) async {
+    final db = (client.database as MatrixSdkDatabase).database!;
+    await db.insert('box_events', {
+      'k': '${room.id}|${anchor.eventId}',
+      'v': jsonEncode(anchor.toJson()),
+    });
+    await db.insert('box_timeline_fragments', {
+      'k': '${room.id}|',
+      'v': jsonEncode([anchor.eventId]),
+    });
+    await receipt(anchor.eventId);
+  }
+
+  // AC:RL-chat-list-unread-count-exact/21 — SDK отправляет первый /sync до
+  // того, как `Matrix` подключит подписки. Пересчёт не ждёт нового сообщения.
+  for (final (platform, badge) in [
+    ('iOS, macOS, Android: иконка читает ленту на onSync', true),
+    ('web: иконки нет', false),
+  ]) {
+    testWidgets('первый sync после запуска пересчитывает строку, $platform', (
+      tester,
+    ) async {
+      late UnseenProjectionSubscription subscription;
+      StreamSubscription<SyncUpdate>? badgeSub;
+      UnseenProjectionSubscription.initialHydration = true;
+      addTearDown(() => UnseenProjectionSubscription.initialHydration = false);
+      await tester.runAsync(() async {
+        await storedBeforeRestart(
+          message(r'$anchor'),
+        ).timeout(const Duration(seconds: 12));
+        api
+          ..asked = Completer()
+          ..gate = Completer()
+          ..nextSync = {
+            'next_batch': 'after-start',
+            'rooms': {
+              'join': {
+                room.id: {
+                  'timeline': {
+                    'limited': false,
+                    'events': [for (final e in messages(3)) e.toJson()],
+                  },
+                  'unread_notifications': {
+                    'notification_count': 76,
+                    'highlight_count': 0,
+                  },
+                },
+              },
+            },
+          };
+        final sync = client.oneShotSync(timeout: Duration.zero);
+        await api.asked!.future.timeout(const Duration(seconds: 12));
+        subscription = UnseenProjectionSubscription(client);
+        if (badge) {
+          badgeSub = client.onSync.stream.listen(
+            (_) => unawaited(UnseenOrderCache.reconcile(client)),
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        api.gate!.complete();
+        await sync.timeout(const Duration(seconds: 12));
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      });
+      await show(tester);
+      expect(height(tester), 20);
+      expect(label(tester), '3');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await badgeSub?.cancel();
+        subscription.dispose();
+      });
+    });
+  }
+
+  // AC:RL-chat-list-unread-count-exact/19 — точный счёт дал 0 при новых
+  // сообщениях (после квитанции только правка), а сервер считает 3: яркая
+  // строка показывает серверное число, как до 21.12, а не точку.
+  testWidgets('счёт по ленте 0 при счётчике сервера 3: число сервера', (
+    tester,
+  ) async {
+    await seed(tester, [
+      message(
+        r'$edit',
+        content: {
+          'msgtype': 'm.text',
+          'body': '* правка',
+          'm.new_content': {'msgtype': 'm.text', 'body': 'правка'},
+          'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$anchor'},
+        },
+      ),
+    ], nc: 3);
+    await show(tester);
+    expect(label(tester), '3');
+  });
+
+  // AC:RL-chat-list-unread-count-exact/20 — число прошлого непрочитанного не
+  // переживает прочтение: после новых сообщений строка не показывает старое.
+  testWidgets('после прочтения старое число не возвращается', (tester) async {
+    await seed(tester, messages(5));
+    await tester.runAsync(() async {
+      await receipt(r'$m4');
+      await UnseenOrderCache.reconcileRoom(room);
+    });
+    expect(UnseenOrderCache.countFor(room).count, isNull);
+    await show(tester);
+    expect(height(tester), 0);
+    await tester.runAsync(() async {
+      final fresh = message(r'$fresh');
+      await store([fresh]);
+      room.lastEvent = fresh;
+      room.notificationCount = 1;
+    });
+    // Пока чтение БД ещё не началось, прошлые пять не должны всплыть.
+    await show(tester);
+    expect(label(tester), '1');
+    await tester.runAsync(() => UnseenOrderCache.reconcileRoom(room));
+    await show(tester);
+    expect(label(tester), '1');
+  });
+
+  void muteRoom() {
     client.accountData[EventTypes.PushRules] = BasicEvent(
       type: EventTypes.PushRules,
       content: {
@@ -191,9 +382,43 @@ void main() {
       },
     );
     expect(room.pushRuleState, PushRuleState.dontNotify);
+  }
+
+  // AC:RL-chat-list-unread-count-exact/4
+  testWidgets('заглушённый чат показывает точку, не число', (tester) async {
+    muteRoom();
     await seed(tester, messages(5));
     await show(tester);
-    expect(label(tester), '5');
+    expect(height(tester), 14);
+    expect(label(tester), isNull);
+  });
+
+  // AC:RL-chat-list-unread-count-exact/4 — сервер не уведомляет (m.notice
+  // бота, счётчик 0): точка, запроса числа с сервера нет.
+  testWidgets('новое без уведомления: точка и ни одного запроса', (
+    tester,
+  ) async {
+    var asked = 0;
+    UnreadCountFetch.fetcher = (room, anchor) async {
+      asked++;
+      return 5;
+    };
+    await tester.runAsync(() async {
+      final last = message(r'$last');
+      await store([last]);
+      await receipt(r'$far-away', at: 1);
+      room.lastEvent = last;
+      await UnseenOrderCache.reconcileRoom(room);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+    await show(tester);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 30)),
+    );
+    await tester.pump();
+    expect(height(tester), 14);
+    expect(label(tester), isNull);
+    expect(asked, 0);
   });
 
   // AC:RL-chat-list-unread-count-exact/5 — «только упоминания»: все
@@ -253,7 +478,7 @@ void main() {
       ),
       message(r'$mine', sender: client.userID!),
       message(r'$b'),
-    ]);
+    ], nc: 1);
     await show(tester);
     expect(label(tester), '3');
   });
@@ -269,7 +494,7 @@ void main() {
 
   group('дочёт с сервера', () {
     /// Квитанции в локальной ленте нет: только последнее событие.
-    Future<void> seedRemote(WidgetTester tester, {int nc = 0}) async {
+    Future<void> seedRemote(WidgetTester tester, {int nc = 1}) async {
       await tester.runAsync(() async {
         final last = message(r'$last');
         await store([last]);
@@ -310,13 +535,13 @@ void main() {
 
     // AC:RL-chat-list-unread-count-exact/9 — пока не знаем числа: точка или
     // серверное число яркой строки, никогда не «1+».
-    testWidgets('сбой дочёта — точка без цифры, не «1+»', (tester) async {
+    testWidgets('сбой дочёта — число сервера, не «1+»', (tester) async {
       UnreadCountFetch.fetcher = (room, anchor) async => null;
-      await seedRemote(tester);
+      await seedRemote(tester, nc: 3);
       await show(tester);
       await settle(tester);
-      expect(height(tester), 14);
-      expect(label(tester), isNull);
+      expect(height(tester), 20);
+      expect(label(tester), '3');
       expect(find.text('1+'), findsNothing);
     });
 
@@ -331,7 +556,11 @@ void main() {
       };
       final rooms = [
         for (var i = 0; i < 5; i++)
-          Room(id: '!r$i:example.invalid', client: client),
+          Room(
+            id: '!r$i:example.invalid',
+            client: client,
+            membership: Membership.join,
+          )..notificationCount = 1,
       ];
       for (final r in rooms) {
         UnreadCountFetch.want(r, r'$anchor', '\$last-${r.id}');
@@ -360,6 +589,68 @@ void main() {
         isNull,
       );
     });
+
+    // AC:RL-chat-list-unread-count-exact/4
+    test('чат заглушили в очереди — запрос не уходит', () async {
+      final gate = Completer<int?>();
+      final asked = <Room>[];
+      UnreadCountFetch.fetcher = (target, anchor) {
+        asked.add(target);
+        return gate.future;
+      };
+      for (var i = 0; i < UnreadCountFetch.maxParallel; i++) {
+        final busy = Room(
+          id: '!busy$i:example.invalid',
+          client: client,
+          membership: Membership.join,
+        )..notificationCount = 1;
+        UnreadCountFetch.want(busy, r'$anchor', r'$last');
+      }
+      room.notificationCount = 1;
+      UnreadCountFetch.want(room, r'$anchor', r'$last');
+      await Future<void>.delayed(Duration.zero);
+      expect(asked, hasLength(UnreadCountFetch.maxParallel));
+      muteRoom();
+      gate.complete(1);
+      await Future<void>.delayed(Duration.zero);
+      expect(asked, isNot(contains(room)));
+      expect(UnreadCountFetch.running, 0);
+    });
+
+    // AC:RL-chat-list-unread-count-exact/10
+    test(
+      'очередь второго аккаунта продолжает работу после выхода первого',
+      () async {
+        final other = await prepareTestClient(
+          loggedIn: true,
+          userId: '@other:example.invalid',
+        );
+        addTearDown(() => other.dispose(closeDatabase: true));
+        final gate = Completer<int?>();
+        UnreadCountFetch.fetcher = (target, anchor) => gate.future;
+        for (var i = 0; i < UnreadCountFetch.maxParallel; i++) {
+          final busy = Room(
+            id: '!busy$i:example.invalid',
+            client: client,
+            membership: Membership.join,
+          )..notificationCount = 1;
+          UnreadCountFetch.want(busy, r'$anchor', r'$last');
+        }
+        final pending = Room(
+          id: room.id,
+          client: other,
+          membership: Membership.join,
+        )..notificationCount = 1;
+        UnreadCountFetch.want(pending, r'$anchor', r'$last');
+        await Future<void>.delayed(Duration.zero);
+        expect(UnreadCountFetch.running, 2);
+        UnreadCountFetch.detach(client);
+        gate.complete(7);
+        await Future<void>.delayed(Duration.zero);
+        expect(UnreadCountFetch.lookup(pending, r'$anchor', r'$last'), 7);
+        expect(UnreadCountFetch.lookup(room, r'$anchor', r'$last'), isNull);
+      },
+    );
 
     test('в фоне сеть не трогаем', () async {
       var calls = 0;
@@ -428,5 +719,26 @@ void main() {
     final first = got.first['metrics'] as Map? ?? got.first;
     expect(first['shown'], 2);
     expect(first['unread_rcpt'], 7);
+  });
+
+  // Прод 22.12: чат открылся куском ленты вокруг места чтения, в строке верное
+  // «99+» (на сервере 169), в куске 13 — датчик записал расхождение.
+  test('AC:RL-chat-list-unread-count-exact/17 — лента без новейших сообщений: '
+      'завышение не доказать, занижение видно', () {
+    final sink = RecordingSink();
+    Journey.sink = sink;
+    Journey.resetForTest();
+    addTearDown(() => Journey.sink = null);
+    recordUnreadCount(shown: 100, actual: 13, reachesNewest: false);
+    recordUnreadCount(shown: 100, actual: 13, reachesNewest: true);
+    recordUnreadCount(shown: 2, actual: 13, reachesNewest: false);
+    recordUnreadCount(shown: 0, actual: 13, reachesNewest: false);
+    expect(sink.finishes.map((e) => e['outcome']), [
+      'no_anchor',
+      'mismatch_high',
+      // В куске уже больше, чем в строке: занижение доказано и без хвоста.
+      'mismatch_low',
+      'mismatch_low',
+    ]);
   });
 }

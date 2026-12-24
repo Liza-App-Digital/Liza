@@ -11,6 +11,7 @@ import 'package:liza/utils/direct_chat_ensure.dart';
 import 'package:liza/utils/liza_request_room.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 export 'package:liza/utils/liza_request_room.dart';
 
@@ -294,7 +295,7 @@ Future<void> openLizaAssistantWithCallback(
     roomId = id;
   }
   final errorText = L10n.of(context).oopsSomethingWentWrong;
-  final messenger = ScaffoldMessenger.of(context);
+  final messenger = AppToastMessenger.of(context);
   var sent = false;
   try {
     await client.getRoomById(roomId)?.sendEvent({
@@ -308,7 +309,7 @@ Future<void> openLizaAssistantWithCallback(
   }
   // В чат переходим и при сбое, но не молча: без карточки пользователь иначе
   // решил бы, что кнопка не работает.
-  if (!sent) messenger.showSnackBar(SnackBar(content: Text(errorText)));
+  if (!sent) messenger.show(errorText, tone: AppToastTone.error);
   if (!context.mounted) return;
   context.go('/rooms/$roomId');
 }

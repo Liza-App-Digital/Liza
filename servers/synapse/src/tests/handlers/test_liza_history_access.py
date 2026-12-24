@@ -8,8 +8,15 @@ from unittest.mock import AsyncMock, Mock
 from twisted.test.proto_helpers import MemoryReactor
 from twisted.web.resource import Resource
 
+from synapse.api.constants import Membership
 from synapse.api.errors import AuthError
 from synapse.appservice import ApplicationService
+from synapse.handlers.liza_history_access import (
+    ASSISTANT_SERVER_NAME,
+    ASSISTANT_USER_ID,
+    filter_outbound_pdus_for_history_rooms,
+    is_federation_pdu_allowed_for_history_room,
+)
 from synapse.handlers.liza_history_import import LizaHistoryImport
 from synapse.handlers.liza_history_import_content import IMPORT_FIELD, IMPORT_SERVICE
 from synapse.rest import ClientRestResource, admin
@@ -24,6 +31,7 @@ from synapse.visibility import (
 
 from tests.test_utils import SMALL_PNG
 from tests.unittest import HomeserverTestCase, override_config
+from tests.utils import inject_member_event
 
 
 class LizaHistoryAccessTestCase(HomeserverTestCase):
@@ -174,6 +182,156 @@ class LizaHistoryAccessTestCase(HomeserverTestCase):
             "@remote:another.example",
             tok=self.alice_token,
             expect_code=403,
+        )
+        self.helper.invite(
+            self.room_id,
+            self.alice,
+            f"@otherbot:{ASSISTANT_SERVER_NAME}",
+            tok=self.alice_token,
+            expect_code=403,
+        )
+
+    def test_protected_room_allows_assistant_without_exposing_history(self) -> None:
+        before_join = self._send("Before assistant joined")
+        self._protect_room()
+        operation_id = self._create_job()
+        imported = self._send("Imported private history")
+        self._register_imported_event(imported, operation_id)
+
+        # Пока ассистент не приглашён, сервер ботов не проходит проверку доступа.
+        self.get_failure(
+            self.hs.get_federation_server().check_server_matches_acl(
+                ASSISTANT_SERVER_NAME, self.room_id
+            ),
+            AuthError,
+        )
+
+        # Приглашение @liza:bots.liza.ru проходит проверку защищённой комнаты.
+        send_invite = AsyncMock(side_effect=lambda target_host, event: event)
+        self.patch(self.hs.get_federation_handler(), "send_invite", send_invite)
+        self.helper.invite(
+            self.room_id,
+            self.alice,
+            ASSISTANT_USER_ID,
+            tok=self.alice_token,
+            expect_code=200,
+        )
+        send_invite.assert_awaited_once()
+        self.get_success(
+            self.hs.get_federation_server().check_server_matches_acl(
+                ASSISTANT_SERVER_NAME, self.room_id
+            )
+        )
+
+        # После вступления ассистент видит только новые сообщения, но не импорт и не старые.
+        self.get_success(
+            inject_member_event(self.hs, self.room_id, ASSISTANT_USER_ID, Membership.JOIN)
+        )
+        after_join = self._send("After assistant joined")
+
+        events = self.get_success(
+            self.store.get_events_as_list([before_join, imported, after_join])
+        )
+        visible_no_redact = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                ASSISTANT_SERVER_NAME,
+                self.hs.hostname,
+                events,
+                redact=False,
+                filter_out_erased_senders=False,
+                filter_out_remote_partial_state_events=False,
+            )
+        )
+        self.assertEqual([e.event_id for e in visible_no_redact], [after_join])
+
+        visible_with_redact = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                ASSISTANT_SERVER_NAME,
+                self.hs.hostname,
+                events,
+                redact=True,
+                filter_out_erased_senders=False,
+                filter_out_remote_partial_state_events=False,
+            )
+        )
+        # Импортированная копия не отдаётся даже в усечённом виде; сообщение до входа — только без тела.
+        by_id = {e.event_id: e for e in visible_with_redact}
+        self.assertNotIn(imported, by_id)
+        self.assertIn(after_join, by_id)
+        self.assertEqual(by_id[after_join].content.get("body"), "After assistant joined")
+        if before_join in by_id:
+            self.assertEqual(dict(by_id[before_join].content), {})
+
+        # Исходящие PDU для bots.liza.ru отбрасывают импорт, но пропускают живые сообщения.
+        outbound_assistant = self.get_success(
+            filter_outbound_pdus_for_history_rooms(
+                self.store, ASSISTANT_SERVER_NAME, events
+            )
+        )
+        self.assertNotIn(imported, {e.event_id for e in outbound_assistant})
+        self.assertIn(after_join, {e.event_id for e in outbound_assistant})
+        outbound_other = self.get_success(
+            filter_outbound_pdus_for_history_rooms(
+                self.store, "another.example", events
+            )
+        )
+        self.assertEqual(outbound_other, [])
+
+        # Входящий PDU в защищённую комнату допускается только от @liza:bots.liza.ru.
+        assistant_pdu = Mock(
+            type="m.room.message",
+            sender=ASSISTANT_USER_ID,
+            state_key=None,
+            content={"body": "Ответ"},
+        )
+        other_bot_pdu = Mock(
+            type="m.room.message",
+            sender=f"@otherbot:{ASSISTANT_SERVER_NAME}",
+            state_key=None,
+            content={"body": "Чужой бот"},
+        )
+        self.assertTrue(
+            self.get_success(
+                is_federation_pdu_allowed_for_history_room(
+                    self.store, self.room_id, ASSISTANT_SERVER_NAME, assistant_pdu
+                )
+            )
+        )
+        self.assertFalse(
+            self.get_success(
+                is_federation_pdu_allowed_for_history_room(
+                    self.store, self.room_id, ASSISTANT_SERVER_NAME, other_bot_pdu
+                )
+            )
+        )
+
+        # После выхода ассистента сервер ботов снова полностью отрезан от защищённой комнаты.
+        self.get_success(
+            inject_member_event(
+                self.hs, self.room_id, ASSISTANT_USER_ID, Membership.LEAVE
+            )
+        )
+        self.get_failure(
+            self.hs.get_federation_server().check_server_matches_acl(
+                ASSISTANT_SERVER_NAME, self.room_id
+            ),
+            AuthError,
+        )
+        self.assertEqual(
+            self.get_success(
+                filter_events_for_server(
+                    self.hs.get_storage_controllers(),
+                    ASSISTANT_SERVER_NAME,
+                    self.hs.hostname,
+                    events,
+                    redact=True,
+                    filter_out_erased_senders=False,
+                    filter_out_remote_partial_state_events=False,
+                )
+            ),
+            [],
         )
 
     def test_imported_event_requires_audience_and_current_membership(self) -> None:
