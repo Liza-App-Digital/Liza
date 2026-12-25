@@ -5,6 +5,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/update_policy.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/update_gate.dart';
 
 /// Плашка вместо поля ввода в режиме чтения обязательного обновления.
@@ -54,17 +55,14 @@ bool showUpdateReadOnlyBar(Room room) =>
 bool blockedByUpdateReadOnly(BuildContext context) {
   if (!UpdatePolicyController.readOnly) return false;
   final l10n = L10n.of(context);
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      key: const Key('update_read_only_snackbar'),
-      content: Text(l10n.updateReadOnlyAction),
-      persist: false,
-      action: SnackBarAction(
-        label: l10n.updateNow,
-        onPressed: () =>
-            openUpdateTarget(UpdatePolicyController.current.value),
-      ),
-    ),
+  showAppToast(
+    context,
+    l10n.updateReadOnlyAction,
+    tone: AppToastTone.info,
+    duration: appToastActionDuration,
+    pillKey: const Key('update_read_only_snackbar'),
+    actionLabel: l10n.updateNow,
+    onAction: () => openUpdateTarget(UpdatePolicyController.current.value),
   );
   return true;
 }

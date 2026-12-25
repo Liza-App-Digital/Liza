@@ -29,6 +29,7 @@ import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/show_scaffold_dialog.dart';
 import 'package:liza/utils/incoming_uri_policy.dart';
+import 'package:liza/utils/incoming_share_dedup.dart';
 import 'package:liza/utils/invite_link_parser.dart';
 import 'package:liza/utils/bot_deep_link.dart';
 import 'package:liza/utils/pending_deep_link.dart';
@@ -226,7 +227,8 @@ class ChatListController extends State<ChatList>
   Set<String>? activeSpaceMembers;
   Set<String>? activeSpaceAgents;
   List<AvailableBot> activeSpaceAvailableBots = const [];
-  bool activeSpaceScopeError = false;
+  CompanyLoadFailure? scopeFailure;
+  bool get activeSpaceScopeError => scopeFailure != null;
   int _spaceLoadEpoch = 0;
 
   Room? get activeSpaceRoom {
@@ -258,7 +260,7 @@ class ChatListController extends State<ChatList>
   StreamSubscription<Object>? _roomUpdates;
   Timer? _scopeRefresh;
   Timer? _scopeDebounce;
-  // Иерархия загружается после состава компании. До последней страницы
+  // Иерархия загружается отдельно от состава компании. До последней страницы
   // отсутствие локальных комнат ещё не означает, что список пуст.
   AsyncSnapshot<List<SpaceRoomsChunk$2>> publicChildren =
       const AsyncSnapshot.waiting();
@@ -274,14 +276,18 @@ class ChatListController extends State<ChatList>
     isSearching = false;
   }
 
-  void _clearScope() {
+  void _clearDirectory() {
     _invalidateSearch();
     _companyRootId = null;
     activeSpaceMembers = null;
     activeSpaceAgents = null;
     activeSpaceAvailableBots = const [];
+    scopeFailure = null;
+  }
+
+  void _clearScope() {
+    _clearDirectory();
     publicChildren = const AsyncSnapshot.waiting();
-    activeSpaceScopeError = false;
   }
 
   void _stopWatchingSpace() {
@@ -298,11 +304,27 @@ class ChatListController extends State<ChatList>
     _activeSpaceId = spaceId;
   }
 
+  void closeUnrelatedChat() {
+    context.go(
+      Uri(
+        path: '/rooms',
+        queryParameters: {'spaceId': _activeSpaceId!},
+      ).toString(),
+    );
+  }
+
   void setActiveSpace(String spaceId) {
     final client = Matrix.of(context).client;
     final space = client.getRoomById(spaceId);
     if (space == null) return;
+    final previousChat = activeChat;
+    final changedSpace = _activeSpaceId != spaceId;
     setState(() => _selectSpace(spaceId));
+    if (changedSpace &&
+        previousChat != null &&
+        !activeSpaceSubtreeIds.contains(previousChat)) {
+      closeUnrelatedChat();
+    }
     _roomUpdates = client.onRoomState.stream.listen((update) {
       if (!mounted || _activeSpaceId != spaceId) return;
       final type = update.state.type;
@@ -348,9 +370,11 @@ class ChatListController extends State<ChatList>
     bool stale() =>
         !mounted || _spaceLoadEpoch != epoch || matrix.client != client;
 
+    var stage = CompanyLoadFailure.space;
     try {
       final space = client.getRoomById(spaceId);
       if (space == null) throw StateError('Unknown space');
+      unawaited(_loadPublicChildren(space, epoch));
       if (!refresh) await space.postLoad();
       if (stale()) return;
       final root = await service.resolveCompanyForRoom(spaceId);
@@ -358,20 +382,25 @@ class ChatListController extends State<ChatList>
       if (root == null) {
         // Личное пространство показывает только свою иерархию.
         setState(() {
-          _clearScope();
+          _clearDirectory();
           activeSpaceMembers = const {};
           activeSpaceAgents = const {};
         });
       } else {
+        stage = CompanyLoadFailure.members;
         final directory = await service.fetchCompanyDirectory(root);
         if (stale()) return;
         var bots = const <AvailableBot>[];
+        var botsFailed = false;
         if (directory.agents.isNotEmpty) {
           final api = BotInteractiveApi(client);
           try {
             bots = (await api.availableBots(
               spaceId: root,
             )).where((bot) => directory.agents.contains(bot.mxid)).toList();
+          } catch (e, s) {
+            Logs().w('[ChatList] Company agents unavailable', e, s);
+            botsFailed = true;
           } finally {
             api.dispose();
           }
@@ -385,7 +414,7 @@ class ChatListController extends State<ChatList>
         setState(() {
           if (changed) _invalidateSearch();
           _companyRootId = root;
-          activeSpaceScopeError = false;
+          scopeFailure = botsFailed ? CompanyLoadFailure.agents : null;
           activeSpaceMembers = directory.members;
           activeSpaceAvailableBots = bots;
           activeSpaceAgents = agents;
@@ -406,13 +435,12 @@ class ChatListController extends State<ChatList>
           }
         }
       }
-      unawaited(_loadPublicChildren(space, epoch));
     } catch (e, s) {
       if (stale()) return;
       Logs().w('[ChatList] Company scope unavailable', e, s);
       setState(() {
-        _clearScope();
-        activeSpaceScopeError = true;
+        _clearDirectory();
+        scopeFailure = companyLoadFailure(e, stage);
       });
     }
   }
@@ -493,7 +521,15 @@ class ChatListController extends State<ChatList>
         final root = _companyRootId;
         if (root == null) {
           await reloadActiveSpaceScope();
-          if (!mounted || spaceId != _activeSpaceId || _companyRootId == null) {
+          if (!mounted || spaceId != _activeSpaceId) return;
+          if (_companyRootId == null) {
+            showAppToast(
+              context,
+              (scopeFailure ?? CompanyLoadFailure.space).label(
+                L10n.of(context),
+              ),
+              tone: AppToastTone.error,
+            );
             return;
           }
         }
@@ -506,7 +542,11 @@ class ChatListController extends State<ChatList>
         return;
       case SpaceActions.members:
         await space.postLoad();
-        if (mounted) context.push('/rooms/$spaceId/details/members');
+        if (!mounted || spaceId != _activeSpaceId) return;
+        final roster = !inSubspace && companyRootOf(space).id == spaceId;
+        context.push(
+          '/rooms/$spaceId/details/members${roster ? '?company=1' : ''}',
+        );
         return;
       case SpaceActions.deleteCompanyViaSupport:
         await requestCompanyDeletion(context, space);
@@ -588,7 +628,6 @@ class ChatListController extends State<ChatList>
     final subtreeIds = spaceId == null
         ? const <String>{}
         : activeSpaceSubtreeIds;
-    final companyMembers = activeSpaceMembers;
     // Поиск — по всем чатам текущего контекста, независимо от выбранного чипа;
     // сам activeFilter не сбрасываем — после выхода из поиска чип прежний.
     final filter = isSearchMode
@@ -607,31 +646,17 @@ class ChatListController extends State<ChatList>
               roomVisibleForRole(r, isDeveloper: ownIsDeveloper(matrix.client)),
         )
         .where((r) {
-          if (spaceId == null) return true;
-          return roomBelongsToCompany(
-            room: r,
-            spaceId: spaceId,
-            subtreeRoomIds: subtreeIds,
-            companyMemberIds: companyMembers,
-            companyAgentIds: activeSpaceAgents,
-            lizaMxid: MatrixState.lizaMxid,
-            isBotOrAi: matrix.isBotOrAiUser,
-          );
+          if (spaceId != null) {
+            return roomBelongsToCompany(
+              room: r,
+              spaceId: spaceId,
+              subtreeRoomIds: subtreeIds,
+            );
+          }
+          // В общем поиске компания находится по имени, как и раньше.
+          return (r.isSpace && isSearchMode) ||
+              roomMatchesFilter(r, filter, isBotOrAi: matrix.isBotOrAiUser);
         })
-        // В поиске в общем хабе своя компания находится по имени, как и раньше.
-        .where(
-          (r) =>
-              (r.isSpace &&
-                  (isSearchMode ||
-                      spaceId != null && filter == ActiveFilter.allChats)) ||
-              roomMatchesFilter(
-                r,
-                filter,
-                isBotOrAi: (id) =>
-                    matrix.isBotOrAiUser(id) ||
-                    (activeSpaceAgents?.contains(id) ?? false),
-              ),
-        )
         .toList();
     // Pin @liza assistant chat to top without disturbing SDK sort order.
     final lizaIndex = rooms.indexWhere(
@@ -730,8 +755,7 @@ class ChatListController extends State<ChatList>
     // Внутри компании (fail-closed) не делаем глобального поиска по чужим
     // компаниям и публичным комнатам; при сбое загрузки состава компании
     // выдачу людей оставляем пустой до повтора.
-    if (_activeSpaceId != null &&
-        (scopedSpaceId == null || activeSpaceScopeError)) {
+    if (_activeSpaceId != null && scopedSpaceId == null) {
       setState(() {
         this.roomSearchResult = null;
         this.userSearchResult = null;
@@ -898,8 +922,8 @@ class ChatListController extends State<ChatList>
       Logs().w('User search has crashed', e, s);
       if (scopedSpaceId != null) {
         setState(() {
-          _clearScope();
-          activeSpaceScopeError = true;
+          _clearDirectory();
+          scopeFailure = companyLoadFailure(e, CompanyLoadFailure.search);
         });
         return;
       }
@@ -1052,6 +1076,9 @@ class ChatListController extends State<ChatList>
 
   String? get activeChat => widget.activeChat;
 
+  final IncomingShareDeduplicator _shareDeduplicator =
+      IncomingShareDeduplicator();
+
   void _processIncomingSharedMedia(List<SharedMediaFile> files) {
     if (!mounted) return;
     if (files.isEmpty) return;
@@ -1079,6 +1106,10 @@ class ChatListController extends State<ChatList>
     // Ссылки Liza выше — это навигация, их пропускаем.
     if (blockedByUpdateReadOnly(context)) return;
 
+    // Защита от двойной доставки одного батча (iOS UIScene / getInitialMedia +
+    // getMediaStream): не стекаем второй ShareScaffoldDialog поверх первого.
+    if (!_shareDeduplicator.tryBegin(files)) return;
+
     final initialCaption = files
         .map((f) => f.message?.trim() ?? '')
         .firstWhere((m) => m.isNotEmpty, orElse: () => '');
@@ -1099,7 +1130,12 @@ class ChatListController extends State<ChatList>
           );
         }).toList(),
       ),
-    );
+    ).whenComplete(() {
+      final next = _shareDeduplicator.markClosed();
+      if (next != null && next.isNotEmpty && mounted) {
+        _processIncomingSharedMedia(next);
+      }
+    });
   }
 
   void _processIncomingUris(Uri? uri, {bool isInitialLink = false}) async {
@@ -1209,7 +1245,13 @@ class ChatListController extends State<ChatList>
     if (PlatformInfos.isMobile) {
       _intentFileStreamSubscription = ReceiveSharingIntent.instance
           .getMediaStream()
-          .listen(_processIncomingSharedMedia, onError: _reportShareFailure);
+          .listen((files) {
+            if (files.isEmpty) return;
+            _processIncomingSharedMedia(files);
+            // Сбрасываем буфер плагина и после stream-события: иначе при
+            // пересоздании ChatList getInitialMedia() повторно откроет пикер.
+            unawaited(ReceiveSharingIntent.instance.reset());
+          }, onError: _reportShareFailure);
       ReceiveSharingIntent.instance
           .getInitialMedia()
           .then((files) {
@@ -1828,16 +1870,14 @@ enum InviteActions { accept, decline, block }
 void showChatArchivedSnackBar(BuildContext context) {
   // Плашка живёт дольше списка — кнопка не должна держать его context.
   final router = GoRouter.of(context);
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(L10n.of(context).chatArchived),
-      // С кнопкой Flutter по умолчанию держит плашку до нажатия.
-      persist: false,
-      action: SnackBarAction(
-        label: L10n.of(context).archive,
-        onPressed: () => router.go('/rooms/archive'),
-      ),
-    ),
+  final l10n = L10n.of(context);
+  showAppToast(
+    context,
+    l10n.chatArchived,
+    tone: AppToastTone.info,
+    duration: appToastActionDuration,
+    actionLabel: l10n.archive,
+    onAction: () => router.go('/rooms/archive'),
   );
 }
 

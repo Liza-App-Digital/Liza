@@ -10,6 +10,7 @@ import 'package:liza/utils/app_restart.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -30,12 +31,14 @@ class _InitErrorPageState extends State<InitErrorPage>
 
   bool _exhausted = false;
   Timer? _lockedTimer;
-  final _lockedSince = DateTime.now();
+  int _lockedAttempts = 0;
 
   /// Заблокированный Keychain (Мак после сна) снимается разблокировкой —
-  /// ждём её без кнопки, но не вечно.
-  static const _lockedRetryEvery = Duration(seconds: 10);
-  static const _lockedGiveUpAfter = Duration(minutes: 30);
+  /// ждём её без кнопки и без жёсткой остановки через 30 мин, плюс мгновенный
+  /// повтор по сигналу пробуждения/разблокировки экрана.
+  static const _lockedRetryFast = Duration(seconds: 10);
+  static const _lockedRetrySlow = Duration(seconds: 60);
+  static const _fastRetryLimit = 18;
 
   late final AnimationController _pulseController;
   late final Animation<double> _pulseAnimation;
@@ -53,7 +56,21 @@ class _InitErrorPageState extends State<InitErrorPage>
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
 
+    ScreenLockState.locked.addListener(_onScreenLockChanged);
+    ScreenLockState.wakeCounter.addListener(_onWakeSignal);
     _autoRecover();
+  }
+
+  void _onScreenLockChanged() {
+    if (!ScreenLockState.isLocked) _onWakeSignal();
+  }
+
+  void _onWakeSignal() {
+    if (_exhausted &&
+        mounted &&
+        isKeychainLockedError(ClientManager.initializationError)) {
+      _retryManually();
+    }
   }
 
   Future<void> _autoRecover() async {
@@ -90,9 +107,12 @@ class _InitErrorPageState extends State<InitErrorPage>
     }
     if (!mounted) return;
     setState(() => _exhausted = true);
-    if (isKeychainLockedError(ClientManager.initializationError) &&
-        DateTime.now().difference(_lockedSince) < _lockedGiveUpAfter) {
-      _lockedTimer = Timer(_lockedRetryEvery, _retryManually);
+    if (isKeychainLockedError(ClientManager.initializationError)) {
+      _lockedAttempts++;
+      final delay = _lockedAttempts <= _fastRetryLimit
+          ? _lockedRetryFast
+          : _lockedRetrySlow;
+      _lockedTimer = Timer(delay, _retryManually);
     }
   }
 
@@ -106,6 +126,8 @@ class _InitErrorPageState extends State<InitErrorPage>
   @override
   void dispose() {
     _lockedTimer?.cancel();
+    ScreenLockState.locked.removeListener(_onScreenLockChanged);
+    ScreenLockState.wakeCounter.removeListener(_onWakeSignal);
     _pulseController.dispose();
     super.dispose();
   }

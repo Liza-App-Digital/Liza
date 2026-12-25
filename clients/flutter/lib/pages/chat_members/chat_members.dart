@@ -18,14 +18,23 @@ import 'package:liza/widgets/app_toast.dart';
 
 class ChatMembersPage extends StatefulWidget {
   final String roomId;
+  final bool companyRoster;
 
-  const ChatMembersPage({required this.roomId, super.key});
+  const ChatMembersPage({
+    required this.roomId,
+    this.companyRoster = false,
+    super.key,
+  });
 
   @override
   State<ChatMembersPage> createState() => ChatMembersController();
 }
 
 class ChatMembersController extends State<ChatMembersPage> {
+  int _loadVersion = 0;
+  bool get companyRoster => widget.companyRoster && _isSpaceRoom;
+  int? get companyMemberCount =>
+      members?.where((m) => !_isHiddenForViewer(m.id)).length;
   List<User>? members;
   List<User>? filteredMembers;
   Object? error;
@@ -65,17 +74,19 @@ class ChatMembersController extends State<ChatMembersPage> {
   /// объекта из SDK, т.к. они не вступали в саму комнату widget.roomId).
   /// Фильтры применяются к ним так же, как к остальным: роль считается по
   /// данным space_members, а не по PL синтетического User (тот всегда 0).
-  List<SpaceMember> get childOnlySpaceMembers => spaceMembers.values
-      .where((m) => m.membershipInSpace == null)
-      .where(
-        (m) => matchesCompanyFilters(
-          userId: m.userId,
-          roomPowerLevel: 0,
-          joinedRoom: false,
-          spaceMember: m,
-        ),
-      )
-      .toList();
+  List<SpaceMember> get childOnlySpaceMembers => companyRoster
+      ? const []
+      : spaceMembers.values
+            .where((m) => m.membershipInSpace == null)
+            .where(
+              (m) => matchesCompanyFilters(
+                userId: m.userId,
+                roomPowerLevel: 0,
+                joinedRoom: false,
+                spaceMember: m,
+              ),
+            )
+            .toList();
 
   /// Домен сервера компании — по нему чекбокс «состоит на сервере» отличает
   /// свои аккаунты от федеративных.
@@ -373,20 +384,38 @@ class ChatMembersController extends State<ChatMembersPage> {
 
   void refreshMembers([dynamic _]) async {
     Logs().d('Load room members from', widget.roomId);
+    final version = ++_loadVersion;
+    final matrix = Matrix.of(context);
+    final client = matrix.client;
+    final roster = companyRoster;
+    bool current() =>
+        mounted && version == _loadVersion && matrix.client == client;
     try {
       setState(() {
         error = null;
       });
-      final participants = await Matrix.of(context).client
+      final participants = await client
           .getRoomById(widget.roomId)
           ?.requestParticipants(
-            [...Membership.values]..remove(Membership.leave),
+            roster
+                ? [Membership.join]
+                : ([...Membership.values]..remove(Membership.leave)),
           );
 
-      if (!mounted) return;
+      if (!current()) return;
+      final ids = roster
+          ? await matrix.federatedUserSearchService.fetchCompanyMembers(
+              widget.roomId,
+            )
+          : null;
+      if (!current()) return;
 
       setState(() {
-        members = participants;
+        members = ids == null
+            ? participants
+            : participants
+                  ?.where((m) => isCompanyRosterMember(m.id, m.membership, ids))
+                  .toList();
       });
       setFilter();
       _loadSpaceMembers();
@@ -396,9 +425,10 @@ class ChatMembersController extends State<ChatMembersPage> {
         e,
         s,
       );
-      if (!mounted) return;
+      if (!current()) return;
       setState(() {
         error = e;
+        if (roster) members = filteredMembers = null;
       });
     }
   }
@@ -431,6 +461,20 @@ class ChatMembersController extends State<ChatMembersPage> {
 
   StreamSubscription? _updateSub;
   StreamSubscription? _hiddenSub;
+
+  @override
+  void didUpdateWidget(ChatMembersPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.roomId == oldWidget.roomId &&
+        widget.companyRoster == oldWidget.companyRoster) {
+      return;
+    }
+    members = filteredMembers = null;
+    spaceMembers.clear();
+    membershipFilter = Membership.join;
+    onServerOnly = inCompanyOnly = showHiddenMembers = false;
+    refreshMembers();
+  }
 
   @override
   void initState() {

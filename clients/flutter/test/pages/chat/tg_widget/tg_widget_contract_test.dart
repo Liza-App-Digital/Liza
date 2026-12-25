@@ -799,11 +799,128 @@ void main() {
         colorScheme: 'dark',
       );
       expect(dark, contains('<meta name="color-scheme" content="dark">'));
+      expect(dark, contains('data-theme="dark"'));
       expect(
         s,
         contains("origSetAttr.call(COLOR_META, 'content', m.colorScheme)"),
       );
+      expect(s, contains('applyColorScheme(m.colorScheme)'));
     });
+
+    test(
+      'prefers-color-scheme в <style> следует теме чата, а не системной теме ОС',
+      () {
+        const sample =
+            '<!doctype html><html><head><style>'
+            ':root{--bg:#fff}'
+            '@media(prefers-color-scheme:dark){:root{--bg:#2b2b2b}.a > .b{content:"}"}}'
+            '@media screen and (prefers-color-scheme: light) and (max-width: 320px){.c{color:#111}}'
+            '.tail{background:var(--bg)}'
+            '</style></head><body>'
+            '<style>@media (prefers-color-scheme: dark){.body-rule{color:#f0edf7}}</style>'
+            '<div class="tail">ok</div></body></html>';
+
+        final darkDoc = buildTgWidgetDocument(
+          widgetHtml: sample,
+          config: const {'secret': 'x'},
+          colorScheme: 'dark',
+        );
+        expect(darkDoc, contains('data-theme="dark"'));
+        expect(
+          darkDoc,
+          contains(
+            '<style data-tgw-scheme="dark" data-tgw-media="all" media="all">'
+            ':root{--bg:#2b2b2b}.a > .b{content:"}"}</style>',
+          ),
+        );
+        expect(
+          darkDoc,
+          contains(
+            '<style data-tgw-scheme="light" data-tgw-media="screen and (max-width: 320px)" media="not all">'
+            '.c{color:#111}</style>',
+          ),
+        );
+        expect(
+          darkDoc,
+          contains(
+            '<style data-tgw-scheme="dark" data-tgw-media="all" media="all">'
+            '.body-rule{color:#f0edf7}</style>',
+          ),
+        );
+        // Порядок каскада сохранён: базовые токены -> тёмная схема -> .tail.
+        expect(
+          darkDoc.indexOf(':root{--bg:#fff}'),
+          lessThan(darkDoc.indexOf(':root{--bg:#2b2b2b}')),
+        );
+        expect(
+          darkDoc.indexOf(':root{--bg:#2b2b2b}'),
+          lessThan(darkDoc.indexOf('.tail{background:var(--bg)}')),
+        );
+
+        final lightDoc = buildTgWidgetDocument(
+          widgetHtml: sample,
+          config: const {'secret': 'x'},
+          colorScheme: 'light',
+        );
+        expect(lightDoc, contains('data-theme="light"'));
+        expect(
+          lightDoc,
+          contains(
+            '<style data-tgw-scheme="dark" data-tgw-media="all" media="not all">'
+            ':root{--bg:#2b2b2b}.a > .b{content:"}"}</style>',
+          ),
+        );
+        expect(
+          lightDoc,
+          contains(
+            '<style data-tgw-scheme="light" data-tgw-media="screen and (max-width: 320px)" media="screen and (max-width: 320px)">'
+            '.c{color:#111}</style>',
+          ),
+        );
+        expect(
+          lightDoc,
+          contains(
+            '<style data-tgw-scheme="dark" data-tgw-media="all" media="not all">'
+            '.body-rule{color:#f0edf7}</style>',
+          ),
+        );
+      },
+    );
+
+    test(
+      'prefers-color-scheme с комментариями, вложенными @keyframes и внешним media сохраняет семантику',
+      () {
+        const sample =
+            '<style media="screen">'
+            '/* @media(prefers-color-scheme:dark){.ignored{}} */'
+            '@media /* theme */ (prefers-color-scheme: dark) {'
+            '@keyframes fade{from{opacity:0}to{opacity:1}}'
+            '.k{animation:fade 1s}'
+            '}'
+            '@media (max-width: 300px){.small{padding:4px}}'
+            '</style>';
+        final darkDoc = buildTgWidgetDocument(
+          widgetHtml: sample,
+          config: const {'secret': 'x'},
+          colorScheme: 'dark',
+        );
+        expect(
+          darkDoc,
+          contains(
+            '<style data-tgw-scheme="dark" data-tgw-media="screen" media="screen">'
+            '@keyframes fade{from{opacity:0}to{opacity:1}}'
+            '.k{animation:fade 1s}</style>',
+          ),
+        );
+        expect(
+          darkDoc,
+          contains(
+            '<style media="screen">@media (max-width: 300px){.small{padding:4px}}</style>',
+          ),
+        );
+        expect(darkDoc, isNot(contains('data-tgw-scheme="dark">.ignored')));
+      },
+    );
   });
 }
 

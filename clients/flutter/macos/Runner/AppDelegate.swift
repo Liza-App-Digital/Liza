@@ -143,6 +143,10 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
     return version
   }
 
+  @IBAction func showLiza(_ sender: NSMenuItem) {
+    bringWindowToFront()
+  }
+
   /// Выводит главное окно на передний план и активирует приложение.
   private func bringWindowToFront() {
     NSApp.activate(ignoringOtherApps: true)

@@ -644,7 +644,7 @@ class SendFileDialogState extends State<SendFileDialog> {
       );
       final trailingText = splitCaption(captionText).trailingText;
       if (trailingText != null) widget.onUnsentText?.call(trailingText);
-      scaffoldMessenger.clearSnackBars();
+      dismissActiveAppToast();
       showAppToastFromHost(
         overlay: toastOverlay,
         fallbackMessenger: scaffoldMessenger,
@@ -861,8 +861,9 @@ Future<void> executeAttachmentSend({
 
     if (!preEmitBubbles) {
       banner = _PreparationBanner(
-        scaffoldMessenger,
-        l10n.prepareSendingAttachment,
+        overlay: overlay,
+        fallbackMessenger: scaffoldMessenger,
+        initial: l10n.prepareSendingAttachment,
       );
     }
 
@@ -1186,7 +1187,7 @@ Future<void> executeAttachmentSend({
         }
       },
     ).run();
-    scaffoldMessenger.clearSnackBars();
+    banner?.dismiss();
 
     final text = trailingText;
     if (text != null) {
@@ -1255,7 +1256,7 @@ Future<void> executeAttachmentSend({
     );
     final text = trailingText;
     if (text != null) onUnsentText?.call(text);
-    scaffoldMessenger.clearSnackBars();
+    banner?.dismiss();
     showAppToastFromHost(
       overlay: overlay,
       fallbackMessenger: scaffoldMessenger,
@@ -1557,51 +1558,25 @@ class _VideoThumbnailViewState extends State<_VideoThumbnailView> {
 }
 
 class _PreparationBanner {
-  final ScaffoldMessengerState _messenger;
-  final ValueNotifier<String> _label;
-  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _controller;
+  AppToastHandle? _handle;
 
-  _PreparationBanner(this._messenger, String initial)
-    : _label = ValueNotifier<String>(initial) {
-    _controller = _messenger.showSnackBar(
-      SnackBar(
-        duration: const Duration(minutes: 5),
-        dismissDirection: DismissDirection.none,
-        content: Row(
-          children: [
-            const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: ValueListenableBuilder<String>(
-                valueListenable: _label,
-                builder: (context, value, _) => Text(value),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  _PreparationBanner({
+    required OverlayState? overlay,
+    required ScaffoldMessengerState fallbackMessenger,
+    required String initial,
+  }) : _handle = showAppProgressToast(
+         overlay: overlay,
+         fallbackMessenger: fallbackMessenger,
+         initialMessage: initial,
+       );
 
-  void update(String label) {
-    if (_controller != null) _label.value = label;
-  }
+  void update(String label) => _handle?.update(label);
 
   void dismiss() {
-    final controller = _controller;
-    if (controller == null) return;
-    _controller = null;
-    try {
-      controller.close();
-    } catch (_) {}
-    controller.closed
-        .then<void>((_) {})
-        .catchError((_) {})
-        .whenComplete(_label.dispose);
+    final handle = _handle;
+    if (handle == null) return;
+    _handle = null;
+    handle.dismiss();
   }
 }
 

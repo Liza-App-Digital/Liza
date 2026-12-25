@@ -4,6 +4,7 @@ import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 /// Мягкое напоминание сохранить ключ восстановления (LABA-3049): без ключа
 /// зашифрованные личные чаты не читаются на новом устройстве. Не модальное,
@@ -31,16 +32,13 @@ abstract final class BackupNudge {
       await prefs.setInt(lastShownKey, now.millisecondsSinceEpoch);
       final l10n = L10n.of(context);
       final router = GoRouter.of(context);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(l10n.backupNudgeBody),
-          duration: const Duration(seconds: 12),
-          persist: false,
-          action: SnackBarAction(
-            label: l10n.backupNudgeAction,
-            onPressed: () => router.push('/backup'),
-          ),
-        ),
+      showAppToast(
+        context,
+        l10n.backupNudgeBody,
+        tone: AppToastTone.info,
+        duration: const Duration(seconds: 12),
+        actionLabel: l10n.backupNudgeAction,
+        onAction: () => router.push('/backup'),
       );
     } catch (_) {}
   }

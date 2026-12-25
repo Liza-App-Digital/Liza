@@ -46,6 +46,230 @@ const Set<String> tgWidgetBannedTags = {
   'meta',
 };
 
+final _prefersColorSchemeRe = RegExp(
+  r'\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)',
+  caseSensitive: false,
+);
+final _cssCommentRe = RegExp(r'/\*[\s\S]*?\*/');
+final _mediaNotOrRe = RegExp(r'\b(?:not|or)\b', caseSensitive: false);
+final _andBeforeSchemeRe = RegExp(
+  r'\band\s+\(\s*prefers-color-scheme\s*:\s*(?:dark|light)\s*\)',
+  caseSensitive: false,
+);
+final _schemeAndAfterRe = RegExp(
+  r'\(\s*prefers-color-scheme\s*:\s*(?:dark|light)\s*\)\s*and\b',
+  caseSensitive: false,
+);
+
+typedef _StyleChunk = ({String css, String? scheme, String? media});
+
+({String scheme, String baseMedia})? _parseColorSchemeMedia(String prelude) {
+  final cleaned = prelude.replaceAll(_cssCommentRe, ' ').trim();
+  if (cleaned.isEmpty ||
+      cleaned.contains(',') ||
+      _mediaNotOrRe.hasMatch(cleaned)) {
+    return null;
+  }
+  final matches = _prefersColorSchemeRe.allMatches(cleaned).toList();
+  if (matches.length != 1) return null;
+  final scheme = matches.first.group(1)!.toLowerCase();
+  var rest = cleaned;
+  if (_schemeAndAfterRe.hasMatch(rest)) {
+    rest = rest.replaceFirst(_schemeAndAfterRe, ' ');
+  } else if (_andBeforeSchemeRe.hasMatch(rest)) {
+    rest = rest.replaceFirst(_andBeforeSchemeRe, ' ');
+  } else {
+    rest = rest.replaceFirst(_prefersColorSchemeRe, ' ');
+  }
+  rest = rest.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return (scheme: scheme, baseMedia: rest.isEmpty ? 'all' : rest);
+}
+
+String? _combineMedia(String? outer, String inner) {
+  final o = (outer ?? '').trim();
+  if (o.isEmpty || o.toLowerCase() == 'all') return inner;
+  if (inner.toLowerCase() == 'all') return o;
+  if (o.contains(',') || _mediaNotOrRe.hasMatch(o)) return null;
+  return '$o and $inner';
+}
+
+bool _isAtMediaAt(String css, int i) {
+  if (i + 6 > css.length) return false;
+  if (i > 0 && css.codeUnitAt(i - 1) == 0x5C) return false; // '\'
+  if (css.substring(i, i + 6).toLowerCase() != '@media') return false;
+  if (i + 6 == css.length) return false;
+  final next = css.codeUnitAt(i + 6);
+  return next == 0x20 ||
+      next == 0x09 ||
+      next == 0x0A ||
+      next == 0x0D ||
+      next == 0x0C ||
+      next == 0x28 || // '('
+      next == 0x2F; // '/'
+}
+
+int _skipCssString(String css, int start) {
+  final quote = css.codeUnitAt(start);
+  var i = start + 1;
+  while (i < css.length) {
+    final c = css.codeUnitAt(i);
+    if (c == 0x5C) {
+      i += 2;
+      continue;
+    }
+    if (c == quote) return i + 1;
+    i++;
+  }
+  return css.length;
+}
+
+int _skipCssComment(String css, int start) {
+  final end = css.indexOf('*/', start + 2);
+  return end < 0 ? css.length : end + 2;
+}
+
+/// Разбивает верхнеуровневые `@media (... prefers-color-scheme: dark|light ...)`
+/// на упорядоченные куски `<style>`, чтобы тема виджета следовала теме чата,
+/// а не системной теме ОС/браузера. Возвращает `null`, если ничего не изменено.
+List<_StyleChunk>? _splitColorSchemeCss(String css, String? outerMedia) {
+  if (!css.toLowerCase().contains('prefers-color-scheme')) return null;
+  final chunks = <_StyleChunk>[];
+  var braceDepth = 0;
+  var chunkStart = 0;
+  var changed = false;
+  var i = 0;
+
+  while (i < css.length) {
+    final c = css.codeUnitAt(i);
+    if (c == 0x2F && i + 1 < css.length && css.codeUnitAt(i + 1) == 0x2A) {
+      i = _skipCssComment(css, i);
+      continue;
+    }
+    if (c == 0x22 || c == 0x27) {
+      i = _skipCssString(css, i);
+      continue;
+    }
+    if (c == 0x7B) {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (c == 0x7D) {
+      if (braceDepth > 0) braceDepth--;
+      i++;
+      continue;
+    }
+    if (braceDepth == 0 && c == 0x40 && _isAtMediaAt(css, i)) {
+      var j = i + 6;
+      var openBrace = -1;
+      while (j < css.length) {
+        final cj = css.codeUnitAt(j);
+        if (cj == 0x2F && j + 1 < css.length && css.codeUnitAt(j + 1) == 0x2A) {
+          j = _skipCssComment(css, j);
+          continue;
+        }
+        if (cj == 0x22 || cj == 0x27) {
+          j = _skipCssString(css, j);
+          continue;
+        }
+        if (cj == 0x7B) {
+          openBrace = j;
+          break;
+        }
+        if (cj == 0x3B || cj == 0x7D) break;
+        j++;
+      }
+      if (openBrace < 0) {
+        i += 6;
+        continue;
+      }
+      var depth = 1;
+      var k = openBrace + 1;
+      var closeBrace = -1;
+      while (k < css.length) {
+        final ck = css.codeUnitAt(k);
+        if (ck == 0x2F && k + 1 < css.length && css.codeUnitAt(k + 1) == 0x2A) {
+          k = _skipCssComment(css, k);
+          continue;
+        }
+        if (ck == 0x22 || ck == 0x27) {
+          k = _skipCssString(css, k);
+          continue;
+        }
+        if (ck == 0x7B) {
+          depth++;
+        } else if (ck == 0x7D) {
+          depth--;
+          if (depth == 0) {
+            closeBrace = k;
+            break;
+          }
+        }
+        k++;
+      }
+      if (closeBrace < 0) break;
+
+      final parsed = _parseColorSchemeMedia(css.substring(i + 6, openBrace));
+      final combined = parsed == null
+          ? null
+          : _combineMedia(outerMedia, parsed.baseMedia);
+      if (parsed != null && combined != null) {
+        final before = css.substring(chunkStart, i);
+        if (before.trim().isNotEmpty) {
+          chunks.add((css: before, scheme: null, media: outerMedia));
+        }
+        chunks.add((
+          css: css.substring(openBrace + 1, closeBrace),
+          scheme: parsed.scheme,
+          media: combined,
+        ));
+        chunkStart = closeBrace + 1;
+        changed = true;
+      }
+      i = closeBrace + 1;
+      continue;
+    }
+    i++;
+  }
+
+  if (!changed) return null;
+  final tail = css.substring(chunkStart);
+  if (tail.trim().isNotEmpty) {
+    chunks.add((css: tail, scheme: null, media: outerMedia));
+  }
+  return chunks;
+}
+
+void _rewriteColorSchemeStyles(dom.Element root, String activeScheme) {
+  for (final el in root.querySelectorAll('style').toList()) {
+    final parent = el.parent;
+    if (parent == null) continue;
+    final outerMedia = el.attributes['media']?.trim();
+    final chunks = _splitColorSchemeCss(el.text, outerMedia);
+    if (chunks == null) continue;
+    final idx = parent.nodes.indexOf(el);
+    if (idx < 0) continue;
+    final replacements = <dom.Element>[
+      for (final chunk in chunks)
+        () {
+          final node = dom.Element.tag('style')..text = chunk.css;
+          if (chunk.scheme != null) {
+            final baseMedia = chunk.media ?? 'all';
+            node.attributes['data-tgw-scheme'] = chunk.scheme!;
+            node.attributes['data-tgw-media'] = baseMedia;
+            node.attributes['media'] = chunk.scheme == activeScheme
+                ? baseMedia
+                : 'not all';
+          } else if (chunk.media != null && chunk.media!.isNotEmpty) {
+            node.attributes['media'] = chunk.media!;
+          }
+          return node;
+        }(),
+    ];
+    parent.nodes.replaceRange(idx, idx + 1, replacements);
+  }
+}
+
 /// Предварительная чистка HTML виджета до загрузки: то же, что делает шим, но
 /// раньше парсера браузера — `<link rel=dns-prefetch>` или `meta refresh` из
 /// статического HTML иначе успели бы сработать до `MutationObserver`.
@@ -55,7 +279,7 @@ const Set<String> tgWidgetBannedTags = {
   Map<String, String> htmlAttrs,
   Map<String, String> bodyAttrs,
 })
-sanitizeTgWidgetHtml(String html) {
+sanitizeTgWidgetHtml(String html, {String? colorScheme}) {
   final doc = html_parser.parse(html);
   void clean(dom.Element root) {
     for (final el in root.querySelectorAll('*').toList()) {
@@ -90,6 +314,11 @@ sanitizeTgWidgetHtml(String html) {
   final body = doc.body;
   if (head != null) clean(head);
   if (body != null) clean(body);
+  if (colorScheme != null) {
+    final activeScheme = colorScheme == 'dark' ? 'dark' : 'light';
+    if (head != null) _rewriteColorSchemeStyles(head, activeScheme);
+    if (body != null) _rewriteColorSchemeStyles(body, activeScheme);
+  }
   Map<String, String> safeAttrs(dom.Element? el) => {
     for (final e in (el?.attributes ?? const {}).entries)
       if (const {
@@ -138,7 +367,8 @@ String buildTgWidgetDocument({
   String colorScheme = 'light',
   bool expanded = false,
 }) {
-  final clean = sanitizeTgWidgetHtml(widgetHtml);
+  final scheme = colorScheme == 'dark' ? 'dark' : 'light';
+  final clean = sanitizeTgWidgetHtml(widgetHtml, colorScheme: scheme);
   final shim = tgWidgetShimSource.replaceFirst(
     '__TGW_CFG__',
     tgWidgetScriptJson(config),
@@ -149,6 +379,7 @@ String buildTgWidgetDocument({
   htmlAttrs['class'] = existingClass.isEmpty
       ? modeClass
       : '$existingClass $modeClass';
+  htmlAttrs['data-theme'] = scheme;
   final baseCss = expanded
       ? 'html{height:100%;overflow:auto;background:transparent;'
             '-webkit-text-size-adjust:100%;-webkit-touch-callout:none;'
@@ -736,6 +967,17 @@ const String tgWidgetShimSource = r'''
     return origSetInterval.apply(W, args);
   });
   var COLOR_META = D.querySelector('meta[name="color-scheme"]');
+  function applyColorScheme(scheme) {
+    var sc = scheme === 'dark' ? 'dark' : 'light';
+    origSetAttr.call(D.documentElement, 'data-theme', sc);
+    var styles = D.querySelectorAll('style[data-tgw-scheme]');
+    for (var i = 0; i < styles.length; i++) {
+      var el = styles[i];
+      var target = origGetAttr.call(el, 'data-tgw-scheme');
+      var base = origGetAttr.call(el, 'data-tgw-media') || 'all';
+      origSetAttr.call(el, 'media', target === sc ? base : 'not all');
+    }
+  }
 
   // ---------- видимость ----------
   lockGetter(D, 'hidden', function () { return !S.isActive; });
@@ -760,6 +1002,7 @@ const String tgWidgetShimSource = r'''
         S.themeParams = Object.freeze(Object.assign({}, m.themeParams));
         applyCss(m.css);
         if (COLOR_META) origSetAttr.call(COLOR_META, 'content', m.colorScheme);
+        applyColorScheme(m.colorScheme);
         fire('themeChanged');
         break;
       case 'active':
@@ -774,6 +1017,7 @@ const String tgWidgetShimSource = r'''
         S.inset = Object.freeze(Object.assign({ top: 0, right: 0, bottom: 0, left: 0, cornerRight: 0, cornerLeft: 0 }, m.inset));
         applyCss(m.css);
         fire('contentSafeAreaChanged');
+        if (origRaf) origRaf.call(W, measure); else measure();
         break;
       case 'result':
         var p = pending[m.id]; if (!p) break;

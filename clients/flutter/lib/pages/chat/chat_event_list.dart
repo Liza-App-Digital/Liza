@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import 'package:matrix/matrix.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 
 import 'package:liza/config/themes.dart';
@@ -9,6 +10,7 @@ import 'package:liza/pages/chat/capsule_upload_widget.dart';
 import 'package:liza/pages/chat/chat.dart';
 import 'package:liza/pages/chat/events/gallery.dart';
 import 'package:liza/pages/chat/events/message.dart';
+import 'package:liza/pages/chat/events/message_dissolve.dart';
 import 'package:liza/pages/chat/typing_indicators.dart';
 import 'package:liza/utils/account_config.dart';
 import 'package:liza/utils/chat_topology.dart';
@@ -50,9 +52,22 @@ class ChatEventList extends StatelessWidget {
 
     final horizontalPadding = LizaThemes.isColumnMode(context) ? 8.0 : 0.0;
 
-    final events = timeline.events.filterByVisibleInGui(
+    final dissolve = MessageDissolveCoordinator.maybeOf(controller);
+    var liveEvents = timeline.events.filterByVisibleInGui(
       threadId: controller.activeThreadId,
     );
+    if (dissolve != null && dissolve.hasActive) {
+      liveEvents = liveEvents
+          .where((e) => !dissolve.isOptimisticallyRedacted(e.eventId))
+          .toList();
+    }
+    final events = dissolve != null && dissolve.dissolving.isNotEmpty
+        ? mergeDissolvingEvents(
+            visibleEvents: liveEvents,
+            rawTimelineEvents: timeline.events,
+            dissolving: dissolve.dissolving,
+          )
+        : liveEvents;
     final animateInEventIndex = controller.animateInEventIndex;
     final onReadVersion = controller.readVersionObserver(timeline);
 
@@ -60,14 +75,16 @@ class ChatEventList extends StatelessWidget {
     // ListView's findChildIndexCallback
     final thisEventsKeyMap = <String, int>{};
     for (var i = 0; i < events.length; i++) {
-      thisEventsKeyMap[events[i].eventId] = i;
+      final id = events[i].eventId;
+      final keyId = dissolve?.isDissolving(id) == true ? 'dissolve_$id' : id;
+      thisEventsKeyMap[keyId] = i;
     }
 
     // Альбомы (media-v-format.md §8.5): в ленте рисуется только anchor — он
     // рендерит сетку всех элементов через `GalleryBubble`, остальные члены
     // скрыты. Аватарка прочтения и отсечка «Непрочитанное», севшие на скрытый
     // член, переносятся на anchor (см. mergeGalleryReadReceipts).
-    final gallerySkipToAnchor = galleryAnchorMap(events);
+    final gallerySkipToAnchor = galleryAnchorMap(liveEvents);
     final readMarkerRowId =
         gallerySkipToAnchor[controller.readMarkerEventId] ??
         controller.readMarkerEventId;
@@ -189,6 +206,15 @@ class ChatEventList extends StatelessWidget {
 
           // The message at this index:
           final event = events[i];
+          final dissolvingData = dissolve?.dataOf(event.eventId);
+          if (dissolvingData != null) {
+            return MessageDissolveTile(
+              key: ValueKey('dissolve_${event.eventId}'),
+              data: dissolvingData,
+              onCompleted: () => controller.finishDissolving(event.eventId),
+            );
+          }
+
           // Не-anchor событие альбома — строка скрыта, сетку рисует
           // anchor (media-v-format.md §8.5).
           if (gallerySkipToAnchor.containsKey(event.eventId)) {
@@ -200,8 +226,21 @@ class ChatEventList extends StatelessWidget {
               timeline.events.length > animateInEventIndex &&
               event == timeline.events[animateInEventIndex];
 
-          final nextEvent = i + 1 < events.length ? events[i + 1] : null;
-          final previousEvent = i > 0 ? events[i - 1] : null;
+          Event? nearestLive(int start, int step) {
+            for (
+              var idx = start;
+              idx >= 0 && idx < events.length;
+              idx += step
+            ) {
+              if (dissolve?.isDissolving(events[idx].eventId) != true) {
+                return events[idx];
+              }
+            }
+            return null;
+          }
+
+          final nextEvent = nearestLive(i + 1, 1);
+          final previousEvent = nearestLive(i - 1, -1);
 
           // Collapsed state event
           final canExpand =

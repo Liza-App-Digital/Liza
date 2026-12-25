@@ -69,6 +69,20 @@ import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/share_scaffold_dialog.dart';
 import 'package:liza/widgets/app_toast.dart';
 
+/// Безопасное декодирование параметра маршрута (`roomid`, `event`):
+/// если браузер/роутер передал `%3A` или `%24` в URL-кодированном виде
+/// (например, `#/rooms/!id%3Aserver?event=%24ev`), возвращаем канонический
+/// идентификатор `!id:server` / `$ev`. Повторный вызов на уже декодированной
+/// строке идемпотентен.
+String decodeRouteIdentifier(String raw) {
+  if (!raw.contains('%')) return raw;
+  try {
+    return Uri.decodeComponent(raw);
+  } catch (_) {
+    return raw;
+  }
+}
+
 abstract class AppRoutes {
   /// Канонический адрес витрины MCP-подключений.
   ///
@@ -661,6 +675,13 @@ abstract class AppRoutes {
             GoRoute(
               path: ':roomid',
               pageBuilder: (context, state) {
+                final roomId = decodeRouteIdentifier(
+                  state.pathParameters['roomid']!,
+                );
+                final rawEvent = state.uri.queryParameters['event'];
+                final eventId = rawEvent == null
+                    ? null
+                    : decodeRouteIdentifier(rawEvent);
                 final body = state.uri.queryParameters['body'];
                 var shareItems = state.extra is List<ShareItem>
                     ? state.extra as List<ShareItem>
@@ -673,9 +694,9 @@ abstract class AppRoutes {
                   context,
                   state,
                   ChatPage(
-                    roomId: state.pathParameters['roomid']!,
+                    roomId: roomId,
                     shareItems: shareItems,
-                    eventId: state.uri.queryParameters['event'],
+                    eventId: eventId,
                   ),
                 );
               },
@@ -760,6 +781,8 @@ abstract class AppRoutes {
                         state,
                         ChatMembersPage(
                           roomId: state.pathParameters['roomid']!,
+                          companyRoster:
+                              state.uri.queryParameters['company'] == '1',
                         ),
                       ),
                       redirect: loggedOutRedirect,

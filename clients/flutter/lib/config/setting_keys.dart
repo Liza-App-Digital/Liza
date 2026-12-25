@@ -42,7 +42,7 @@ enum AppSettings<T> {
   pushNotificationsPusherFormat<String>('pushNotificationsPusherFormat', ''),
   renderHtml<bool>('chat.fluffy.renderHtml', false),
   fontSizeFactor<double>('chat.fluffy.font_size_factor', 1.0),
-  hideRedactedEvents<bool>('chat.fluffy.hideRedactedEvents', false),
+  hideRedactedEvents<bool>('chat.fluffy.hideRedactedEvents', true),
   hideUnknownEvents<bool>('chat.fluffy.hideUnknownEvents', true),
   separateChatTypes<bool>('chat.fluffy.separateChatTypes', true),
   autoplayImages<bool>('chat.fluffy.autoplay_images', true),

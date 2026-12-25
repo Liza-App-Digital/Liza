@@ -264,11 +264,18 @@ class HistoryImportPlan {
   int get total => _items.length;
   int get service => total - preserved;
   int get missingKeys => missingKeyEventIds.length;
+  int get missingFileEvents => missingFileEventIds.length;
 
-  bool get _canImportItems => total > 0 && !truncated && missingFiles == 0;
-  bool get canStart => _canImportItems && missingKeys == 0;
+  bool get _canImportItems => total > 0 && !truncated;
+  bool get canStart =>
+      _canImportItems && missingKeys == 0 && missingFiles == 0;
   bool get canSkipMissingKeys =>
-      _canImportItems && missingKeys > 0 && !_hasDecryptionFailure;
+      _canImportItems &&
+      missingFiles == 0 &&
+      missingKeys > 0 &&
+      !_hasDecryptionFailure;
+  bool get canSkipUnavailable =>
+      _canImportItems && (missingKeys > 0 || missingFiles > 0);
 }
 
 class HistoryImportOperation {
@@ -536,7 +543,7 @@ class HistoryImportService {
               backupRequests,
             );
           } on HistoryImportException catch (error) {
-            // Ошибки проверки комнаты, целостности и повторов нельзя пропускать.
+            // Ошибки проверки комнаты, целостности и повторов отличаем от отсутствия ключа.
             if (error is! _MissingSourceKey) hasDecryptionFailure = true;
             missingKeyIds.add(raw.eventId);
             final sessionId = raw.content['session_id'];
@@ -679,9 +686,14 @@ class HistoryImportService {
   Future<HistoryImportOperation> execute(
     HistoryImportPlan plan, {
     bool skipMissingKeys = false,
+    bool skipUnavailable = false,
     void Function(int done, int total)? onProgress,
   }) => _safe(() async {
-    final ready = skipMissingKeys ? plan.canSkipMissingKeys : plan.canStart;
+    final ready = skipUnavailable
+        ? plan.canSkipUnavailable
+        : skipMissingKeys
+        ? plan.canSkipMissingKeys
+        : plan.canStart;
     if (!identical(plan._client, _client) || !ready) {
       throw const HistoryImportException('not_ready');
     }

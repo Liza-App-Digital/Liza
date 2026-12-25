@@ -312,7 +312,9 @@ abstract class ClientManager {
 
   static void sendInitNotification(String title, String body) async {
     if (kIsWeb) {
-      html.Notification(title, body: body);
+      if (html.Notification.supported) {
+        html.Notification(title, body: body);
+      }
       return;
     }
     if (Platform.isLinux) {

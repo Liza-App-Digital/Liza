@@ -13,7 +13,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/pages/chat_list/chat_list_body.dart';
+import 'package:liza/pages/chat_list/chat_list_filter_row.dart';
+import 'package:liza/pages/chat_list/company_context_bar.dart';
 import 'package:liza/pages/chat_list/dummy_chat_list_item.dart';
+import 'package:liza/pages/stories/stories_bar.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 
@@ -23,6 +26,7 @@ import '../../utils/test_client.dart';
 const _north = '!north:example.com';
 const _south = '!south:example.com';
 const _chat = '!team:example.com';
+const _colleague = '@colleague:example.com';
 
 class _Api extends FakeMatrixApi {
   final lastPage = Completer<http.Response>();
@@ -56,7 +60,7 @@ class _Directory extends StubFederatedSearch {
   ) async {
     if (fail) throw const CompanyScopeFetchException('offline');
     if (spaceId == _south) await gate.future;
-    return (members: <String>{}, agents: <String>{});
+    return (members: {_colleague}, agents: <String>{});
   }
 }
 
@@ -83,7 +87,14 @@ class _Controller extends ChatListController {
   @override
   bool get mounted => host.mounted;
   @override
-  String? get activeChat => null;
+  String? activeChat;
+  int closed = 0;
+  @override
+  void closeUnrelatedChat() {
+    closed++;
+    activeChat = null;
+  }
+
   @override
   void setState(VoidCallback fn) => update(fn);
 }
@@ -99,10 +110,15 @@ typedef _CompanyScenario =
     );
 
 void main() {
-  void testCompanies(String description, _CompanyScenario verify) {
+  void testCompanies(
+    String description,
+    _CompanyScenario verify, {
+    bool includeHub = false,
+    TestVariant<Object?> variant = const DefaultTestVariant(),
+  }) {
     testWidgets(description, (tester) async {
       SharedPreferences.setMockInitialValues({
-        AppSettings.showPresences.key: false,
+        AppSettings.showPresences.key: includeHub,
       });
       await AppSettings.init(loadWebConfigFile: false);
       final api = _Api();
@@ -112,6 +128,7 @@ void main() {
         if (client.prevBatch == null) {
           await client.oneShotSync(timeout: Duration.zero);
         }
+        if (includeHub) client.rooms.clear();
         return client;
       }))!;
       for (final id in [_north, _south]) {
@@ -147,7 +164,9 @@ void main() {
           StatefulBuilder(
             builder: (context, update) {
               final c = controller ??= _Controller(context, update);
-              if (c.activeSpaceId == null) return const SizedBox.shrink();
+              if (!includeHub && c.activeSpaceId == null) {
+                return const SizedBox.shrink();
+              }
               return Scaffold(body: ChatListViewBody(c));
             },
           ),
@@ -172,11 +191,11 @@ void main() {
         await tester.pump(const Duration(seconds: 2));
         await tester.runAsync(() => client.dispose(closeDatabase: true));
       }
-    });
+    }, variant: variant);
   }
 
   testCompanies(
-    'При переходе с «Каналов» в другую компанию видны «Все» и обычный чат',
+    'Сторис и фильтры только на главной, «Каналы» не скрывают чаты компаний',
     (tester, c, client, api, directory, pumpResponses) async {
       tester.view.physicalSize = const Size(340, 650);
       tester.view.devicePixelRatio = 1;
@@ -191,25 +210,73 @@ void main() {
       );
       directory.gate.complete();
       api.lastPage.complete(http.Response('{"rooms":[]}', 200));
+      const dmId = '!colleague:example.com';
+      client.rooms.add(
+        Room(id: dmId, client: client, membership: Membership.join)
+          ..partial = false,
+      );
+      client.accountData['m.direct'] = BasicEvent(
+        type: 'm.direct',
+        content: {
+          _colleague: [dmId],
+        },
+      );
+      c.clearActiveSpace();
+      await pumpResponses();
+      final dm = find.byKey(const Key('chat_list_item_$dmId'));
+      expect(dm, findsOneWidget);
+      expect(find.byType(StoriesBar), findsOneWidget);
+      expect(find.byType(ChatListFilterRow), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Каналы'),
+        180,
+        scrollable: find.descendant(
+          of: find.byType(ChatListFilterRow),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await pumpResponses();
+      await tester.tap(find.text('Каналы'));
+      await pumpResponses();
+      expect(c.activeFilter, ActiveFilter.channels);
+
       c.setActiveSpace(_north);
       await pumpResponses();
-      await tester.drag(
-        find.byType(ReorderableListView),
-        const Offset(-350, 0),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Каналы'));
-      await tester.pumpAndSettle();
-      expect(c.activeFilter, ActiveFilter.channels);
-      expect(find.text('Все').hitTestable(), findsNothing);
+      expect(find.byType(CompanyContextBar), findsOneWidget);
+      expect(dm, findsNothing);
+      expect(find.byType(StoriesBar), findsNothing);
+      expect(find.byType(ChatListFilterRow), findsNothing);
+      expect(find.byKey(const Key('chat_list_item_$_chat')), findsNothing);
 
       c.setActiveSpace(_south);
       await pumpResponses();
       expect(c.activeFilter, ActiveFilter.allChats);
-      expect(find.text('Все').hitTestable(), findsOneWidget);
+      expect(dm, findsNothing);
+      expect(find.byType(StoriesBar), findsNothing);
+      expect(find.byType(ChatListFilterRow), findsNothing);
       expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
       expect(find.text('Нет чатов'), findsNothing);
+
+      // Даже запоздалый выбор фильтра из общего раздела не прячет рабочий чат.
+      c.setActiveFilter(ActiveFilter.channels);
+      await pumpResponses();
+      expect(c.filteredRooms.map((room) => room.id), contains(_chat));
+      expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
+      expect(find.byType(ChatListFilterRow), findsNothing);
+
+      c.clearActiveSpace();
+      await pumpResponses();
+      expect(dm, findsOneWidget);
+      expect(find.byType(StoriesBar), findsOneWidget);
+      expect(find.text('Все').hitTestable(), findsOneWidget);
     },
+    includeHub: true,
+    variant: TargetPlatformVariant(const {
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
   );
 
   testCompanies(
@@ -254,8 +321,10 @@ void main() {
         membership: Membership.join,
       )..partial = false;
       client.rooms.add(joined);
+      c.activeChat = _chat;
       c.setActiveSpace(_south);
       await pumpResponses();
+      expect(c.closed, 0);
       expect(find.byKey(const Key('chat_list_item_$_chat')), findsOneWidget);
       expect(spinner, findsNothing);
       expect(empty, findsNothing);
@@ -272,6 +341,7 @@ void main() {
 
       c.setActiveSpace(_north);
       await pumpResponses();
+      expect(c.closed, 1);
       expect(empty, findsOneWidget);
       expect(tester.getSize(empty).height, lessThan(30));
       expect(find.byType(DummyChatListItem), findsNothing);
@@ -310,15 +380,26 @@ void main() {
       expect(empty, findsNothing);
 
       directory.fail = true;
-      c.setActiveSpace(_north);
+      c.setActiveSpace(_south);
       await pumpResponses();
-      expect(chat, findsNothing);
+      expect(chat, findsOneWidget);
+      expect(c.activeSpaceScopeError, isTrue);
+      expect(
+        find.byKey(const ValueKey('company_search_scope_error')),
+        findsNothing,
+      );
+      c.isSearchMode = true;
+      c.searchController.text = 'Team';
+      c.setState(() {});
+      await pumpResponses();
       expect(
         find.byKey(const ValueKey('company_search_scope_error')),
         findsOneWidget,
       );
-      expect(empty, findsNothing);
-      expect(spinner, findsNothing);
+      directory.fail = false;
+      await tester.tap(find.text('Повторить'));
+      await pumpResponses();
+      expect(c.activeSpaceScopeError, isFalse);
     },
   );
 }

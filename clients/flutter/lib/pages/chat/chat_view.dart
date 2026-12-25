@@ -485,7 +485,9 @@ class ChatView extends StatelessWidget {
                                 ),
                               )
                             else if (showUpdateReadOnlyBar(controller.room))
-                              const UpdateReadOnlyBar()
+                              AppToastAnchor.composer(
+                                child: const UpdateReadOnlyBar(),
+                              )
                             else if (controller.room.canSendDefaultMessages &&
                                 controller.room.membership == Membership.join)
                               Container(

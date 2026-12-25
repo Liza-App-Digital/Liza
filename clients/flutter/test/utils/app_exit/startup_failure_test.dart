@@ -16,6 +16,7 @@ import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/cipher.dart';
 import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/db_file_guard.dart';
+import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/utils/startup_gate.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -294,5 +295,69 @@ void main() {
       await tester.pump(const Duration(minutes: 5));
       expect(retries, 0);
     });
+
+    // AC:RL-startup-never-silent-exit/11
+    test('macOS: существующий пароль мигрируется в first_unlock и сохраняет старый ключ', () async {
+      final dir = Directory.systemTemp.createTempSync('keychain-migrate');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      PathProviderPlatform.instance = _Paths(dir.path);
+      FlutterSecureStorage.setMockInitialValues({
+        'database_password': 'legacy-secret-pw',
+      });
+      SharedPreferences.setMockInitialValues({});
+      resetLockedBootCountedForTest();
+      final prev = useMacOsFirstUnlockMigration;
+      useMacOsFirstUnlockMigration = true;
+      addTearDown(() => useMacOsFirstUnlockMigration = prev);
+
+      final pw1 = await getDatabaseCipher();
+      expect(pw1, 'legacy-secret-pw');
+      const storage = FlutterSecureStorage();
+      expect(
+        await storage.read(key: 'database_password_after_first_unlock'),
+        'legacy-secret-pw',
+      );
+      expect(await storage.read(key: 'database_password'), 'legacy-secret-pw');
+    });
+
+    // AC:RL-startup-never-silent-exit/12
+    testWidgets(
+      'macOS -25308: не сдаётся после 30 минут сна, мгновенно повторяет на '
+      'разблокировке/пробуждении и не показывает ложную подсказку во сне',
+      (tester) async {
+        ScreenLockState.reset();
+        ScreenLockState.update(true);
+        ClientManager.initializationError = locked;
+        var retries = 0;
+        await tester.pumpWidget(
+          StartupFailureApp(
+            locale: const Locale('ru'),
+            onRetry: () async {
+              retries++;
+              if (ScreenLockState.isLocked) throw locked;
+            },
+          ),
+        );
+        // Спустя 35 минут (дольше старого 30-минутного потолка) автоповтор жив,
+        // а пугающая подсказка «через 10 минут» во сне не закрепляется.
+        await tester.pump(const Duration(minutes: 35));
+        await tester.pump();
+        final beforeWake = retries;
+        expect(beforeWake, greaterThan(18));
+        expect(find.textContaining('через 10 минут'), findsNothing);
+
+        // Пробуждение/разблокировка экрана сразу триггерит повтор.
+        ScreenLockState.update(false);
+        await tester.pump();
+        expect(retries, beforeWake + 1);
+
+        // Повторный wake тоже триггерит.
+        ScreenLockState.notifyWake();
+        await tester.pump();
+        expect(retries, beforeWake + 2);
+        await tester.pumpWidget(const SizedBox());
+        ScreenLockState.reset();
+      },
+    );
   });
 }

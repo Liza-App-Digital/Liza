@@ -1,5 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
+import 'package:liza/utils/web_ios_keyboard_fix.dart';
 
 /// Канал, которым родитель подаёт в [CodeInput] код извне (СМС от системы).
 /// Код идёт тем же путём, что вставка из буфера, — второго пути заполнения
@@ -63,7 +66,13 @@ class _CodeInputState extends State<CodeInput> {
       });
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && widget.enabled && widget.autofocus) {
+      if (mounted &&
+          widget.enabled &&
+          widget.autofocus &&
+          shouldAutofocusAuthInput(
+            isWeb: kIsWeb,
+            platform: defaultTargetPlatform,
+          )) {
         _nodes.first.requestFocus();
       }
     });
@@ -215,11 +224,16 @@ class _CodeInputState extends State<CodeInput> {
                   width: cellWidth,
                   child: Focus(
                     onKeyEvent: (_, event) => _onKey(index, event),
-                    child: TextField(
-                      controller: _controllers[index],
-                      focusNode: _nodes[index],
-                      enabled: widget.enabled,
-                      textAlign: TextAlign.center,
+                    child: Listener(
+                      onPointerUp: (_) =>
+                          reopenWebIosKeyboardIfClosed(_nodes[index]),
+                      child: TextField(
+                        controller: _controllers[index],
+                        focusNode: _nodes[index],
+                        enabled: widget.enabled,
+                        onTap: () =>
+                            reopenWebIosKeyboardIfClosed(_nodes[index]),
+                        textAlign: TextAlign.center,
                       keyboardType: TextInputType.number,
                       // Подсказка кода из СМС (iOS «Из сообщений») — только у
                       // первой ячейки: на всех шести система предлагала бы код
@@ -239,6 +253,7 @@ class _CodeInputState extends State<CodeInput> {
                       ),
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       onChanged: (value) => _onChanged(index, value),
+                    ),
                     ),
                   ),
                 ),

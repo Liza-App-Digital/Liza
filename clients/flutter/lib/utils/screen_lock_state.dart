@@ -16,12 +16,25 @@ import 'package:flutter/foundation.dart';
 abstract final class ScreenLockState {
   static final ValueNotifier<bool> locked = ValueNotifier<bool>(false);
 
+  /// Счётчик событий пробуждения системы/экрана (macOS `didWakeNotification` /
+  /// `screensDidWakeNotification`): позволяет экрану повтора старта мгновенно
+  /// перепроверить Keychain сразу после пробуждения Мака, даже если окно Лизы
+  /// оставалось видимым и Flutter не получил `AppLifecycleState.resumed`.
+  static final ValueNotifier<int> wakeCounter = ValueNotifier<int>(0);
+
   static bool get isLocked => locked.value;
 
   static void update(bool value) {
     if (locked.value != value) locked.value = value;
   }
 
+  static void notifyWake() {
+    wakeCounter.value++;
+  }
+
   @visibleForTesting
-  static void reset() => locked.value = false;
+  static void reset() {
+    locked.value = false;
+    wakeCounter.value = 0;
+  }
 }

@@ -139,23 +139,30 @@ void main() {
     });
 
     // AC:RL-bot-api-client-compat/4
-    test('обычные/чужие удаления и живой notice остаются видимыми', () {
-      for (final ordinary in [
-        event(reason: null),
-        event(reason: 'обычное удаление'),
-        event(deletionSender: '@moderator:example.invalid'),
-        event(redacted: false),
-      ]) {
-        expect(ordinary.isRedactedBotDraft, isFalse);
-        expect(ordinary.isVisibleInGui, isTrue);
-        expect([ordinary].filterByVisibleInGui(), [ordinary]);
-        expect(previewEventFrom([ordinary]), same(ordinary));
-      }
-      expect(event(type: EventTypes.RoomName).isRedactedBotDraft, isFalse);
-      expect(
-        event(deletionType: EventTypes.Message).isRedactedBotDraft,
-        isFalse,
-      );
-    });
+    test(
+      'обычные/чужие удаления не считаются черновиком, но скрываются; живой notice остаётся видимым',
+      () {
+        for (final ordinaryRedacted in [
+          event(reason: null),
+          event(reason: 'обычное удаление'),
+          event(deletionSender: '@moderator:example.invalid'),
+        ]) {
+          expect(ordinaryRedacted.isRedactedBotDraft, isFalse);
+          expect(ordinaryRedacted.isVisibleInGui, isFalse);
+          expect([ordinaryRedacted].filterByVisibleInGui(), isEmpty);
+          expect(previewEventFrom([ordinaryRedacted]), isNull);
+        }
+        final live = event(redacted: false);
+        expect(live.isRedactedBotDraft, isFalse);
+        expect(live.isVisibleInGui, isTrue);
+        expect([live].filterByVisibleInGui(), [live]);
+        expect(previewEventFrom([live]), same(live));
+        expect(event(type: EventTypes.RoomName).isRedactedBotDraft, isFalse);
+        expect(
+          event(deletionType: EventTypes.Message).isRedactedBotDraft,
+          isFalse,
+        );
+      },
+    );
   });
 }

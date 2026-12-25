@@ -74,7 +74,9 @@ class ChatListViewBody extends StatelessWidget {
       activeSpaceId: activeSpace,
     );
     final effectiveFilter = normalizeFilterForScope(
-      current: controller.activeFilter,
+      current: activeSpace == null
+          ? controller.activeFilter
+          : ActiveFilter.allChats,
       showCompanies: showCompaniesChip,
       showChannels: ownIsDeveloper(client),
     );
@@ -177,14 +179,10 @@ class ChatListViewBody extends StatelessWidget {
                       .toLowerCase()
                       .contains(filter);
                 }
-                return effectiveFilter == ActiveFilter.allChats ||
-                    (effectiveFilter == ActiveFilter.groups &&
-                        !channel &&
-                        child.roomType != 'm.space') ||
-                    (effectiveFilter == ActiveFilter.channels && channel);
+                return true;
               }).toList();
         final showNewRequestRow =
-            controller.canRequestLiza &&
+            activeSpace == null &&
             shouldShowNewRequestRow(
               effectiveFilter,
               isSearchMode: controller.isSearchMode,
@@ -245,9 +243,16 @@ class ChatListViewBody extends StatelessWidget {
                         onAction: controller.onCompanyAction,
                         memberCount: controller.inSubspace
                             ? activeSpaceRoom.summary.mJoinedMemberCount
-                            : controller.activeSpaceMembers?.length,
+                            : controller.activeSpaceMembers
+                                  ?.where(
+                                    (id) => !activeSpaceRoom
+                                        .isMemberHiddenForMe(id),
+                                  )
+                                  .length,
                       ),
-                    if (activeSpace != null && controller.activeSpaceScopeError)
+                    if (activeSpace != null &&
+                        controller.isSearchMode &&
+                        controller.activeSpaceScopeError)
                       Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 16,
@@ -261,7 +266,7 @@ class ChatListViewBody extends StatelessWidget {
                               color: theme.colorScheme.error,
                             ),
                             title: Text(
-                              L10n.of(context).companyScopeLoadFailed,
+                              controller.scopeFailure!.label(L10n.of(context)),
                             ),
                             trailing: TextButton(
                               onPressed: controller.reloadActiveSpaceScope,
@@ -291,25 +296,15 @@ class ChatListViewBody extends StatelessWidget {
                         onUserTap: (userId) =>
                             _openDirectChat(context, client, userId),
                       ),
-                    if (!controller.isSearchMode &&
+                    if (activeSpace == null &&
+                        !controller.isSearchMode &&
                         AppSettings.showPresences.value)
-                      StoriesBar(
-                        key: ValueKey('storiesBar:${activeSpace ?? 'hub'}'),
-                        allowedUserIds: activeSpace == null
-                            ? null
-                            : (controller.activeSpaceMembers ??
-                                  const <String>{}),
-                        allowedAgentIds: activeSpace == null
-                            ? null
-                            : (controller.activeSpaceAgents ??
-                                  const <String>{}),
-                        allowedChannelIds: activeSpace == null
-                            ? null
-                            : controller.activeSpaceSubtreeIds,
-                      ),
-                    if (client.rooms.isNotEmpty && !controller.isSearchMode)
+                      const StoriesBar(key: ValueKey('storiesBar:hub')),
+                    if (activeSpace == null &&
+                        client.rooms.isNotEmpty &&
+                        !controller.isSearchMode)
                       ChatListFilterRow(
-                        key: ValueKey('filters:${activeSpace ?? 'hub'}'),
+                        key: const ValueKey('filters:hub'),
                         activeFilter: effectiveFilter,
                         onSelected: controller.setActiveFilter,
                         store: Matrix.of(context).store,
@@ -347,8 +342,7 @@ class ChatListViewBody extends StatelessWidget {
                         rooms.isEmpty &&
                         publicChildren.isEmpty &&
                         !controller.isSearchMode &&
-                        !showCreateCompanyRow &&
-                        !controller.activeSpaceScopeError)
+                        !showCreateCompanyRow)
                       _listStatus(context, client),
                   ]),
                 ),

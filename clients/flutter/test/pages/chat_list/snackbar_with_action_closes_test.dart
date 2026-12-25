@@ -1,6 +1,6 @@
-// Плашка с кнопкой гаснет сама. С Flutter 3.47 SnackBar с action по умолчанию
-// висит до нажатия (`persist = action != null`): «Чат перемещён в архив»
-// перекрывала поле ввода в открытом чате (жалоба 21.12, сборка 3836).
+// Плашка с кнопкой гаснет сама и не перекрывает поле ввода. Все интерактивные
+// плашки работают через единый AppToast с конечным таймером и позиционированием
+// над композером (жалоба 21.12, сборка 3836).
 //
 // ledger:RL-personal-archive
 // guard.render:real-widget
@@ -13,8 +13,11 @@ import 'package:go_router/go_router.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 void main() {
+  tearDown(dismissActiveAppToast);
+
   Future<void> showBar(WidgetTester tester) async {
     late BuildContext listContext;
     final router = GoRouter(
@@ -49,6 +52,8 @@ void main() {
     showChatArchivedSnackBar(listContext);
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(AppToastPill), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
     expect(find.text('Чат перемещён в архив'), findsOneWidget);
     // Сразу открыли чат — список размонтирован, плашка ещё видна.
     router.go('/chat');
@@ -64,40 +69,48 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(find.text('Чат перемещён в архив'), findsNothing);
+    expect(find.byType(AppToastPill), findsNothing);
   });
 
   testWidgets('AC:RL-personal-archive/13 кнопка «Архив» работает и после ухода '
       'со списка', (tester) async {
     await showBar(tester);
-    await tester.tap(find.widgetWithText(SnackBarAction, 'Архив'));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppToastPill),
+        matching: find.text('Архив'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('экран архива'), findsOneWidget);
+    expect(find.byType(AppToastPill), findsNothing);
   });
 
-  test(
-    'AC:RL-personal-archive/13 у каждой плашки с кнопкой persist задан явно',
-    () {
-      final missing = <String>[];
-      var found = 0;
-      for (final file in Directory('lib').listSync(recursive: true)) {
-        if (file is! File || !file.path.endsWith('.dart')) continue;
-        final parts = file.readAsStringSync().split(RegExp(r'\bSnackBar\('));
-        for (final part in parts.skip(1)) {
-          // Тело вызова — до парной закрывающей скобки.
-          var depth = 1, end = 0;
-          while (depth > 0 && end < part.length) {
-            if (part[end] == '(') depth++;
-            if (part[end] == ')') depth--;
-            end++;
-          }
-          final body = part.substring(0, end);
-          if (!body.contains('SnackBarAction(')) continue;
-          found++;
-          if (!body.contains('persist:')) missing.add(file.path);
-        }
+  test('AC:RL-personal-archive/13 все плашки с кнопками переведены на AppToast '
+      '(а fallback SnackBar имеет явный persist: false)', () {
+    final missingPersist = <String>[];
+    var actionToasts = 0;
+    for (final file in Directory('lib').listSync(recursive: true)) {
+      if (file is! File || !file.path.endsWith('.dart')) continue;
+      final rel = file.path.replaceAll('\\', '/');
+      final content = file.readAsStringSync();
+      if (rel != 'lib/widgets/app_toast.dart') {
+        actionToasts += RegExp(r'\bactionLabel\s*:').allMatches(content).length;
       }
-      expect(found, greaterThanOrEqualTo(3));
-      expect(missing, isEmpty);
-    },
-  );
+      final parts = content.split(RegExp(r'\bSnackBar\('));
+      for (final part in parts.skip(1)) {
+        var depth = 1, end = 0;
+        while (depth > 0 && end < part.length) {
+          if (part[end] == '(') depth++;
+          if (part[end] == ')') depth--;
+          end++;
+        }
+        final body = part.substring(0, end);
+        if (!body.contains('SnackBarAction(')) continue;
+        if (!body.contains('persist: false')) missingPersist.add(rel);
+      }
+    }
+    expect(actionToasts, greaterThanOrEqualTo(3));
+    expect(missingPersist, isEmpty);
+  });
 }

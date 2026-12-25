@@ -1,8 +1,31 @@
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/invite_contacts.dart';
+
+enum CompanyLoadFailure {
+  space,
+  members,
+  agents,
+  search,
+  forbidden;
+
+  String label(L10n l10n) => switch (this) {
+    space => l10n.companyResolveFailed,
+    members => l10n.companyScopeLoadFailed,
+    agents => l10n.companyAgentsLoadFailed,
+    search => l10n.companySearchFailed,
+    forbidden => l10n.noPermission,
+  };
+}
+
+CompanyLoadFailure companyLoadFailure(Object error, CompanyLoadFailure stage) =>
+    error is CompanyScopeFetchException && error.statusCode == 403
+    ? CompanyLoadFailure.forbidden
+    : stage;
 
 /// Режим экрана приглашения — определяет, кого показывать и кого скрывать.
 enum CompanyInviteMode {
@@ -160,35 +183,17 @@ ActiveFilter normalizeFilterForScope({
   return current;
 }
 
-/// Относится ли комната [room] к выбранной компании [spaceId].
-///
-/// Группы/каналы/подпространства определяются по иерархии [subtreeRoomIds],
-/// а ЛС (у которых в Matrix нет `m.space.child`) — по принадлежности собеседника
-/// к участникам root-space [companyMemberIds] или подключённым агентам [companyAgentIds].
+/// В ленте компании важна связь самого чата с пространством. Членство
+/// собеседника и разрешение приглашать агента эту связь не создают.
 bool roomBelongsToCompany({
   required Room room,
   required String spaceId,
   required Set<String> subtreeRoomIds,
-  required Set<String>? companyMemberIds,
-  required Set<String>? companyAgentIds,
-  required String lizaMxid,
-  required bool Function(String userId) isBotOrAi,
 }) {
-  if (room.id == spaceId) return false;
-  if (!room.isDirectChat) return subtreeRoomIds.contains(room.id);
-
+  if (room.id == spaceId || !subtreeRoomIds.contains(room.id)) return false;
+  if (!room.isDirectChat) return true;
   final peer = room.directChatMatrixID;
-  if (peer == null) return false;
-  if (isServiceBotMxid(peer)) return false;
-
-  // Подключённый агент компании (из allowlist /liza/bots/available) всегда
-  // виден в её контексте — даже для ботов вне bots.liza.ru до загрузки ролей.
-  if (companyAgentIds != null && companyAgentIds.contains(peer)) return true;
-
-  // Совпадение домена и даже членство в корне не отменяют запрет реестра.
-  if (isBotOrAi(peer) || peer == lizaMxid || isAgentAddress(peer)) return false;
-  if (companyMemberIds == null) return false;
-  return companyMemberIds.contains(peer);
+  return peer != null && !isServiceBotMxid(peer);
 }
 
 /// Отфильтровать быстрые контакты приглашения по сценарию С1 / С2 / С3 (№19–23).

@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -8,13 +6,10 @@ import 'package:cross_file/cross_file.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
-import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/attachment_composer.dart';
 import 'package:liza/pages/chat/send_file_dialog.dart';
 import 'package:liza/utils/chat_topology.dart';
-import 'package:liza/utils/clipboard_paste.dart';
-import 'package:liza/utils/file_selector.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/other_party_can_receive.dart';
@@ -39,9 +34,15 @@ class FileShareItem extends ShareItem {
   FileShareItem(this.value);
 }
 
-/// Подтверждённый пользователем пакет отправки после Шага 2
-/// (`ShareScaffoldDialog`): чат открывается сразу и отправляет вложения один
-/// раз без повторного окна подтверждения.
+/// Подпись к пересылаемым извне файлам (прокидывается в `SendFileDialog`).
+class CaptionShareItem extends ShareItem {
+  final String value;
+  CaptionShareItem(this.value);
+}
+
+/// Подтверждённый пакет отправки из `ShareScaffoldDialog`: чат открывается
+/// сразу и отправляет содержимое один раз без промежуточного окна
+/// «Проверить и отправить».
 class ConfirmedShareSubmission extends ShareItem {
   final List<XFile> files;
   final List<String> texts;
@@ -142,28 +143,19 @@ Set<String> duplicateDmLocalparts(Iterable<Room> rooms) {
   };
 }
 
-enum _ShareStep { pickRecipient, reviewAndSend }
-
+/// Одношаговый пикер чата-получателя («Выбрать чат») для пересылки сообщений
+/// и входящего «Поделиться».
+///
+/// Промежуточный шаг «Проверить и отправить» намеренно убран: при пересылке
+/// выбор чата сразу отправляет сообщение и открывает чат (без зацикливания на
+/// кнопке «Назад»), а при передаче файлов сразу открывает выбранный чат с
+/// единым окном `SendFileDialog` (мозаика, подпись, сжатие, удаление, добор).
 class ShareScaffoldDialog extends StatefulWidget {
   final List<ShareItem> items;
   final String? initialCaption;
   final bool initialCompress;
 
-  /// Опциональный предвыбранный чат (используется в тестах и сценариях
-  /// прямого предпросмотра Шага 2).
-  final String? initialSelectedRoomId;
-
-  /// Пикер добора изображений для плитки «+»; подменяется в тестах.
-  @visibleForTesting
-  final Future<List<XFile>> Function(BuildContext context, int limit)
-  moreImagesPicker;
-
-  /// Пикер добора произвольных файлов; подменяется в тестах.
-  @visibleForTesting
-  final Future<List<XFile>> Function(BuildContext context, int limit)
-  moreFilesPicker;
-
-  /// Перехват подтверждённой отправки (для виджет-тестов и кастомных хостов).
+  /// Перехват отправки (для виджет-тестов и кастомных хостов).
   @visibleForTesting
   final Future<void> Function(Room room, ConfirmedShareSubmission submission)?
   onSubmit;
@@ -172,9 +164,6 @@ class ShareScaffoldDialog extends StatefulWidget {
     required this.items,
     this.initialCaption,
     this.initialCompress = true,
-    this.initialSelectedRoomId,
-    this.moreImagesPicker = selectMoreImages,
-    this.moreFilesPicker = selectMoreAnyFiles,
     this.onSubmit,
     super.key,
   });
@@ -185,33 +174,18 @@ class ShareScaffoldDialog extends StatefulWidget {
 
 class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
   final TextEditingController _filterController = TextEditingController();
-  final TextEditingController _captionController = TextEditingController();
 
-  late _ShareStep _step;
-  String? _selectedRoomId;
-  late List<XFile> _files;
-  late List<String> _texts;
-  late List<Map<String, Object?>> _contents;
-  late bool _compress;
-  bool _groupMedia = true;
-  late int _overflowCount;
-  bool _hadInitialFiles = false;
+  late final List<XFile> _files;
+  late final List<String> _texts;
+  late final List<Map<String, Object?>> _contents;
+  late final String _initialCaption;
   bool _sending = false;
-  bool _addingMore = false;
 
-  final Map<XFile, Future<Uint8List>> _previewBytes = Map.identity();
   final Map<XFile, Future<int>> _fileSizes = Map.identity();
   Future<String>? _combinedSizeFuture;
 
-  bool get _busy => _sending || _addingMore;
-
-  bool get _atLimit => _files.length >= AppConfig.maxAttachmentsPerSend;
-
   bool get _hasSendableContent =>
       _files.isNotEmpty || _texts.isNotEmpty || _contents.isNotEmpty;
-
-  Future<Uint8List> _previewBytesOf(XFile file) =>
-      _previewBytes.putIfAbsent(file, file.readAsBytes);
 
   Future<int> _fileSizeOf(XFile file) =>
       _fileSizes.putIfAbsent(file, file.length);
@@ -219,18 +193,10 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
   @override
   void initState() {
     super.initState();
-    final rawFiles = widget.items
+    _files = widget.items
         .whereType<FileShareItem>()
         .map((e) => e.value)
         .toList();
-    _hadInitialFiles = rawFiles.isNotEmpty;
-    if (rawFiles.length > AppConfig.maxAttachmentsPerSend) {
-      _files = rawFiles.sublist(0, AppConfig.maxAttachmentsPerSend);
-      _overflowCount = rawFiles.length - AppConfig.maxAttachmentsPerSend;
-    } else {
-      _files = rawFiles;
-      _overflowCount = 0;
-    }
     _texts = widget.items
         .whereType<TextShareItem>()
         .map((e) => e.value)
@@ -239,137 +205,42 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
         .whereType<ContentShareItem>()
         .map((e) => e.value)
         .toList();
-    _compress = widget.initialCompress;
-    if (widget.initialCaption != null && widget.initialCaption!.isNotEmpty) {
-      _captionController.text = widget.initialCaption!;
-    }
-    _selectedRoomId = widget.initialSelectedRoomId;
-    _step = _selectedRoomId != null
-        ? _ShareStep.reviewAndSend
-        : _ShareStep.pickRecipient;
+    _initialCaption = widget.initialCaption?.trim() ?? '';
     _refreshCombinedSize();
   }
 
   @override
   void dispose() {
     _filterController.dispose();
-    _captionController.dispose();
     super.dispose();
   }
 
   void _refreshCombinedSize() {
-    final snapshot = List<XFile>.from(_files);
-    if (snapshot.isEmpty) {
+    if (_files.isEmpty) {
       _combinedSizeFuture = Future.value('');
       return;
     }
-    _combinedSizeFuture = Future.wait(snapshot.map(_fileSizeOf)).then(
+    _combinedSizeFuture = Future.wait(_files.map(_fileSizeOf)).then(
       (lengths) =>
           lengths.fold<double>(0, (p, length) => p + length).sizeString,
     );
   }
 
-  void _selectRoom(Room room) {
-    setState(() {
-      _selectedRoomId = room.id;
-      _step = _ShareStep.reviewAndSend;
-    });
-  }
-
   void _closeDialog() {
+    if (_sending) return;
     Navigator.of(context).maybePop();
   }
 
-  void _openRecipientPicker() {
-    if (_busy) return;
-    setState(() {
-      _step = _ShareStep.pickRecipient;
-    });
-  }
-
-  void _removeFileAt(int index) {
-    if (_busy || index < 0 || index >= _files.length) return;
-    setState(() {
-      _files.removeAt(index);
-      if (!_atLimit) _overflowCount = 0;
-      _refreshCombinedSize();
-    });
-  }
-
-  void _removeTextAt(int index) {
-    if (_busy || index < 0 || index >= _texts.length) return;
-    setState(() {
-      _texts.removeAt(index);
-    });
-  }
-
-  Future<void> _addMoreImages() async {
-    if (_busy || _atLimit) return;
-    setState(() => _addingMore = true);
-    try {
-      final picked = await widget.moreImagesPicker(
-        context,
-        AppConfig.maxAttachmentsPerSend - _files.length,
-      );
-      if (!mounted) return;
-      if (picked.isEmpty) {
-        setState(() => _addingMore = false);
-        return;
-      }
-      await _mergeIncomingFiles(picked);
-    } catch (e, s) {
-      Logs().w('Share: failed to pick more images', e, s);
-      if (mounted) setState(() => _addingMore = false);
-    }
-  }
-
-  Future<void> _addMoreAnyFiles() async {
-    if (_busy || _atLimit) return;
-    setState(() => _addingMore = true);
-    try {
-      final picked = await widget.moreFilesPicker(
-        context,
-        AppConfig.maxAttachmentsPerSend - _files.length,
-      );
-      if (!mounted) return;
-      if (picked.isEmpty) {
-        setState(() => _addingMore = false);
-        return;
-      }
-      await _mergeIncomingFiles(picked);
-    } catch (e, s) {
-      Logs().w('Share: failed to pick more files', e, s);
-      if (mounted) setState(() => _addingMore = false);
-    }
-  }
-
-  Future<void> _mergeIncomingFiles(List<XFile> incoming) async {
-    final merged = await accumulate(_files, incoming);
-    if (!mounted) return;
-    setState(() {
-      if (merged.length > AppConfig.maxAttachmentsPerSend) {
-        _files = merged.sublist(0, AppConfig.maxAttachmentsPerSend);
-        _overflowCount = merged.length - AppConfig.maxAttachmentsPerSend;
-      } else {
-        _files = merged;
-        _overflowCount = 0;
-      }
-      _addingMore = false;
-      _refreshCombinedSize();
-    });
-  }
-
-  Future<void> _submit(Room room) async {
-    if (_busy || !_hasSendableContent) return;
+  Future<void> _selectRoom(Room room) async {
+    if (_sending || !_hasSendableContent) return;
     setState(() => _sending = true);
 
     final submission = ConfirmedShareSubmission(
       files: List<XFile>.from(_files),
       texts: List<String>.from(_texts),
       contents: List<Map<String, Object?>>.from(_contents),
-      caption: _captionController.text.trim(),
-      compress: _compress,
-      groupMedia: _groupMedia,
+      caption: _initialCaption,
+      compress: widget.initialCompress,
     );
 
     try {
@@ -386,7 +257,19 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
         while (context.canPop()) {
           context.pop();
         }
-        router.go('/rooms/${room.id}', extra: <ShareItem>[submission]);
+        // Файлы (из системного «Поделиться» или логов) открывают единый
+        // SendFileDialog прямо в выбранном чате — без второго дублирующего
+        // экрана предпросмотра. Пересылка сообщений и текста уходит сразу.
+        final extra = _files.isNotEmpty
+            ? <ShareItem>[
+                ..._files.map(FileShareItem.new),
+                ..._texts.map(TextShareItem.new),
+                ..._contents.map(ContentShareItem.new),
+                if (_initialCaption.isNotEmpty)
+                  CaptionShareItem(_initialCaption),
+              ]
+            : <ShareItem>[submission];
+        router.go('/rooms/${room.id}', extra: extra);
         return;
       }
 
@@ -437,6 +320,7 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
   @override
   Widget build(BuildContext context) {
     final client = Matrix.of(context).client;
+    final theme = Theme.of(context);
     final l10n = L10n.of(context);
     final locals = MatrixLocals(l10n);
     final rooms = collectShareTargetRooms(
@@ -445,41 +329,6 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
     );
     final duplicateNames = duplicateRoomDisplayNames(rooms, locals);
     final duplicateLocalparts = duplicateDmLocalparts(rooms);
-
-    final selectedRoom = _selectedRoomId == null
-        ? null
-        : rooms.where((r) => r.id == _selectedRoomId).firstOrNull;
-
-    if (_step == _ShareStep.reviewAndSend && selectedRoom != null) {
-      return _buildReviewStep(
-        context: context,
-        room: selectedRoom,
-        locals: locals,
-        duplicateNames: duplicateNames,
-        duplicateLocalparts: duplicateLocalparts,
-      );
-    }
-
-    return _buildRecipientPickerStep(
-      context: context,
-      rooms: rooms,
-      selectedRoom: selectedRoom,
-      locals: locals,
-      duplicateNames: duplicateNames,
-      duplicateLocalparts: duplicateLocalparts,
-    );
-  }
-
-  Widget _buildRecipientPickerStep({
-    required BuildContext context,
-    required List<Room> rooms,
-    required Room? selectedRoom,
-    required MatrixLocals locals,
-    required Set<String> duplicateNames,
-    required Set<String> duplicateLocalparts,
-  }) {
-    final theme = Theme.of(context);
-    final l10n = L10n.of(context);
     final filter = _filterController.text.trim().toLowerCase();
 
     final visibleRooms = rooms.where((room) {
@@ -496,20 +345,17 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
 
     return Scaffold(
       appBar: AppBar(
-        leading: selectedRoom != null
-            ? BackButton(
-                onPressed: () =>
-                    setState(() => _step = _ShareStep.reviewAndSend),
-              )
-            : Center(child: CloseButton(onPressed: _closeDialog)),
+        leading: Center(
+          child: CloseButton(
+            key: const Key('share-close-button'),
+            onPressed: _sending ? null : _closeDialog,
+          ),
+        ),
         title: Text(l10n.shareSelectChat),
         titleTextStyle: theme.textTheme.titleMedium?.copyWith(
           fontSize: 18,
           fontWeight: FontWeight.w600,
         ),
-        actions: [
-          if (selectedRoom != null) CloseButton(onPressed: _closeDialog),
-        ],
       ),
       body: Column(
         children: [
@@ -628,15 +474,11 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
                         isDuplicateLocalpart: isDuplicateLocalpart,
                         l10n: l10n,
                       );
-                      final isSelected = room.id == _selectedRoomId;
 
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 1.5),
                         child: ListTile(
                           key: ValueKey('share-room-tile-${room.id}'),
-                          selected: isSelected,
-                          selectedTileColor: theme.colorScheme.primaryContainer
-                              .withAlpha(110),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
@@ -666,15 +508,11 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
                                   ),
                                 ),
                           trailing: Icon(
-                            isSelected
-                                ? Icons.check_circle_rounded
-                                : Icons.chevron_right_rounded,
+                            Icons.chevron_right_rounded,
                             size: 20,
-                            color: isSelected
-                                ? theme.colorScheme.primary
-                                : theme.colorScheme.onSurfaceVariant,
+                            color: theme.colorScheme.onSurfaceVariant,
                           ),
-                          onTap: () => _selectRoom(room),
+                          onTap: _sending ? null : () => _selectRoom(room),
                         ),
                       );
                     },
@@ -757,401 +595,6 @@ class _ShareScaffoldDialogState extends State<ShareScaffoldDialog> {
                   );
                 },
               ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildReviewStep({
-    required BuildContext context,
-    required Room room,
-    required MatrixLocals locals,
-    required Set<String> duplicateNames,
-    required Set<String> duplicateLocalparts,
-  }) {
-    final theme = Theme.of(context);
-    final l10n = L10n.of(context);
-    final mediaQuery = MediaQuery.of(context);
-    final availableHeight =
-        mediaQuery.size.height - mediaQuery.viewInsets.bottom;
-    final compact = availableHeight < 440;
-
-    final recipientName = room.getLocalizedDisplayname(locals);
-    final normName = _normalizeDisplayName(recipientName);
-    final isDuplicateName = duplicateNames.contains(normName);
-    final localpart = _mxidLocalpartHandle(
-      room.directChatMatrixID,
-    )?.toLowerCase();
-    final isDuplicateLocalpart =
-        localpart != null && duplicateLocalparts.contains(localpart);
-    final disambiguation = isDuplicateName
-        ? roomDisambiguationId(room, preferFullMxid: isDuplicateLocalpart)
-        : null;
-
-    final previewHeight = math.max(
-      64.0,
-      math.min(compact ? 84.0 : 184.0, availableHeight - 280.0),
-    );
-    final allImages =
-        _files.isNotEmpty &&
-        _files.every(
-          (f) => classifyAttachmentVisual(f) == AttachmentVisualKind.image,
-        );
-    final canSend = _hasSendableContent && !_busy;
-
-    return PopScope(
-      canPop: !_busy,
-      child: Scaffold(
-        resizeToAvoidBottomInset: true,
-        appBar: AppBar(
-          toolbarHeight: compact ? 44 : 56,
-          leading: BackButton(onPressed: _busy ? null : _openRecipientPicker),
-          title: Text(l10n.shareReviewAndSend),
-          titleTextStyle: theme.textTheme.titleMedium?.copyWith(
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
-          ),
-          actions: [CloseButton(onPressed: _busy ? null : _closeDialog)],
-        ),
-        body: Column(
-          children: [
-            // Закреплённая шапка «Кому»: остаётся видимой при открытой
-            // клавиатуре и при прокрутке длинного списка файлов.
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                16,
-                compact ? 4 : 8,
-                16,
-                compact ? 6 : 10,
-              ),
-              child: Container(
-                key: const Key('share-recipient-card'),
-                padding: EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: compact ? 6 : 10,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: theme.colorScheme.outlineVariant.withAlpha(130),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Avatar(
-                      mxContent: room.avatar,
-                      name: recipientName,
-                      size: compact ? 32 : 38,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            l10n.shareRecipientLabel,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          Text(
-                            recipientName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (disambiguation != null)
-                            Text(
-                              disambiguation,
-                              key: const Key('share-recipient-disambiguation'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.colorScheme.primary,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    TextButton(
-                      key: const Key('share-change-recipient'),
-                      onPressed: _busy ? null : _openRecipientPicker,
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      child: Text(l10n.shareChangeRecipient),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            // Средняя прокручиваемая зона с вложениями/пересылкой.
-            Expanded(
-              child: FutureBuilder<String>(
-                future: _combinedSizeFuture,
-                builder: (context, snapshot) {
-                  return SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (_files.isNotEmpty || _hadInitialFiles)
-                          AttachmentComposer(
-                            files: _files,
-                            previewBytesOf: _previewBytesOf,
-                            fileSizeOf: _fileSizeOf,
-                            busy: _busy,
-                            compress: _compress,
-                            groupMedia: _groupMedia,
-                            overflowCount: _overflowCount,
-                            previewHeight: previewHeight,
-                            compact: compact,
-                            combinedSizeText: snapshot.data,
-                            onRemoveFile: _removeFileAt,
-                            onAddMoreImages: allImages ? _addMoreImages : null,
-                            onAddMoreFiles: _addMoreAnyFiles,
-                            onCompressChanged: (value) =>
-                                setState(() => _compress = value),
-                            onGroupMediaChanged: (value) =>
-                                setState(() => _groupMedia = value),
-                          ),
-                        if (_texts.isNotEmpty)
-                          _buildTextItemsPreview(theme, l10n),
-                        if (_contents.isNotEmpty)
-                          _buildForwardedContentPreview(theme, l10n),
-                        if (!_hadInitialFiles && !_hasSendableContent)
-                          AttachmentComposer(
-                            files: const [],
-                            previewBytesOf: _previewBytesOf,
-                            fileSizeOf: _fileSizeOf,
-                            busy: _busy,
-                            compress: _compress,
-                            overflowCount: 0,
-                            previewHeight: previewHeight,
-                            compact: compact,
-                            onAddMoreFiles: _addMoreAnyFiles,
-                          ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-            // Нижняя закреплённая зона: подпись и кнопки Отменить / Отправить.
-            const Divider(height: 1),
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  compact ? 6 : 10,
-                  16,
-                  compact ? 6 : 12,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (_hasSendableContent) ...[
-                      TextField(
-                        key: const Key('share-caption-field'),
-                        controller: _captionController,
-                        enabled: !_busy,
-                        minLines: 1,
-                        maxLines: compact ? 1 : 3,
-                        textCapitalization: TextCapitalization.sentences,
-                        decoration: InputDecoration(
-                          filled: true,
-                          fillColor: theme.colorScheme.surfaceContainerHighest
-                              .withAlpha(140),
-                          border: OutlineInputBorder(
-                            borderSide: BorderSide.none,
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: compact ? 8 : 11,
-                          ),
-                          hintText: l10n.shareAddCaptionHint,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      CaptionLimitNote(controller: _captionController),
-                      SizedBox(height: compact ? 4 : 8),
-                    ],
-                    Row(
-                      children: [
-                        TextButton(
-                          key: const Key('share-cancel-button'),
-                          onPressed: _busy ? null : _closeDialog,
-                          child: Text(l10n.shareCancelAction),
-                        ),
-                        const Spacer(),
-                        FilledButton.icon(
-                          key: const Key('share-send-button'),
-                          onPressed: canSend ? () => _submit(room) : null,
-                          style: FilledButton.styleFrom(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 20,
-                              vertical: compact ? 8 : 12,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(
-                                AppConfig.borderRadius,
-                              ),
-                            ),
-                          ),
-                          icon: _sending
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator.adaptive(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.send_rounded, size: 18),
-                          label: Text(l10n.shareSendAction),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTextItemsPreview(ThemeData theme, L10n l10n) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var i = 0; i < _texts.length; i++)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Container(
-                key: ValueKey('share-text-item-$i'),
-                padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: theme.colorScheme.outlineVariant.withAlpha(120),
-                  ),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      Icons.notes_rounded,
-                      size: 18,
-                      color: theme.colorScheme.primary,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            l10n.shareSharedTextTitle,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            _texts[i],
-                            maxLines: 4,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium,
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      key: ValueKey('remove-text-$i'),
-                      tooltip: l10n.removeAttachmentTooltip,
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 32,
-                        minHeight: 32,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: _busy ? null : () => _removeTextAt(i),
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 18,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildForwardedContentPreview(ThemeData theme, L10n l10n) {
-    final firstBody = _contents.first['body'];
-    final snippet = firstBody is String ? firstBody.trim() : '';
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        key: const Key('share-forwarded-preview'),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: theme.colorScheme.outlineVariant.withAlpha(120),
-          ),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(
-              Icons.forward_rounded,
-              size: 20,
-              color: theme.colorScheme.primary,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    l10n.shareForwardedMessagesCount(_contents.length),
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: theme.colorScheme.primary,
-                    ),
-                  ),
-                  if (snippet.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      snippet,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium,
-                    ),
-                  ],
-                ],
-              ),
-            ),
           ],
         ),
       ),

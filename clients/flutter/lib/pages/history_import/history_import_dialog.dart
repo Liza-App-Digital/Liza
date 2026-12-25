@@ -227,20 +227,41 @@ class _HistoryImportDialogState extends State<HistoryImportDialog> {
     }
   }
 
+  String _unavailableSummary(L10n l10n, HistoryImportPlan plan) {
+    final lines = <String>[
+      l10n.historyImportSkipUnavailableReady(plan.total),
+      if (plan.missingKeys > 0)
+        l10n.historyImportSkipUnavailableKeys(plan.missingKeys),
+      if (plan.missingFileEvents > 0)
+        l10n.historyImportSkipUnavailableFiles(plan.missingFileEvents),
+    ];
+    return '${lines.join('\n')}\n\n${l10n.historyImportSkipUnavailableFooter}';
+  }
+
   Future<void> _confirmAvailable(HistoryImportPlan plan) async {
-    if (_confirming || !plan.canSkipMissingKeys || !identical(plan, _plan)) {
+    if (_confirming || !plan.canSkipUnavailable || !identical(plan, _plan)) {
       return;
     }
     _confirming = true;
     try {
       final l10n = L10n.of(context);
+      final onlyMissingKeys = plan.canSkipMissingKeys;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           scrollable: true,
-          title: Text(l10n.historyImportSkipKeysTitle),
+          title: Text(
+            onlyMissingKeys
+                ? l10n.historyImportSkipKeysTitle
+                : l10n.historyImportSkipUnavailableTitle,
+          ),
           content: Text(
-            l10n.historyImportSkipKeysSummary(plan.total, plan.missingKeys),
+            onlyMissingKeys
+                ? l10n.historyImportSkipKeysSummary(
+                    plan.total,
+                    plan.missingKeys,
+                  )
+                : _unavailableSummary(l10n, plan),
           ),
           actions: [
             TextButton(
@@ -260,16 +281,26 @@ class _HistoryImportDialogState extends State<HistoryImportDialog> {
           _operation != null) {
         return;
       }
-      await _writeHistory(skipMissingKeys: true);
+      await _writeHistory(
+        skipMissingKeys: onlyMissingKeys,
+        skipUnavailable: !onlyMissingKeys,
+      );
     } finally {
       _confirming = false;
     }
   }
 
-  Future<void> _writeHistory({bool skipMissingKeys = false}) async {
+  Future<void> _writeHistory({
+    bool skipMissingKeys = false,
+    bool skipUnavailable = false,
+  }) async {
     final plan = _plan;
     final operation = _operation;
-    final ready = skipMissingKeys ? plan?.canSkipMissingKeys : plan?.canStart;
+    final ready = skipUnavailable
+        ? plan?.canSkipUnavailable
+        : skipMissingKeys
+        ? plan?.canSkipMissingKeys
+        : plan?.canStart;
     if (_activity != null ||
         _needsStatus ||
         operation?.completed == true ||
@@ -298,6 +329,7 @@ class _HistoryImportDialogState extends State<HistoryImportDialog> {
           ? await _service.execute(
               plan!,
               skipMissingKeys: skipMissingKeys,
+              skipUnavailable: skipUnavailable,
               onProgress: updateProgress,
             )
           : await _service.resume(operation, onProgress: updateProgress);
@@ -357,7 +389,7 @@ class _HistoryImportDialogState extends State<HistoryImportDialog> {
         !_needsStatus &&
         _canShare &&
         (operation?.completed == false ||
-            (plan != null && (plan.canStart || plan.canSkipMissingKeys)));
+            (plan != null && (plan.canStart || plan.canSkipUnavailable)));
     final capsuleSource = operation == null
         ? _source
         : widget.target.client.getRoomById(operation.sourceRoomId);
@@ -402,13 +434,13 @@ class _HistoryImportDialogState extends State<HistoryImportDialog> {
           child: FilledButton(
             onPressed: UpdatePolicyController.readOnly
                 ? null
-                : plan.canSkipMissingKeys
+                : plan.canSkipUnavailable
                 ? () => _confirmAvailable(plan)
                 : plan.canStart
                 ? _writeHistory
                 : null,
             child: Text(
-              plan.canSkipMissingKeys
+              plan.canSkipUnavailable
                   ? l10n.historyImportStartAvailable
                   : plan.mayBePartial
                   ? l10n.historyImportStartPartial

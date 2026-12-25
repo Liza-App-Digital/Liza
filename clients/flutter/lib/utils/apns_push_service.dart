@@ -158,7 +158,50 @@ class ApnsPushService {
   Future<NativeBannerGate> Function(Map<String, dynamic> userInfo)?
   _nativeBannerGate;
 
+  static bool _earlyObserverInstalled = false;
+  static ({String roomId, String eventId, String? clientName})?
+  _earlyPendingTap;
+
+  /// Лёгкий обработчик `onScreenLock` / `onSystemWake` ДО запуска GUI:
+  /// если старт на macOS упал на заблокированном Keychain (`-25308`) и открылся
+  /// `StartupFailureApp`, `ApnsPushService()` ещё не создан — без этого
+  /// слушателя разблокировка/пробуждение Мака не разбудят экран повтора.
+  /// Пришедший на холодном старте `onNotificationTap` сохраняется в
+  /// `_earlyPendingTap`, чтобы не потеряться до создания `ApnsPushService`.
+  static void installEarlyScreenLockObserver() {
+    if (_earlyObserverInstalled || kIsWeb || !Platform.isMacOS) return;
+    _earlyObserverInstalled = true;
+    _channel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'onScreenLock':
+          ScreenLockState.update(call.arguments == true);
+        case 'onSystemWake':
+          ScreenLockState.notifyWake();
+        case 'onNotificationTap':
+          if (call.arguments is Map) {
+            final data = Map<dynamic, dynamic>.from(call.arguments as Map);
+            final roomId = data['room_id'] as String? ?? '';
+            final eventId = data['event_id'] as String? ?? '';
+            final clientName = data['client_name'] as String?;
+            if (roomId.isNotEmpty) {
+              _earlyPendingTap = (
+                roomId: roomId,
+                eventId: eventId,
+                clientName: clientName,
+              );
+            }
+          }
+      }
+      return null;
+    });
+  }
+
   ApnsPushService() {
+    _earlyObserverInstalled = true;
+    if (_earlyPendingTap != null) {
+      _pendingTap = _earlyPendingTap;
+      _earlyPendingTap = null;
+    }
     _channel.setMethodCallHandler(_handleMethod);
     if (!kIsWeb && Platform.isMacOS) unawaited(_syncScreenLock());
   }
@@ -210,6 +253,10 @@ class ApnsPushService {
         final locked = call.arguments == true;
         Logs().v('[APNs] Screen ${locked ? 'locked' : 'unlocked'}');
         ScreenLockState.update(locked);
+        break;
+      case 'onSystemWake':
+        Logs().v('[APNs] System/screen woke');
+        ScreenLockState.notifyWake();
         break;
       case 'onJournal':
         // Нативные стадии (macOS): сон/пробуждение, опции `willPresent`,

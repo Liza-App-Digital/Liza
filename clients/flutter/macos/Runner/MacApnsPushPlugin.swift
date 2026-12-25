@@ -332,6 +332,9 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
         for (name, stage, reason) in pairs {
             center.addObserver(forName: name, object: nil, queue: .main) { _ in
                 journal(stage: stage, reason: reason)
+                if stage == "wake" {
+                    queue.sync { channel }?.invokeMethod("onSystemWake", arguments: nil)
+                }
             }
         }
     }

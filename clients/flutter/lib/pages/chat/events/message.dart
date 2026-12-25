@@ -181,6 +181,11 @@ class Message extends StatelessWidget {
       : HistoryImportAuthorBuilder(event: event, builder: _buildMessage);
 
   Widget _buildMessage(BuildContext context) {
+    // Защита в глубину: удалённое сообщение не должно оставлять следа (ни
+    // заглушки, ни аватара, ни реакций/квитанций), даже если попадёт в рендер
+    // в обход filterByVisibleInGui.
+    if (event.redacted) return const SizedBox.shrink();
+
     final theme = Theme.of(context);
 
     if (!{

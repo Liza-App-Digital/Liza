@@ -144,6 +144,8 @@ class HistoryImportReview extends StatelessWidget {
                 ),
               if (plan.canSkipMissingKeys)
                 Text(l10n.historyImportSkipKeysHint, style: secondary)
+              else if (plan.canSkipUnavailable)
+                Text(l10n.historyImportSkipUnavailableHint, style: secondary)
               else
                 Text(l10n.historyImportBlocked, style: errorStyle),
             ],

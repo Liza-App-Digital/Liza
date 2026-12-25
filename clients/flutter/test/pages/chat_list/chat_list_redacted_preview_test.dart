@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat_list/chat_list_item.dart';
+import 'package:liza/utils/room_preview_fallback.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../../utils/test_client.dart';
@@ -32,6 +33,7 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    RoomPreviewFallback.resetForTesting();
     client = await prepareTestClient(loggedIn: true);
     client.backgroundSync = false;
     store = await SharedPreferences.getInstance();
@@ -146,16 +148,15 @@ void main() {
   for (final direct in [false, true]) {
     final kind = direct ? 'DM' : 'группа';
 
-    testWidgets('$kind: удалённое последнее сообщение — без зачёркивания, '
-        'имя удалившего AC:RL-chat-list-redacted-preview/1 '
+    testWidgets('$kind: удалённое последнее сообщение не оставляет следов '
+        'в превью списка чатов AC:RL-chat-list-redacted-preview/1 '
         'AC:RL-chat-list-redacted-preview/2', (tester) async {
       await pump(tester, buildRoom(redactor: _moderator, direct: direct));
 
-      final text = previewText(tester, 'Удалено пользователем');
+      final text = previewText(tester, 'Пока нет сообщений');
       expect(text.style?.decoration, isNot(TextDecoration.lineThrough));
-      expect(text.data, contains('Модератор Чата'));
-      expect(text.data, isNot(contains('Автор Сообщения')));
-      expect(text.data, isNot(contains('отредактир')));
+      expect(find.textContaining('Удалено пользователем'), findsNothing);
+      expect(find.textContaining('отредактир'), findsNothing);
       await unmount(tester);
     });
 

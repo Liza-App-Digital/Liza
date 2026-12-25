@@ -143,7 +143,8 @@ class InvitationSelectionController extends State<InvitationSelection> {
   _InviteScope? _scope;
   Map<String, Profile> _memberProfiles = const {};
   Map<String, Membership> _roomMemberships = const {};
-  bool scopeError = false;
+  CompanyLoadFailure? scopeFailure;
+  bool get scopeError => scopeFailure != null;
   bool get scopeLoading => _scope == null && !scopeError;
   CompanyInviteMode? get inviteMode => _scope?.mode;
   String? get companySpaceId => _scope?.root;
@@ -233,7 +234,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     _api?.dispose();
     _api = null;
     _scope = null;
-    scopeError = false;
+    scopeFailure = null;
     _memberProfiles = const {};
     _roomMemberships = const {};
     _clearSearch();
@@ -246,10 +247,10 @@ class InvitationSelectionController extends State<InvitationSelection> {
     loading = false;
   }
 
-  void _failScope() {
+  void _failScope([CompanyLoadFailure failure = CompanyLoadFailure.members]) {
     setState(() {
       _resetScope();
-      scopeError = true;
+      scopeFailure = failure;
     });
   }
 
@@ -280,6 +281,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     }
     final api = _api = BotInteractiveApi(client);
     final service = matrix.federatedUserSearchService;
+    var stage = CompanyLoadFailure.space;
     try {
       final root = await service.resolveCompanyForRoom(room.id);
       if (!_canPublish(api)) return null;
@@ -287,17 +289,18 @@ class InvitationSelectionController extends State<InvitationSelection> {
         throw const CompanyScopeFetchException('Missing company root');
       }
       _watchedRoot = root;
-      final (directory, available, hidden) = await (
-        root == null
-            ? Future.value((
-                members: const <String>{},
-                agents: const <String>{},
-              ))
-            : service.fetchCompanyDirectory(root),
+      stage = CompanyLoadFailure.members;
+      final directory = root == null
+          ? (members: const <String>{}, agents: const <String>{})
+          : await service.fetchCompanyDirectory(root);
+      if (!_canPublish(api)) return null;
+      stage = CompanyLoadFailure.agents;
+      final (available, hidden) = await (
         _availableBots(api, root),
         _foreignBots(api),
       ).wait;
       if (!_canPublish(api)) return null;
+      stage = CompanyLoadFailure.members;
       final inviteeMemberships =
           invitee != null && root != null && root == room.id
           ? await _fetchRoomMemberships(api, room, const [
@@ -363,7 +366,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     } catch (e, s) {
       if (mounted && identical(api, _api)) {
         Logs().w('[InvitationSelection] Scope load failed', e, s);
-        _failScope();
+        _failScope(companyLoadFailure(e, stage));
       }
       return null;
     }
@@ -773,7 +776,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
     } catch (e) {
       if (!current()) return;
       if (scope.root != null) {
-        _failScope();
+        _failScope(companyLoadFailure(e, CompanyLoadFailure.search));
         return;
       }
       setState(() => loading = false);

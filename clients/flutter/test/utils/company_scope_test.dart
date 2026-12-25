@@ -291,6 +291,8 @@ class _Controller extends ChatListController {
   @override
   bool get mounted => host.mounted;
   @override
+  String? get activeChat => null;
+  @override
   void setState(VoidCallback fn) => fn();
 }
 
@@ -667,28 +669,21 @@ void main() {
     );
 
     test(
-      'в компании Laba видны её группы, подгруппы, ЛС с Петром и Капсулами, но скрыты Маяк и BotFather',
+      'группы пространства видны, лички участника и разрешённого агента сами не появляются',
       () async {
         final client = await _buildMultiCompanyClient();
         final laba = client.getRoomById(_labaSpaceId)!;
         final subtree = collectSpaceSubtreeRoomIds(laba, client);
-        const labaMembers = {_anna, _petr};
-        const labaAgents = {_liza, _capsules, _lawyerAi};
-
         bool inLaba(String roomId) => roomBelongsToCompany(
           room: client.getRoomById(roomId)!,
           spaceId: _labaSpaceId,
           subtreeRoomIds: subtree,
-          companyMemberIds: labaMembers,
-          companyAgentIds: labaAgents,
-          lizaMxid: _liza,
-          isBotOrAi: _isBotOrAi,
         );
 
         expect(inLaba(_labaGroupId), isTrue);
         expect(inLaba(_labaSubGroupId), isTrue);
-        expect(inLaba('!dm_petr:laba.local'), isTrue);
-        expect(inLaba('!dm_capsules:laba.local'), isTrue);
+        expect(inLaba('!dm_petr:laba.local'), isFalse);
+        expect(inLaba('!dm_capsules:laba.local'), isFalse);
 
         expect(inLaba(_mayakGroupId), isFalse);
         expect(inLaba(_personalGroupId), isFalse);
@@ -699,38 +694,43 @@ void main() {
     );
 
     test(
-      'подключённый агент вне bots.liza.ru виден в компании даже до загрузки кэша ролей',
+      'агент появляется только в выбранном пространстве до отвязки, служебный аккаунт скрыт',
       () async {
         final client = await _buildMultiCompanyClient();
+        addTearDown(() => client.dispose(closeDatabase: true));
         final laba = client.getRoomById(_labaSpaceId)!;
-        final subtree = collectSpaceSubtreeRoomIds(laba, client);
+        final mayak = client.getRoomById(_mayakSpaceId)!;
+        final agent = client.getRoomById('!dm_capsules:laba.local')!;
+        final service = client.getRoomById('!dm_bf:bots.liza.ru')!;
 
-        // Роли ещё не загружены: isBotOrAi возвращает false для @capsules:laba.local.
-        expect(
-          roomBelongsToCompany(
-            room: client.getRoomById('!dm_capsules:laba.local')!,
-            spaceId: _labaSpaceId,
-            subtreeRoomIds: subtree,
-            companyMemberIds: const {_anna, _petr},
-            companyAgentIds: const {_liza, _capsules, _lawyerAi},
-            lizaMxid: _liza,
-            isBotOrAi: (_) => false,
-          ),
-          isTrue,
+        bool visible(Room space, Room room) => roomBelongsToCompany(
+          room: room,
+          spaceId: space.id,
+          subtreeRoomIds: collectSpaceSubtreeRoomIds(space, client),
         );
-        // При этом чужой агент Маяка по-прежнему скрыт в Laba.
-        expect(
-          roomBelongsToCompany(
-            room: client.getRoomById('!dm_agro:mayak.local')!,
-            spaceId: _labaSpaceId,
-            subtreeRoomIds: subtree,
-            companyMemberIds: const {_anna, _petr},
-            companyAgentIds: const {_liza, _capsules, _lawyerAi},
-            lizaMxid: _liza,
-            isBotOrAi: (_) => false,
-          ),
-          isFalse,
-        );
+        void link(Room room, {bool remove = false}) {
+          laba.setState(
+            StrippedStateEvent(
+              type: EventTypes.SpaceChild,
+              stateKey: room.id,
+              senderId: _anna,
+              content: remove
+                  ? {}
+                  : {
+                      'via': ['laba.local'],
+                    },
+            ),
+          );
+        }
+
+        expect(visible(laba, agent), isFalse);
+        link(agent);
+        link(service);
+        expect(visible(laba, agent), isTrue);
+        expect(visible(mayak, agent), isFalse);
+        expect(visible(laba, service), isFalse);
+        link(agent, remove: true);
+        expect(visible(laba, agent), isFalse);
       },
     );
   });
@@ -915,50 +915,17 @@ void main() {
     );
 
     test(
-      'внутреннего бота разрешает сервер, один домен и членство не дают доступ',
+      'разрешение приглашать внутреннего бота не добавляет личку в ленту',
       () async {
         final client = await _buildMultiCompanyClient();
+        addTearDown(() => client.dispose(closeDatabase: true));
         final mayak = client.getRoomById(_mayakSpaceId)!;
-        final mayakSubtree = collectSpaceSubtreeRoomIds(mayak, client);
-        final laba = client.getRoomById(_labaSpaceId)!;
-        final labaSubtree = collectSpaceSubtreeRoomIds(laba, client);
-
-        // Состав и разрешённые агенты приходят отдельно.
         const mayakMembersWithCup = {_anna, _olga, _agroAi};
         expect(
           roomBelongsToCompany(
             room: client.getRoomById('!dm_agro:mayak.local')!,
             spaceId: _mayakSpaceId,
-            subtreeRoomIds: mayakSubtree,
-            companyMemberIds: mayakMembersWithCup,
-            companyAgentIds: const {_liza, _agroAi},
-            lizaMxid: _liza,
-            isBotOrAi: _isBotOrAi,
-          ),
-          isTrue,
-        );
-        expect(
-          roomBelongsToCompany(
-            room: client.getRoomById('!dm_agro:mayak.local')!,
-            spaceId: _mayakSpaceId,
-            subtreeRoomIds: mayakSubtree,
-            companyMemberIds: mayakMembersWithCup,
-            companyAgentIds: const {_liza},
-            lizaMxid: _liza,
-            isBotOrAi: _isBotOrAi,
-          ),
-          isFalse,
-        );
-        // В Laba тот же @cup:mayak.local по-прежнему скрыт.
-        expect(
-          roomBelongsToCompany(
-            room: client.getRoomById('!dm_agro:mayak.local')!,
-            spaceId: _labaSpaceId,
-            subtreeRoomIds: labaSubtree,
-            companyMemberIds: const {_anna, _petr},
-            companyAgentIds: const {_liza},
-            lizaMxid: _liza,
-            isBotOrAi: _isBotOrAi,
+            subtreeRoomIds: collectSpaceSubtreeRoomIds(mayak, client),
           ),
           isFalse,
         );

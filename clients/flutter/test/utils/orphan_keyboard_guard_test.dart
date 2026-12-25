@@ -375,4 +375,69 @@ void main() {
     expect(install, isPositive);
     expect(install, lessThan(main.indexOf('runApp(', install)));
   });
+
+  testWidgets(
+    'AC:RL-ios-orphan-keyboard/12 — без сворачивания: осиротевший '
+    'FlutterTextInputView убирается по смене фокуса/метрик',
+    (tester) async {
+      var nativeDismissCalls = 0;
+      OrphanKeyboardGuard.nativeIsFlutterTextInputFirstResponder = () async =>
+          true;
+      OrphanKeyboardGuard.nativeDismissFlutterKeyboard = () async {
+        nativeDismissCalls++;
+        keyboard(tester, up: false);
+        return true;
+      };
+      await pumpApp(tester);
+      // Симулируем потерю фокуса БЕЗ ухода в фон (например, выход в список
+      // чатов или системный оверлей), при том что клавиатура осталась поднята.
+      focus.unfocus();
+      await tester.pump();
+      tester.testTextInput.log.clear();
+      keyboard(tester, up: true);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(commands(tester), ['TextInput.clearClient', 'TextInput.hide']);
+      expect(nativeDismissCalls, 1);
+      expect(outcomes(), ['hidden']);
+    },
+    variant: _ios,
+  );
+
+  testWidgets(
+    'AC:RL-ios-orphan-keyboard/13 — клавиатура WKWebView (mini App) вне '
+    'сворачивания не трогается',
+    (tester) async {
+      var nativeDismissCalls = 0;
+      OrphanKeyboardGuard.nativeIsFlutterTextInputFirstResponder = () async =>
+          false;
+      OrphanKeyboardGuard.nativeDismissFlutterKeyboard = () async {
+        nativeDismissCalls++;
+        return true;
+      };
+      await pumpApp(tester, focused: false);
+      tester.testTextInput.log.clear();
+      keyboard(tester, up: true);
+      await tester.pump(const Duration(seconds: 2));
+
+      expect(commands(tester), isEmpty);
+      expect(nativeDismissCalls, 0);
+      expect(outcomes(), isEmpty);
+    },
+    variant: _ios,
+  );
+
+  test(
+    'AC:RL-ios-orphan-keyboard/14 — меню «+» снимает фокус до открытия, а '
+    'LizaKeyboardGuardPlugin зарегистрирован в AppDelegate',
+    () {
+      final row = File('lib/pages/chat/chat_input_row.dart').readAsStringSync();
+      expect(row, contains('FocusManager.instance.primaryFocus?.unfocus()'));
+      final swift = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+      expect(swift, contains('LizaKeyboardGuardPlugin.register(with: registrar)'));
+      expect(swift, contains('isFlutterTextInputFirstResponder'));
+      expect(swift, contains('dismissFlutterKeyboard'));
+    },
+  );
 }

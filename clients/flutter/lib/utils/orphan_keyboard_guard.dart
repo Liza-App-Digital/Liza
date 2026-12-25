@@ -7,28 +7,78 @@ import 'package:flutter/widgets.dart';
 
 import 'package:liza/utils/journey.dart';
 
-/// iOS 26+ при сворачивании отбирает ввод у поля, а на возврате сама поднимает
-/// клавиатуру; движок Flutter об этом не сообщает, и клавиатура висит без поля:
-/// её не убирают ни `unfocus`, ни закрытие экрана (LABA-3273,
-/// flutter/flutter#189263). Страж после возврата отдаёт ввод прежнему полю, а
-/// если его не видно — убирает клавиатуру.
+/// iOS 26+ может оставить клавиатуру на экране без активного поля ввода:
+/// 1) при сворачивании отбирает ввод у поля, а на возврате сама поднимает
+///    клавиатуру — движок Flutter 3.47.9 об этом молчит (flutter/flutter#189263);
+/// 2) при закрытии чата (выход в список чатов), системных оверлеях (вставка,
+///    скриншот) или открытии поповеров `FlutterTextInputView` может остаться
+///    `firstResponder` без живого `EditableText` в Dart.
 ///
-/// Удалить, когда iOS-движок нашего Flutter начнёт слать `onFocusReceived`
-/// (flutter/flutter#191781): искать в `FlutterTextInputPlugin.mm`, во
-/// фреймворке метод есть давно.
+/// Страж:
+/// - после возврата из фона отдаёт ввод прежнему видимому полю через
+///   `onFocusReceived()`, а если поля не видно — убирает клавиатуру;
+/// - в любой момент (при смене фокуса/метрик), если клавиатура держится без
+///   живого поля ≥400 мс, спрашивает нативный `liza/keyboard_guard`: если
+///   `firstResponder` — именно `FlutterTextInputView` (не `WKWebView` mini App),
+///   принудительно снимает его и скрывает клавиатуру.
+///
+/// Удалить ветку возврата из фона, когда iOS-движок нашего Flutter начнёт слать
+/// `onFocusReceived` (flutter/flutter#191781): искать в `FlutterTextInputPlugin.mm`.
 class OrphanKeyboardGuard with WidgetsBindingObserver {
   OrphanKeyboardGuard._();
 
   static OrphanKeyboardGuard? _instance;
 
+  static const MethodChannel _nativeChannel = MethodChannel(
+    'liza/keyboard_guard',
+  );
+
   static const _tick = Duration(milliseconds: 100);
 
-  /// Держится 400 мс подряд: дольше, чем клавиатура закрывается анимацией.
+  /// Держится 400 мс подряд: дольше, чем клавиатура закрывается анимацией
+  /// или фокус переходит между двумя полями ввода.
   static const _orphanTicks = 4;
   static const _windowTicks = 30;
 
   /// iOS может отобрать ввод чуть раньше, чем сообщит об уходе с экрана.
   static const _lostBeforeLeave = Duration(seconds: 1);
+
+  /// Нативная проверка «сейчас firstResponder — FlutterTextInputView (не WebView)».
+  /// Подменяется в host-тестах.
+  @visibleForTesting
+  static Future<bool> Function() nativeIsFlutterTextInputFirstResponder =
+      _defaultIsFlutterFirstResponder;
+
+  /// Нативное снятие осиротевшего `FlutterTextInputView`. Подменяется в тестах.
+  @visibleForTesting
+  static Future<bool> Function() nativeDismissFlutterKeyboard =
+      _defaultDismissFlutterKeyboard;
+
+  static Future<bool> _defaultIsFlutterFirstResponder() async {
+    try {
+      final result = await _nativeChannel.invokeMethod<bool>(
+        'isFlutterTextInputFirstResponder',
+      );
+      return result == true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static Future<bool> _defaultDismissFlutterKeyboard() async {
+    try {
+      final result = await _nativeChannel.invokeMethod<bool>(
+        'dismissFlutterKeyboard',
+      );
+      return result == true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
 
   static void install() {
     if (_instance != null) return;
@@ -44,8 +94,11 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
     final guard = _instance;
     if (guard == null) return;
     guard._timer?.cancel();
+    guard._orphanWatchTimer?.cancel();
     WidgetsBinding.instance.removeObserver(guard);
     FocusManager.instance.removeListener(guard._onFocus);
+    nativeIsFlutterTextInputFirstResponder = _defaultIsFlutterFirstResponder;
+    nativeDismissFlutterKeyboard = _defaultDismissFlutterKeyboard;
     _instance = null;
   }
 
@@ -58,6 +111,9 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
   WeakReference<EditableTextState>? _candidate;
 
   Timer? _timer;
+  Timer? _orphanWatchTimer;
+  int _orphanWatchStreak = 0;
+  bool _orphanDismissing = false;
   final _sinceReturn = Stopwatch();
   int _ticks = 0;
   int _streak = 0;
@@ -86,8 +142,82 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
     if (field != null) {
       _lastField = WeakReference(field);
       _lostAt = null;
-    } else if (_lastField != null) {
-      _lostAt ??= DateTime.now();
+      _stopOrphanWatch();
+    } else {
+      if (_lastField != null) {
+        _lostAt ??= DateTime.now();
+      }
+      _maybeStartOrphanWatch();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (_liveField == null && _keyboardUp) {
+      _maybeStartOrphanWatch();
+    } else if (!_keyboardUp) {
+      _stopOrphanWatch();
+    }
+  }
+
+  void _stopOrphanWatch() {
+    _orphanWatchTimer?.cancel();
+    _orphanWatchTimer = null;
+    _orphanWatchStreak = 0;
+  }
+
+  /// Следит за осиротевшей клавиатурой вне 3-секундного окна возврата из фона
+  /// (выход из чата в список чатов, открытие поповера/меню, системные баннеры).
+  /// Перед снятием всегда сверяется с нативным `firstResponder`, поэтому ввод
+  /// внутри `WKWebView` mini App никогда не затрагивается.
+  void _maybeStartOrphanWatch() {
+    if (_timer != null || _orphanWatchTimer != null || _orphanDismissing) {
+      return;
+    }
+    if (_liveField != null || !_keyboardUp) return;
+    // Если дерево виджетов приложения разобрано (нет смонтированного
+    // WidgetsApp — например, при teardown теста через `runApp(Container())`),
+    // таймер не заводим.
+    final primaryContext = FocusManager.instance.primaryFocus?.context;
+    if (primaryContext == null ||
+        !primaryContext.mounted ||
+        primaryContext.findAncestorWidgetOfExactType<WidgetsApp>() == null) {
+      return;
+    }
+    _orphanWatchStreak = 0;
+    _orphanWatchTimer = Timer.periodic(_tick, (_) => _checkOrphanWatch());
+  }
+
+  void _checkOrphanWatch() {
+    if (_timer != null || _liveField != null || !_keyboardUp) {
+      _stopOrphanWatch();
+      return;
+    }
+    _orphanWatchStreak++;
+    if (_orphanWatchStreak < _orphanTicks) return;
+    _stopOrphanWatch();
+    unawaited(_verifyAndDismissOrphan());
+  }
+
+  Future<void> _verifyAndDismissOrphan() async {
+    if (_orphanDismissing || _timer != null) return;
+    _orphanDismissing = true;
+    try {
+      final isFlutter = await nativeIsFlutterTextInputFirstResponder();
+      if (!isFlutter || _liveField != null || !_keyboardUp || _timer != null) {
+        return;
+      }
+      final sw = Stopwatch()..start();
+      _detachKeyboard();
+      await Future<void>.delayed(const Duration(seconds: 1));
+      sw.stop();
+      if (_instance != this) return;
+      final outcome = _keyboardUp && _liveField == null ? 'stuck' : 'hidden';
+      Journey.record('keyboard_orphan', outcome, {
+        'duration_ms': sw.elapsedMilliseconds,
+      });
+    } finally {
+      _orphanDismissing = false;
     }
   }
 
@@ -95,6 +225,8 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
       _timer?.cancel();
+      _timer = null;
+      _stopOrphanWatch();
       if (state != AppLifecycleState.inactive) _leftScreen = true;
       final lostAt = _lostAt;
       if (lostAt == null ||
@@ -104,8 +236,13 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
       return;
     }
     _timer?.cancel();
-    // Поля не было — клавиатура, если она есть, чужая (веб-страница mini App).
-    if (_candidate == null) return;
+    _timer = null;
+    _stopOrphanWatch();
+    // Поля не было — проверим через нативный watcher (не трогает mini App).
+    if (_candidate == null) {
+      _maybeStartOrphanWatch();
+      return;
+    }
     _ticks = 0;
     _streak = 0;
     _restoring = false;
@@ -167,16 +304,19 @@ class OrphanKeyboardGuard with WidgetsBindingObserver {
   }
 
   /// Только когда живого поля нет: иначе фреймворк продолжит считать себя
-  /// подключённым, а ввод умрёт. Порядок важен: без клиента iOS не вернёт
-  /// клавиатуру сама.
+  /// подключённым, а ввод умрёт. Порядок важен: сначала отвязываем клиент в
+  /// движке, скрываем клавиатуру, а затем нативно снимаем `FlutterTextInputView`
+  /// (на случай, если firstResponder — не `_activeView`).
   static void _detachKeyboard() {
     for (final method in ['TextInput.clearClient', 'TextInput.hide']) {
       SystemChannels.textInput.invokeMethod<void>(method).ignore();
     }
+    unawaited(nativeDismissFlutterKeyboard());
   }
 
   void _finish(String outcome) {
     _timer?.cancel();
+    _timer = null;
     _candidate = null;
     final leftScreen = _leftScreen;
     _leftScreen = false;

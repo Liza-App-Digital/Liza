@@ -247,12 +247,14 @@ extension LocalNotificationsExtension on MatrixState {
       // жеста пользователя; звук — необязательная часть уведомления.
       unawaited(_audioPlayer.play().catchError((_) {}));
 
-      html.Notification(
-        title,
-        body: body,
-        icon: thumbnailUri?.toString(),
-        tag: event.room.id,
-      );
+      if (html.Notification.supported) {
+        html.Notification(
+          title,
+          body: body,
+          icon: thumbnailUri?.toString(),
+          tag: event.room.id,
+        );
+      }
     } else if (Platform.isLinux) {
       final avatarUrl = event.room.avatar;
       final hints = [NotificationHint.soundName('message-new-instant')];

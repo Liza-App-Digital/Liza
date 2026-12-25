@@ -14,6 +14,17 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 ///   отдельный выпуск после того, как сборка с 10.x станет минимальной
 ///   (`RL-secure-storage-migration`);
 /// - accessibility входит в поисковый запрос Keychain: смена значения = «не найдено».
+/// Опции macOS Data Protection Keychain с доступом `afterFirstUnlock`:
+/// читается после первой разблокировки Мака даже при заблокированном экране и
+/// сразу после пробуждения — не даёт `-25308` (`errSecInteractionNotAllowed`).
+/// Используется для мигрированного ключа БД (`database_password_after_first_unlock`)
+/// в `cipher.dart`; старый `database_password` (`unlocked`) остаётся для
+/// бесшовного чтения и отката.
+const macOsFirstUnlockOptions = MacOsOptions(
+  accessibility: KeychainAccessibility.first_unlock,
+  usesDataProtectionKeychain: true,
+);
+
 const flutterSecureStorage = FlutterSecureStorage(
   iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
   mOptions: MacOsOptions(

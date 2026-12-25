@@ -90,7 +90,15 @@ class ChatMembersView extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         leading: const Center(child: BackButton()),
-        title: Text(L10n.of(context).countParticipants(roomCount)),
+        title: Text(
+          controller.companyRoster
+              ? controller.companyMemberCount == null
+                    ? L10n.of(context).companyRosterTitle
+                    : L10n.of(
+                        context,
+                      ).countParticipants(controller.companyMemberCount!)
+              : L10n.of(context).countParticipants(roomCount),
+        ),
         actions: [
           if (!room.isDirectChat &&
               room.canInvite &&
@@ -112,7 +120,11 @@ class ChatMembersView extends StatelessWidget {
                     mainAxisSize: .min,
                     children: [
                       const Icon(Icons.error_outline),
-                      Text(error.toLocalizedString(context)),
+                      Text(
+                        controller.companyRoster
+                            ? L10n.of(context).companyScopeLoadFailed
+                            : error.toLocalizedString(context),
+                      ),
                       const SizedBox(height: 8),
                       OutlinedButton.icon(
                         onPressed: controller.refreshMembers,
@@ -268,7 +280,8 @@ class ChatMembersView extends StatelessWidget {
                                 .toList(),
                           ),
                         ),
-                        if (controller.membershipFiltersReady &&
+                        if (!controller.companyRoster &&
+                            controller.membershipFiltersReady &&
                             !controller.filterBaseEmpty)
                           MemberFilterCheckboxes(
                             serverName: controller.companyServerName,

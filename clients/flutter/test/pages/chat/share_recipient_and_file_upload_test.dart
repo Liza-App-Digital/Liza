@@ -233,200 +233,112 @@ void main() {
   });
 
   group('AC:RL-share-recipient-and-file-upload/2-5 — ShareScaffoldDialog', () {
-    testWidgets('AC:RL-share-recipient-and-file-upload/3 '
-        'Шаг 1: недавние, поиск, тёзки, затем Шаг 2: смена чата без потери '
-        'файлов, подписи и режима сжатия + однократная отправка', (
-      tester,
-    ) async {
-      _setScreen(tester, const Size(390, 844));
-      final now = DateTime(2026, 12, 22, 18, 0);
-      _addDmRoom(
-        client,
-        roomId: '!anna1:example.invalid',
-        partnerMxid: '@anna.k:synapse.liza.ru',
-        displayName: 'Анна Крылова',
-        lastTs: now.subtract(const Duration(minutes: 5)),
-      );
-      _addDmRoom(
-        client,
-        roomId: '!anna2:example.invalid',
-        partnerMxid: '@anna.petrova:synapse.liza.ru',
-        displayName: 'Анна Крылова',
-        lastTs: now.subtract(const Duration(minutes: 20)),
-      );
-      _addGroupRoom(
-        client,
-        roomId: '!work:example.invalid',
-        name: 'Liza 2.0 Рабочая группа',
-        lastTs: now.subtract(const Duration(minutes: 2)),
-        memberCount: 12,
-      );
-      _addGroupRoom(
-        client,
-        roomId: '!hidden:example.invalid',
-        name: 'Скрытое обсуждение',
-        lastTs: now,
-        hidden: true,
-      );
+    testWidgets(
+      'AC:RL-share-recipient-and-file-upload/2 '
+      'AC:RL-share-recipient-and-file-upload/3 '
+      'AC:RL-share-recipient-and-file-upload/4 '
+      'Одношаговый «Выбрать чат»: недавние, поиск, тёзки; тап по чату сразу '
+      'отправляет без шага «Проверить и отправить» и без зацикливания',
+      (tester) async {
+        _setScreen(tester, const Size(390, 844));
+        final now = DateTime(2026, 12, 22, 18, 0);
+        _addDmRoom(
+          client,
+          roomId: '!anna1:example.invalid',
+          partnerMxid: '@anna.k:synapse.liza.ru',
+          displayName: 'Анна Крылова',
+          lastTs: now.subtract(const Duration(minutes: 5)),
+        );
+        _addDmRoom(
+          client,
+          roomId: '!anna2:example.invalid',
+          partnerMxid: '@anna.petrova:synapse.liza.ru',
+          displayName: 'Анна Крылова',
+          lastTs: now.subtract(const Duration(minutes: 20)),
+        );
+        _addGroupRoom(
+          client,
+          roomId: '!work:example.invalid',
+          name: 'Liza 2.0 Рабочая группа',
+          lastTs: now.subtract(const Duration(minutes: 2)),
+          memberCount: 12,
+        );
+        _addGroupRoom(
+          client,
+          roomId: '!hidden:example.invalid',
+          name: 'Скрытое обсуждение',
+          lastTs: now,
+          hidden: true,
+        );
 
-      final submissions = <(String, ConfirmedShareSubmission)>[];
+        final submissions = <(String, ConfirmedShareSubmission)>[];
 
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('ru'),
-          localizationsDelegates: L10n.localizationsDelegates,
-          supportedLocales: L10n.supportedLocales,
-          home: Provider<liza_matrix.MatrixState>.value(
-            value: _TestMatrixState(client),
-            child: ShareScaffoldDialog(
-              items: [
-                FileShareItem(_img('slide.png')),
-                FileShareItem(_file('brief.pdf', 'application/pdf', 4096)),
-                FileShareItem(_file('demo.mp4', 'video/mp4', 8192)),
-              ],
-              onSubmit: (room, submission) async {
-                submissions.add((room.id, submission));
-              },
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('ru'),
+            localizationsDelegates: L10n.localizationsDelegates,
+            supportedLocales: L10n.supportedLocales,
+            home: Provider<liza_matrix.MatrixState>.value(
+              value: _TestMatrixState(client),
+              child: ShareScaffoldDialog(
+                initialCaption: 'Материалы встречи',
+                initialCompress: false,
+                items: [
+                  FileShareItem(_img('slide.png')),
+                  FileShareItem(_file('brief.pdf', 'application/pdf', 4096)),
+                  FileShareItem(_file('demo.mp4', 'video/mp4', 8192)),
+                ],
+                onSubmit: (room, submission) async {
+                  submissions.add((room.id, submission));
+                },
+              ),
             ),
           ),
-        ),
-      );
-      await _pumpDeferred(tester);
+        );
+        await _pumpDeferred(tester);
 
-      // Скрытый чат отфильтрован, видимые отсортированы по свежести.
-      expect(find.text('Скрытое обсуждение'), findsNothing);
-      expect(find.text('Liza 2.0 Рабочая группа'), findsOneWidget);
-      expect(find.text('Анна Крылова'), findsNWidgets(2));
-      expect(find.text('@anna.k'), findsOneWidget);
-      expect(find.text('@anna.petrova'), findsOneWidget);
+        // Скрытый чат отфильтрован, видимые отсортированы по свежести.
+        expect(find.text('Скрытое обсуждение'), findsNothing);
+        expect(find.text('Liza 2.0 Рабочая группа'), findsOneWidget);
+        expect(find.text('Анна Крылова'), findsNWidgets(2));
+        expect(find.text('@anna.k'), findsOneWidget);
+        expect(find.text('@anna.petrova'), findsOneWidget);
 
-      // Поиск по ID находит конкретную тёзку.
-      await tester.enterText(
-        find.byKey(const Key('share-search-field')),
-        'anna.petrova',
-      );
-      await tester.pump();
-      expect(find.text('@anna.petrova'), findsOneWidget);
-      expect(find.text('@anna.k'), findsNothing);
+        // Поиск по ID находит конкретную тёзку.
+        await tester.enterText(
+          find.byKey(const Key('share-search-field')),
+          'anna.petrova',
+        );
+        await tester.pump();
+        expect(find.text('@anna.petrova'), findsOneWidget);
+        expect(find.text('@anna.k'), findsNothing);
 
-      // Выбираем личный чат с Анной Петровой → попадаем на Шаг 2.
-      await tester.tap(
-        find.byKey(const ValueKey('share-room-tile-!anna2:example.invalid')),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 200));
+        // Выбираем чат — промежуточный экран «Проверить и отправить» НЕ
+        // появляется, отправка уходит сразу один раз в выбранный чат.
+        await tester.tap(
+          find.byKey(const ValueKey('share-room-tile-!anna2:example.invalid')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
 
-      expect(find.byKey(const Key('share-recipient-card')), findsOneWidget);
-      expect(find.text('Кому'), findsOneWidget);
-      expect(find.text('Анна Крылова'), findsOneWidget);
-      expect(
-        find.byKey(const Key('share-recipient-disambiguation')),
-        findsOneWidget,
-      );
-      expect(find.text('brief.pdf'), findsOneWidget);
-
-      // Вводим подпись, снимаем сжатие и удаляем один файл (brief.pdf, idx 1).
-      await tester.enterText(
-        find.byKey(const Key('share-caption-field')),
-        'Материалы встречи',
-      );
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('compress-media-toggle')));
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('remove-file-1')));
-      await tester.pump();
-      expect(find.text('brief.pdf'), findsNothing);
-
-      // Нажимаем «Изменить» и меняем получателя на рабочую группу.
-      await tester.tap(find.byKey(const Key('share-change-recipient')));
-      await tester.pump();
-      await tester.enterText(find.byKey(const Key('share-search-field')), '');
-      await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('share-room-tile-!work:example.invalid')),
-      );
-      await tester.pump();
-
-      // Шапка «Кому» обновилась, а оставшиеся файлы, подпись и сжатие целы.
-      expect(find.text('Liza 2.0 Рабочая группа'), findsOneWidget);
-      expect(find.text('brief.pdf'), findsNothing);
-      final captionField = tester.widget<TextField>(
-        find.byKey(const Key('share-caption-field')),
-      );
-      expect(captionField.controller?.text, 'Материалы встречи');
-
-      // Подтверждаем отправку — ровно один вызов в выбранную группу.
-      await tester.tap(find.byKey(const Key('share-send-button')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 200));
-
-      expect(submissions.length, 1);
-      expect(submissions.single.$1, '!work:example.invalid');
-      expect(submissions.single.$2.files.map((f) => f.name).toList(), [
-        'slide.png',
-        'demo.mp4',
-      ]);
-      expect(submissions.single.$2.caption, 'Материалы встречи');
-      expect(submissions.single.$2.compress, isFalse);
-    });
-
-    testWidgets('AC:RL-share-recipient-and-file-upload/4 '
-        'Шаг 2 на 375×667 с открытой клавиатурой 336 dp: «Кому», подпись и '
-        '«Отправить» видны без overflow', (tester) async {
-      _setScreen(tester, const Size(375, 667));
-      _addGroupRoom(
-        client,
-        roomId: '!work:example.invalid',
-        name: 'Liza 2.0 Рабочая группа',
-        lastTs: DateTime(2026, 12, 22, 18, 0),
-      );
-
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('ru'),
-          localizationsDelegates: L10n.localizationsDelegates,
-          supportedLocales: L10n.supportedLocales,
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(
-              context,
-            ).copyWith(viewInsets: const EdgeInsets.only(bottom: 336)),
-            child: child!,
-          ),
-          home: Provider<liza_matrix.MatrixState>.value(
-            value: _TestMatrixState(client),
-            child: ShareScaffoldDialog(
-              initialSelectedRoomId: '!work:example.invalid',
-              items: [
-                FileShareItem(_img('photo.png')),
-                FileShareItem(_file('doc.pdf', 'application/pdf')),
-              ],
-            ),
-          ),
-        ),
-      );
-      await _pumpDeferred(tester);
-
-      const available = 667.0 - 336.0;
-      final recipientRect = tester.getRect(
-        find.byKey(const Key('share-recipient-card')),
-      );
-      final captionRect = tester.getRect(
-        find.byKey(const Key('share-caption-field')),
-      );
-      final sendRect = tester.getRect(
-        find.byKey(const Key('share-send-button')),
-      );
-
-      expect(recipientRect.top, greaterThanOrEqualTo(0));
-      expect(recipientRect.bottom, lessThanOrEqualTo(available));
-      expect(captionRect.bottom, lessThanOrEqualTo(available));
-      expect(sendRect.bottom, lessThanOrEqualTo(available));
-      expect(tester.takeException(), isNull);
-    });
+        expect(find.text('Проверить и отправить'), findsNothing);
+        expect(find.byKey(const Key('share-recipient-card')), findsNothing);
+        expect(submissions.length, 1);
+        expect(submissions.single.$1, '!anna2:example.invalid');
+        expect(submissions.single.$2.files.map((f) => f.name).toList(), [
+          'slide.png',
+          'brief.pdf',
+          'demo.mp4',
+        ]);
+        expect(submissions.single.$2.caption, 'Материалы встречи');
+        expect(submissions.single.$2.compress, isFalse);
+      },
+    );
 
     testWidgets(
       'AC:RL-share-recipient-and-file-upload/5 '
-      'Удаление последнего файла блокирует «Отправить»; «Отменить» ничего не шлёт',
+      'Закрытие пикера «×» с первого нажатия ничего не отправляет и не '
+      'зацикливается на кнопке Назад',
       (tester) async {
         _setScreen(tester, const Size(390, 844));
         _addGroupRoom(
@@ -442,30 +354,45 @@ void main() {
             locale: const Locale('ru'),
             localizationsDelegates: L10n.localizationsDelegates,
             supportedLocales: L10n.supportedLocales,
-            home: Provider<liza_matrix.MatrixState>.value(
-              value: _TestMatrixState(client),
-              child: ShareScaffoldDialog(
-                initialSelectedRoomId: '!work:example.invalid',
-                items: [FileShareItem(_file('only.pdf', 'application/pdf'))],
-                onSubmit: (_, _) async => sentCount++,
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    showDialog<void>(
+                      context: context,
+                      builder: (_) => Provider<liza_matrix.MatrixState>.value(
+                        value: _TestMatrixState(client),
+                        child: ShareScaffoldDialog(
+                          items: [
+                            ContentShareItem(const {
+                              'msgtype': 'm.text',
+                              'body': 'Пересылаемое сообщение',
+                            }),
+                          ],
+                          onSubmit: (_, _) async => sentCount++,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
               ),
             ),
           ),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('open'));
         await _pumpDeferred(tester);
 
-        // Удаляем единственный файл.
-        await tester.tap(find.byKey(const ValueKey('remove-file-0')));
-        await tester.pump();
+        expect(find.text('Выбрать чат'), findsOneWidget);
+        expect(find.byType(BackButton), findsNothing);
+        expect(find.byKey(const Key('share-close-button')), findsOneWidget);
 
-        expect(find.byKey(const Key('empty-attachments-card')), findsOneWidget);
-        final sendBtn = tester.widget<FilledButton>(
-          find.byKey(const Key('share-send-button')),
-        );
-        expect(sendBtn.onPressed, isNull);
+        // Одно нажатие «×» полностью закрывает диалог без отправки.
+        await tester.tap(find.byKey(const Key('share-close-button')));
+        await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const Key('share-cancel-button')));
-        await tester.pump();
+        expect(find.text('Выбрать чат'), findsNothing);
         expect(sentCount, 0);
       },
     );

@@ -45,18 +45,32 @@ class SceneDelegate: FlutterSceneDelegate {
       _ = FlutterViewController(project: nil, nibName: nil, bundle: nil)
       appDelegate?.connectingWindowScene = nil
     }
-    // Холодный старт по ссылке «Поделиться» (см. `handleShareMediaURL`).
+    // Холодный старт по ссылке «Поделиться» (см. `LizaShareMedia.handle`):
+    // если регистр схемы уже совпадает с `ShareMedia-…`, её обработает
+    // `super.scene` ниже; вызываем вручную только при lowercase-схеме iOS,
+    // чтобы плагин не получил один и тот же батч дважды.
     for context in connectionOptions.urlContexts {
-      LizaShareMedia.handle(context.url, initial: true)
+      if !SwiftReceiveSharingIntentPlugin.instance.hasMatchingSchemePrefix(url: context.url) {
+        _ = LizaShareMedia.handle(context.url, initial: true)
+      }
     }
     super.scene(scene, willConnectTo: session, options: connectionOptions)
   }
 
   override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+    // Ссылки `ShareMedia-<bundleId>:share` обрабатываем ровно один раз и НЕ
+    // прокидываем в `super.scene`: иначе при сохранённом регистре схемы
+    // `FlutterSceneDelegate` вторично передаёт тот же URL в
+    // `SwiftReceiveSharingIntentPlugin`, открывая два «Выбрать чат» подряд.
+    var remaining = Set<UIOpenURLContext>()
     for context in URLContexts {
-      LizaShareMedia.handle(context.url, initial: false)
+      if !LizaShareMedia.handle(context.url, initial: false) {
+        remaining.insert(context)
+      }
     }
-    super.scene(scene, openURLContexts: URLContexts)
+    if !remaining.isEmpty {
+      super.scene(scene, openURLContexts: remaining)
+    }
   }
 }
 
@@ -66,23 +80,25 @@ class SceneDelegate: FlutterSceneDelegate {
 /// (`hasMatchingSchemePrefix`) — и молча отбрасывает ссылку: после «Опубликовать»
 /// в Лизе открывался просто список чатов, медиа до Dart не доходило (жалоба
 /// 2026-11-05, сборки ≥3766, начиная с перехода на UIScene). Возвращаем схеме
-/// регистр, который ждёт плагин, и вызываем его напрямую — его собственный
-/// путь через fallback движка этот префикс больше не пропустит.
+/// регистр, который ждёт плагин, и вызываем его напрямую — возврат `true`
+/// сигналит `SceneDelegate` не дублировать этот URL в `super.scene`.
 enum LizaShareMedia {
-  static func handle(_ url: URL, initial: Bool) {
+  @discardableResult
+  static func handle(_ url: URL, initial: Bool) -> Bool {
     guard let bundleId = Bundle.main.bundleIdentifier,
       let scheme = url.scheme,
       scheme.caseInsensitiveCompare("\(kSchemePrefix)-\(bundleId)") == .orderedSame,
       var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-    else { return }
+    else { return false }
     components.scheme = "\(kSchemePrefix)-\(bundleId)"
-    guard let fixed = components.url else { return }
+    guard let fixed = components.url else { return false }
     let plugin = SwiftReceiveSharingIntentPlugin.instance
     if initial {
       _ = plugin.application(UIApplication.shared, didFinishLaunchingWithOptions: [UIApplication.LaunchOptionsKey.url: fixed])
     } else {
       _ = plugin.application(UIApplication.shared, open: fixed, options: [:])
     }
+    return true
   }
 }
 
@@ -178,6 +194,82 @@ private final class LifecycleMutedRegistrar: NSObject {
     if let registrar = registry.registrar(forPlugin: "ClipboardImagesPlugin") {
       ClipboardImagesPlugin.register(with: registrar)
     }
+
+    // Проверка и принудительное снятие осиротевшего FlutterTextInputView на iOS
+    // (не затрагивая WKWebView mini App) — для OrphanKeyboardGuard (LABA-3273).
+    if let registrar = registry.registrar(forPlugin: "LizaKeyboardGuardPlugin") {
+      LizaKeyboardGuardPlugin.register(with: registrar)
+    }
+  }
+}
+
+/// Нативный помощник `OrphanKeyboardGuard` на iOS: отличает осиротевший
+/// `FlutterTextInputView` от ввода внутри `WKWebView` (mini App) и умеет
+/// снять `firstResponder` даже с того `FlutterTextInputView`, который уже не
+/// является `_activeView` в `FlutterTextInputPlugin`.
+final class LizaKeyboardGuardPlugin: NSObject, FlutterPlugin {
+  private static var channel: FlutterMethodChannel?
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "liza/keyboard_guard",
+      binaryMessenger: registrar.messenger()
+    )
+    self.channel = channel
+    registrar.addMethodCallDelegate(LizaKeyboardGuardPlugin(), channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "isFlutterTextInputFirstResponder":
+      result(Self.findFlutterTextInputFirstResponder() != nil)
+    case "dismissFlutterKeyboard":
+      guard let responder = Self.findFlutterTextInputFirstResponder() else {
+        result(false)
+        return
+      }
+      _ = responder.resignFirstResponder()
+      if responder.isFirstResponder, let window = responder.window {
+        window.endEditing(true)
+      }
+      result(true)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private static func findFlutterTextInputFirstResponder() -> UIView? {
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene else { continue }
+      for window in windowScene.windows {
+        if let responder = findFirstResponder(in: window) {
+          let name = NSStringFromClass(type(of: responder))
+          if name.contains("FlutterTextInputView") {
+            return responder
+          }
+          // Найден живой текстовый firstResponder другого класса (например,
+          // WKContentView mini App или нативный UITextField) — клавиатура не
+          // осиротевшая Flutter-клавиатура.
+          if responder is UITextInput ||
+            name.contains("WKContent") ||
+            name.contains("WebView")
+          {
+            return nil
+          }
+        }
+      }
+    }
+    return nil
+  }
+
+  private static func findFirstResponder(in view: UIView) -> UIView? {
+    if view.isFirstResponder { return view }
+    for subview in view.subviews {
+      if let found = findFirstResponder(in: subview) {
+        return found
+      }
+    }
+    return nil
   }
 }
 

@@ -1,4 +1,13 @@
+import 'package:matrix/matrix.dart' show Membership;
+
 import 'package:liza/utils/access_admin_service.dart';
+
+// Состав ограничен вступившими людьми из подтверждённого справочника.
+bool isCompanyRosterMember(
+  String id,
+  Membership? membership,
+  Set<String> directory,
+) => membership == Membership.join && directory.contains(id);
 
 /// Эффективный уровень прав участника компании.
 ///

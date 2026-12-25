@@ -30,10 +30,11 @@ extension VisibleInGuiExtension on List<Event> {
       } else if (event.relationshipType == RelationshipTypes.thread) {
         return false;
       }
-      // Удалённый пост канала не оставляет следа (как в Liza): ни надгробия,
-      // ни реакций, ни кнопки комментариев. Гейт стоит ВНЕ `||
-      // exceptionEventId`, иначе подсвечиваемое по ссылке событие воскресило бы
-      // надгробие.
+      // Удалённые сообщения не оставляют следа ни в одном типе чатов (ЛС,
+      // группа, обсуждение, канал, тред): ни заглушки, ни реакций, ни футера.
+      // Гейт стоит ВНЕ `|| exceptionEventId`, иначе переход по ссылке на
+      // удалённое событие воскресил бы заглушку.
+      if (event.redacted) return false;
       if (event.isRedactedChannelPost) return false;
       if (event.isRedactedBotDraft) return false;
       // Пост Liza News для других платформ — тоже вне `|| exceptionEventId`:
@@ -148,8 +149,8 @@ extension IsStateExtension on Event {
       // event types to hide: redaction and reaction events
       // if a reaction has been redacted we also want it to be hidden in the timeline
       !{EventTypes.Reaction, EventTypes.Redaction}.contains(type) &&
-      // if we enabled to hide all redacted events, don't show those
-      (!AppSettings.hideRedactedEvents.value || !redacted) &&
+      // удалённые сообщения скрываем всегда и без следа во всех чатах
+      !redacted &&
       // if we enabled to hide all unknown events, don't show those
       (!AppSettings.hideUnknownEvents.value || isEventTypeKnown);
 

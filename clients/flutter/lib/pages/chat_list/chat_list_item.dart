@@ -23,6 +23,7 @@ import 'package:liza/utils/liza_body_with_sender.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/news_audience.dart';
+import 'package:liza/utils/room_preview_fallback.dart';
 import 'package:liza/utils/room_status_extension.dart';
 import 'package:liza/utils/strip_matrix_mentions.dart';
 // import 'package:liza/utils/unread_diagnostics.dart';
@@ -50,6 +51,12 @@ enum ArchivedRoomAction { delete, rejoin }
 /// Список подаётся в порядке от свежего к старому (как `timeline.events`).
 Event? previewEventFrom(List<Event> events) {
   for (final event in events) {
+    if (event.redacted) continue;
+    if (event.type == EventTypes.Redaction ||
+        event.type == EventTypes.Reaction ||
+        event.relationshipType == RelationshipTypes.edit) {
+      continue;
+    }
     if (event.isHiddenChannelStateEvent) continue;
     if (event.isRedactedChannelPost) continue;
     if (event.isRedactedBotDraft) continue;
@@ -109,6 +116,7 @@ class ChatListItem extends StatelessWidget {
     listenable: Listenable.merge([
       ConfirmedReadState.forClient(room.client).revision,
       RoomComposerDraft.revision(room),
+      RoomPreviewFallback.revision,
     ]),
     builder: (context, _) => _build(context),
   );
@@ -128,17 +136,14 @@ class ChatListItem extends StatelessWidget {
     final typingText = draft == null
         ? room.getLocalizedTypingText(context)
         : '';
-    // В канале сырой lastEvent приносит служебный шум (смена аватара,
-    // вступления) и надгробия удалённых постов — Liza показывает в превью
-    // последний пост. Список чатов не подгружает таймлайн комнаты (он грузится
-    // только при входе в чат), поэтому доступно единственное сырое событие
-    // `room.lastEvent`; если оно служебное — превью останется пустым вместо
-    // служебной строки. Для обычных чатов поведение не меняется.
-    // Канальные проверки внутри previewEventFrom сами гейтятся isChannel, поэтому
-    // для обычных чатов фильтр пропускает только адресный пост Liza News.
-    final lastEvent = previewEventFrom([
-      if (room.lastEvent != null) room.lastEvent!,
-    ]);
+    // Удалённое последнее событие не оставляет следа в превью списка чатов:
+    // откатываемся к предыдущему живому сообщению из кэша открытой ленты или
+    // локальной БД (либо к «Пока нет сообщений», если живых сообщений нет).
+    final previewResult = RoomPreviewFallback.resolve(
+      room,
+      pickPreview: previewEventFrom,
+    );
+    final lastEvent = previewResult.event;
     final ownMessage = lastEvent?.senderId == room.client.userID;
     // Жирность и отступ — по тому же индикатору, что пилюля (LABA-3009).
     final isJoinedSpace = room.isSpace && room.membership == Membership.join;

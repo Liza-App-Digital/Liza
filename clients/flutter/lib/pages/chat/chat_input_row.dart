@@ -274,6 +274,11 @@ class ChatInputRow extends StatelessWidget {
                           useRootNavigator: true,
                           icon: const Icon(Icons.add_circle_outline),
                           iconColor: theme.colorScheme.onPrimaryContainer,
+                          // Убираем клавиатуру до открытия меню вложений: на
+                          // iOS меню иначе оказывается под клавиатурой.
+                          onOpened: () {
+                            FocusManager.instance.primaryFocus?.unfocus();
+                          },
                           onSelected: controller.onAddPopupMenuButtonSelected,
                           itemBuilder: (BuildContext context) => [
                             PopupMenuItem(

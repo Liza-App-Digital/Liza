@@ -6,6 +6,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/keychain_locked.dart';
+import 'package:liza/utils/screen_lock_state.dart';
 
 /// Старт приложения с повтором внутри того же процесса (LABA-3005).
 ///
@@ -28,10 +29,11 @@ class StartupRunner {
 }
 
 /// Минимальный экран «не запустилось». Живёт вне `LizaApp`: клиентов может не
-/// быть вовсе. Повтор — по кнопке и при возврате приложения на передний план.
-/// Таймер только для заблокированного Keychain (Мак после сна, залоченный
-/// экран): там чтение бросает ошибку, а не возвращает null, поэтому счётчик
-/// пересоздания пароля базы не растёт, и повтор сам проходит после разблокировки.
+/// быть вовсе. Повтор — по кнопке, при возврате приложения на передний план,
+/// а при заблокированном Keychain (Мак после сна, залоченный экран) — также
+/// по разблокировке/пробуждению (`ScreenLockState`) и по таймеру с мягким
+/// backoff без жёсткой остановки через 30 минут (иначе после ночного сна экран
+/// сбоя зависал навсегда).
 class StartupFailureApp extends StatefulWidget {
   const StartupFailureApp({super.key, required this.onRetry, this.locale});
 
@@ -54,43 +56,91 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
   late final AppLifecycleListener _lifecycle;
   bool _busy = false;
   bool _hint = false;
+  bool _retryQueued = false;
+  int _lockedAttempts = 0;
   Timer? _hintTimer;
   Timer? _lockedTimer;
-  final _lockedSince = DateTime.now();
 
-  /// Пауза между повторами при заблокированном Keychain и их потолок.
-  static const _lockedRetryEvery = Duration(seconds: 10);
-  static const _lockedGiveUpAfter = Duration(minutes: 30);
+  /// Первые 18 попыток (3 минуты) — каждые 10 с, далее — каждые 60 с без
+  /// потолка по времени: Мак может спать всю ночь, а при разблокировке или
+  /// пробуждении повтор уходит сразу.
+  static const _lockedRetryFast = Duration(seconds: 10);
+  static const _lockedRetrySlow = Duration(seconds: 60);
+  static const _fastRetryLimit = 18;
 
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onResume: _retry);
+    _lifecycle = AppLifecycleListener(
+      onResume: _onWakeOrResume,
+      onShow: _onWakeOrResume,
+    );
+    ScreenLockState.locked.addListener(_onScreenLockChanged);
+    ScreenLockState.wakeCounter.addListener(_onWakeOrResume);
     _scheduleLockedRetry();
+  }
+
+  @override
+  void didUpdateWidget(covariant StartupFailureApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.onRetry != widget.onRetry) {
+      if (widget.onRetry != null) {
+        _scheduleLockedRetry();
+      } else {
+        _lockedTimer?.cancel();
+        _lockedTimer = null;
+      }
+    }
+  }
+
+  void _onScreenLockChanged() {
+    if (!ScreenLockState.isLocked) {
+      _onWakeOrResume();
+    }
+  }
+
+  void _onWakeOrResume() {
+    if (widget.onRetry == null || !mounted) return;
+    if (_busy) {
+      // Пока шла фоновая попытка, Мак успел проснуться/разблокироваться —
+      // повторим сразу после завершения текущей, не теряя сигнал.
+      _retryQueued = true;
+      return;
+    }
+    _retry(manual: false);
   }
 
   void _scheduleLockedRetry() {
     _lockedTimer?.cancel();
     if (widget.onRetry == null ||
-        !isKeychainLockedError(ClientManager.initializationError) ||
-        DateTime.now().difference(_lockedSince) > _lockedGiveUpAfter) {
+        !isKeychainLockedError(ClientManager.initializationError)) {
       return;
     }
-    _lockedTimer = Timer(_lockedRetryEvery, _retry);
+    final delay = _lockedAttempts < _fastRetryLimit
+        ? _lockedRetryFast
+        : _lockedRetrySlow;
+    _lockedTimer = Timer(delay, () => _retry(manual: false));
   }
 
   @override
   void dispose() {
     _lockedTimer?.cancel();
     _hintTimer?.cancel();
+    ScreenLockState.locked.removeListener(_onScreenLockChanged);
+    ScreenLockState.wakeCounter.removeListener(_onWakeOrResume);
     _lifecycle.dispose();
     super.dispose();
   }
 
-  Future<void> _retry() async {
+  Future<void> _retry({required bool manual}) async {
     final onRetry = widget.onRetry;
-    if (onRetry == null || _busy || !mounted) return;
+    if (onRetry == null || !mounted) return;
+    if (_busy) {
+      if (manual) _retryQueued = true;
+      return;
+    }
     _lockedTimer?.cancel();
+    _retryQueued = false;
     setState(() => _busy = true);
     _hintTimer = Timer(StartupFailureApp.hintAfter, () {
       if (mounted) setState(() => _hint = true);
@@ -104,11 +154,29 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
     }
     _hintTimer?.cancel();
     if (!mounted) return;
+    final lockedError = isKeychainLockedError(
+      ClientManager.initializationError,
+    );
+    if (failed && lockedError) {
+      _lockedAttempts++;
+    } else if (!failed) {
+      _lockedAttempts = 0;
+    }
+    // Автоматические фоновые повторы при заблокированном Keychain во сне не
+    // должны закреплять пугающую подсказку «закройте Лизу на 10 минут».
+    final showHint = _hint || (failed && (manual || !lockedError));
     setState(() {
       _busy = false;
-      _hint = _hint || failed;
+      _hint = showHint;
     });
-    if (failed) _scheduleLockedRetry();
+    if (failed) {
+      if (_retryQueued) {
+        _retryQueued = false;
+        unawaited(_retry(manual: false));
+      } else {
+        _scheduleLockedRetry();
+      }
+    }
   }
 
   @override
@@ -147,7 +215,7 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
                     const CircularProgressIndicator()
                   else
                     FilledButton(
-                      onPressed: _retry,
+                      onPressed: () => _retry(manual: true),
                       child: Text(L10n.of(context).retry),
                     ),
                 ],

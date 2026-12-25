@@ -33,6 +33,8 @@ import 'package:liza/pages/chat/chat_view.dart';
 import 'package:liza/pages/chat/event_info_dialog.dart';
 import 'package:liza/pages/chat/events/message.dart';
 import 'package:liza/pages/chat/events/message_context_menu.dart';
+import 'package:liza/pages/chat/events/message_dissolve.dart';
+import 'package:liza/pages/chat_list/chat_list_item.dart' show previewEventFrom;
 import 'package:liza/pages/chat/start_poll_bottom_sheet.dart';
 import 'package:liza/pages/chat_details/chat_details.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
@@ -78,6 +80,7 @@ import 'package:liza/utils/read_fragment.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/read_marker_sender.dart';
 import 'package:liza/utils/read_marker_target.dart';
+import 'package:liza/utils/room_preview_fallback.dart';
 import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/widgets/read_version_witness.dart';
@@ -117,6 +120,24 @@ import 'send_location_dialog.dart';
 import 'package:liza/utils/liza_body_with_sender.dart';
 import 'package:liza/utils/invite_with_timeout.dart';
 
+/// Ищет комнату [roomId] сначала у активного клиента [primary], а если не
+/// найдена — среди остальных залогиненных клиентов (мультиаккаунт: прямая
+/// ссылка `#/rooms/!id?event=$ev` может вести в комнату второго аккаунта).
+Room? findRoomAcrossClients(
+  Client primary,
+  Iterable<Client> allClients,
+  String roomId,
+) {
+  final direct = primary.getRoomById(roomId);
+  if (direct != null) return direct;
+  for (final client in allClients) {
+    if (identical(client, primary)) continue;
+    final room = client.getRoomById(roomId);
+    if (room != null) return room;
+  }
+  return null;
+}
+
 class ChatPage extends StatelessWidget {
   final String roomId;
   final List<ShareItem>? shareItems;
@@ -131,13 +152,22 @@ class ChatPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final room = Matrix.of(context).client.getRoomById(roomId);
+    final matrix = Matrix.of(context);
+    final room = findRoomAcrossClients(
+      matrix.client,
+      matrix.widget.clients,
+      roomId,
+    );
     if (room == null) {
-      // Комнаты нет в локальном сторе — это либо открытый канал, который мы
-      // читаем БЕЗ вступления (Liza-модель), либо закрытая комната.
-      // Отличить заранее нечем: resolveChannelHandle не отдаёт join_rule.
-      // Поэтому пробуем peek, а заглушку показываем по факту отказа —
-      // её текст остаётся прежним (youAreNoLongerParticipatingInThisChat).
+      // Комнаты нет в локальном сторе — это может быть:
+      // (1) холодный старт / свежий логин на Web, когда `roomsLoading` или
+      //     первый `/sync` ещё не завершились (иначе на приватной комнате
+      //     сразу мелькал ложный экран «Вы больше не участвуете в этом чате»);
+      // (2) открытый канал, который мы читаем БЕЗ вступления (Liza-модель);
+      // (3) закрытая комната, где пользователь реально не участник.
+      // ChannelPeekPage дожидается готовности стора/первого sync, слушает
+      // onSync и только потом пробует peek или показывает заглушку
+      // (youAreNoLongerParticipatingInThisChat).
       return ChannelPeekPage(roomId: roomId, eventId: eventId);
     }
 
@@ -831,7 +861,7 @@ class ChatController extends State<ChatPageWithRoom>
     }
 
     for (final item in shareItems) {
-      if (item is FileShareItem) continue;
+      if (item is FileShareItem || item is CaptionShareItem) continue;
       if (item is TextShareItem) room.sendTextEvent(item.value);
       if (item is ContentShareItem) room.sendEvent(item.value);
     }
@@ -840,6 +870,10 @@ class ChatController extends State<ChatPageWithRoom>
         .map((item) => item.value)
         .toList();
     if (files.isEmpty) return;
+    final caption = shareItems
+        .whereType<CaptionShareItem>()
+        .map((item) => item.value.trim())
+        .firstWhere((c) => c.isNotEmpty, orElse: () => '');
     if (!mounted) return;
     final outerContext = context;
     showAdaptiveDialog(
@@ -848,6 +882,7 @@ class ChatController extends State<ChatPageWithRoom>
         files: files,
         room: room,
         inReplyTo: replyEvent,
+        initialCaption: caption.isEmpty ? null : caption,
         outerContext: outerContext,
         onUnsentText: restoreUnsentText,
         threadRootEventId: activeThreadId,
@@ -946,8 +981,10 @@ class ChatController extends State<ChatPageWithRoom>
   void initState() {
     // sendingClient должен быть присвоен до первого использования геттера
     // `room` — иначе LateInitializationError валит initState и чат рендерится
-    // как серый экран.
-    sendingClient = Matrix.of(context).client;
+    // как серый экран. Берём `widget.room.client`, чтобы диплинк в комнату
+    // второго аккаунта при мультиаккаунте отправлял и читал от правильного
+    // клиента, а не активного.
+    sendingClient = widget.room.client;
     _startRoomOpenJourney();
     _dotVisit = JourneyUnreadDot.enter(room);
     initializeReadMarkerTracking();
@@ -996,7 +1033,7 @@ class ChatController extends State<ChatPageWithRoom>
     // ПАЧКУ m.receipt (по одному на участника, иногда в нескольких батчах) —
     // без схлопывания каждый дёргал бы полный rebuild списка → мерцание и
     // дёрганье прокрутки (баг #3). Один rebuild в конце microtask достаточен.
-    _receiptsSubscription = Matrix.of(context).client.onSync.stream
+    _receiptsSubscription = sendingClient.onSync.stream
         .where(
           (syncUpdate) =>
               syncUpdate.rooms?.join?[roomId]?.ephemeral?.any(
@@ -1584,7 +1621,7 @@ class ChatController extends State<ChatPageWithRoom>
       shown: _countShownOnOpen,
       actual: anchor == null
           ? -1
-          : countUnreadAfter(events, anchor, Matrix.of(context).client.userID),
+          : countUnreadAfter(events, anchor, sendingClient.userID),
       reachesNewest: timeline?.allowNewEvent != false,
     );
   }
@@ -1885,7 +1922,7 @@ class ChatController extends State<ChatPageWithRoom>
     // оставляет маркер над первым непрочитанным ЧУЖИМ событием.
     final events = timeline?.events;
     if (events != null && i >= 0 && i < events.length) {
-      if (events[i].senderId == Matrix.of(context).client.userID) {
+      if (events[i].senderId == sendingClient.userID) {
         _advanceReadMarkerPastMine();
       }
     }
@@ -1898,7 +1935,7 @@ class ChatController extends State<ChatPageWithRoom>
   }) async {
     // Клиента берём ДО await: загрузка переживает уход в фон и Low memory, а
     // `context` задиспоженного State бросает null check (GlitchTip #176).
-    final client = Matrix.of(context).client;
+    final client = sendingClient;
     await client.roomsLoading;
     await client.accountDataLoading;
     if (!mounted) return;
@@ -1980,6 +2017,11 @@ class ChatController extends State<ChatPageWithRoom>
     final loaded = await timelineRoom.getTimeline(
       onUpdate: onTimelineUpdate,
       eventContextId: eventContextId,
+      onChange: (i) {
+        final observed = observedTimeline;
+        if (observed == null || !identical(timeline, observed)) return;
+        _onTimelineEventChanged(observed, i);
+      },
       onInsert: (i) {
         final observed = observedTimeline;
         if (observed == null || !identical(timeline, observed)) return;
@@ -2781,6 +2823,7 @@ class ChatController extends State<ChatPageWithRoom>
     // lifecycle-слушателем и на каждом `resumed` звал setReadMarker (спасал
     // только mounted-гард).
     WidgetsBinding.instance.removeObserver(this);
+    MessageDissolveCoordinator.disposeFor(this);
     _bubbleKeys.clear();
     _closeMessageContextMenu();
     inputFocus.removeListener(_inputFocusListener);
@@ -3835,7 +3878,7 @@ class ChatController extends State<ChatPageWithRoom>
     });
   }
 
-  /// Возвращает `true`, если удаление выполнено; `false` — если отменено (или
+  /// Возвращает `true`, если удаление запущено; `false` — если отменено (или
   /// контроллер размонтирован).
   Future<bool> _redactEvents(List<Event> events) async {
     if (!mounted) return false;
@@ -3843,61 +3886,211 @@ class ChatController extends State<ChatPageWithRoom>
     // Тогда заголовок/описание про «контент», а не про «сообщение» (см. l10n).
     final allMedia =
         events.isNotEmpty && events.every((event) => event.isMediaEvent);
-    final reasonInput = events.any((event) => event.status.isSent)
-        ? await showTextInputDialog(
-            context: context,
-            title: allMedia
-                ? L10n.of(context).redactContent
-                : L10n.of(context).redactMessage,
-            message: allMedia
-                ? L10n.of(context).redactContentDescription
-                : L10n.of(context).redactMessageDescription,
-            isDestructive: true,
-            hintText: L10n.of(context).optionalRedactReason,
-            maxLength: 255,
-            maxLines: 3,
-            minLines: 1,
-            okLabel: L10n.of(context).remove,
-            cancelLabel: L10n.of(context).cancel,
-          )
-        : null;
-    if (reasonInput == null) return false;
-    final reason = normalizeRedactionReason(reasonInput);
-    await showFutureLoadingDialog(
-      context: context,
-      futureWithProgress: (onProgress) async {
-        final count = events.length;
-        for (final (i, event) in events.indexed) {
-          onProgress(i / count);
-          // Рубеж на самом действии (кнопка уже скрыта canRedactEvent): в канале
-          // НЕ применяем bundle-fallback ниже (удаление чужого поста от имени
-          // аккаунта-автора из бандла) — удалять посты канала может только
-          // реальное redact-право. [[RL-channel-no-delete-others-post-nonmod]]
-          if (room.isChannel && !event.canRedact) continue;
-          if (event.status.isSent) {
-            if (event.canRedact) {
-              await event.redactEvent(reason: reason);
-            } else {
-              final client = currentRoomBundle.firstWhere(
-                (cl) => event.senderId == cl!.userID,
-                orElse: () => null,
-              );
-              if (client == null) {
-                return;
-              }
-              final room = client.getRoomById(roomId)!;
-              await Event.fromJson(
-                event.toJson(),
-                room,
-              ).redactEvent(reason: reason);
-            }
-          } else {
-            await cancelPendingSend(event);
-          }
-        }
-      },
-    );
+    if (events.any((event) => event.status.isSent)) {
+      final confirmed = await showOkCancelAlertDialog(
+        context: context,
+        title: allMedia
+            ? L10n.of(context).redactContent
+            : L10n.of(context).redactMessage,
+        message: allMedia
+            ? L10n.of(context).redactContentDescription
+            : L10n.of(context).redactMessageDescription,
+        isDestructive: true,
+        okLabel: L10n.of(context).remove,
+        cancelLabel: L10n.of(context).cancel,
+      );
+      if (confirmed != OkCancelResult.ok || !mounted) return false;
+    }
+
+    // Рубеж на самом действии (кнопка уже скрыта canRedactEvent): в канале
+    // НЕ применяем bundle-fallback ниже (удаление чужого поста от имени
+    // аккаунта-автора из бандла) — удалять посты канала может только
+    // реальное redact-право. [[RL-channel-no-delete-others-post-nonmod]]
+    final targets = events
+        .where((event) => !(room.isChannel && !event.canRedact))
+        .toList();
+    if (targets.isEmpty) return true;
+
+    final animationsDisabled = MediaQuery.disableAnimationsOf(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final theme = Theme.of(context);
+    final currentTimeline = timeline;
+    final rawEvents = currentTimeline?.events ?? const <Event>[];
+    final coordinator = MessageDissolveCoordinator.forController(this);
+    final targetIds = {for (final event in targets) event.eventId};
+
+    for (final event in targets) {
+      DissolvingMessageData? data;
+      if (!animationsDisabled) {
+        final ownMessage =
+            event.displayAuthorId == room.client.userID &&
+            !isChannelPost(event);
+        final nextOlderId = _findNextOlderVisibleId(
+          rawEvents,
+          event.eventId,
+          excludedIds: targetIds,
+        );
+        data = DissolvingMessageData.captureFromBubbleKey(
+          event: event,
+          bubbleKey: bubbleKeyOf(event.eventId),
+          ownMessage: ownMessage,
+          devicePixelRatio: dpr,
+          fallbackColor: ownMessage
+              ? theme.bubbleColor
+              : theme.colorScheme.surfaceContainerHigh,
+          nextOlderEventId: nextOlderId,
+        );
+      }
+      coordinator.startLocalDelete(event.eventId, data: data);
+    }
+
+    final lastId = room.lastEvent?.eventId;
+    if (lastId != null &&
+        targetIds.contains(lastId) &&
+        currentTimeline != null) {
+      final remaining = currentTimeline.events
+          .where((e) => !targetIds.contains(e.eventId))
+          .toList()
+          .filterByVisibleInGui();
+      RoomPreviewFallback.record(
+        room,
+        redactedEventId: lastId,
+        fallback: previewEventFrom(remaining),
+      );
+    }
+
+    // Запускаем рассыпание сразу, без перекрытия ленты модальным спиннером.
+    setState(() {});
+    unawaited(_sendRedactions(targets, coordinator));
     return true;
+  }
+
+  Future<void> _sendRedactions(
+    List<Event> targets,
+    MessageDissolveCoordinator coordinator,
+  ) async {
+    final succeededIds = <String>{};
+    for (final event in targets) {
+      try {
+        if (event.status.isSent) {
+          if (event.canRedact) {
+            await event.redactEvent();
+          } else {
+            final client = currentRoomBundle.firstWhere(
+              (cl) => event.senderId == cl!.userID,
+              orElse: () => null,
+            );
+            if (client == null) {
+              coordinator.rollbackLocalDelete(event.eventId);
+              if (mounted) setState(() {});
+              continue;
+            }
+            final bundleRoom = client.getRoomById(roomId);
+            if (bundleRoom == null) {
+              coordinator.rollbackLocalDelete(event.eventId);
+              if (mounted) setState(() {});
+              continue;
+            }
+            await Event.fromJson(event.toJson(), bundleRoom).redactEvent();
+          }
+        } else {
+          await cancelPendingSend(event);
+          coordinator.markSyncedRedaction(event.eventId);
+        }
+        succeededIds.add(event.eventId);
+      } catch (e, s) {
+        coordinator.rollbackLocalDelete(event.eventId);
+        if (mounted) {
+          setState(() {});
+          ErrorReporter(
+            context,
+            'Error while redacting event',
+          ).onErrorCallback(e, s);
+        }
+      }
+    }
+
+    // Если удалённое сообщение было закреплено — снимаем закреп, чтобы в шапке
+    // чата не оставался след удалённого сообщения.
+    if (succeededIds.isNotEmpty &&
+        room.canChangeStateEvent(EventTypes.RoomPinnedEvents)) {
+      final currentPinned = room.pinnedEventIds;
+      if (currentPinned.any(succeededIds.contains)) {
+        final nextPinned = currentPinned
+            .where((id) => !succeededIds.contains(id))
+            .toList();
+        unawaited(room.setPinnedEvents(nextPinned).catchError((_) => ''));
+      }
+    }
+  }
+
+  String? _findNextOlderVisibleId(
+    List<Event> rawEvents,
+    String eventId, {
+    Set<String> excludedIds = const {},
+  }) {
+    final idx = rawEvents.indexWhere((e) => e.eventId == eventId);
+    if (idx == -1) return null;
+    for (var i = idx + 1; i < rawEvents.length; i++) {
+      final candidate = rawEvents[i];
+      if (excludedIds.contains(candidate.eventId)) continue;
+      if (!candidate.redacted && candidate.isVisibleInGui) {
+        return candidate.eventId;
+      }
+    }
+    return null;
+  }
+
+  /// Перехватывает удаление сообщения до перерисовки кадра (`Timeline.onChange`
+  /// вызывается синхронно после `setRedactionEvent`, пока `RepaintBoundary`
+  /// ещё хранит пиксели пузыря) и запускает рассыпание и откат превью.
+  void _onTimelineEventChanged(Timeline observed, int index) {
+    if (!mounted || index < 0 || index >= observed.events.length) return;
+    final event = observed.events[index];
+    if (!event.redacted) return;
+
+    final coordinator = MessageDissolveCoordinator.maybeOf(this);
+    coordinator?.markSyncedRedaction(event.eventId);
+
+    if (room.lastEvent?.eventId == event.eventId) {
+      final visible = observed.events.filterByVisibleInGui();
+      RoomPreviewFallback.record(
+        room,
+        redactedEventId: event.eventId,
+        fallback: previewEventFrom(visible),
+      );
+    }
+
+    selectedEvents.removeWhere((e) => e.eventId == event.eventId);
+
+    if (MediaQuery.disableAnimationsOf(context)) return;
+    final activeCoordinator = MessageDissolveCoordinator.forController(this);
+    if (activeCoordinator.wasRedactionHandled(event.eventId)) return;
+
+    final ownMessage =
+        event.displayAuthorId == room.client.userID && !isChannelPost(event);
+    final theme = Theme.of(context);
+    final data = DissolvingMessageData.captureFromBubbleKey(
+      event: event,
+      bubbleKey: bubbleKeyOf(event.eventId),
+      ownMessage: ownMessage,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+      fallbackColor: ownMessage
+          ? theme.bubbleColor
+          : theme.colorScheme.surfaceContainerHigh,
+      nextOlderEventId: _findNextOlderVisibleId(observed.events, event.eventId),
+    );
+    if (data != null) {
+      activeCoordinator.startRemoteDissolve(data);
+    }
+  }
+
+  void finishDissolving(String eventId) {
+    final coordinator = MessageDissolveCoordinator.maybeOf(this);
+    if (coordinator == null) return;
+    if (coordinator.finishDissolving(eventId) && mounted) {
+      setState(() {});
+    }
   }
 
   List<Client?> get currentRoomBundle {
@@ -4980,7 +5173,12 @@ enum _CameraMode { photo, video }
 /// через `Message`/`Timeline` — отдельная задача, сначала убеждаемся, что живой
 /// хвост вообще доезжает до читателя.
 class ChannelPeekPage extends StatefulWidget {
-  const ChannelPeekPage({super.key, required this.roomId, this.eventId});
+  const ChannelPeekPage({
+    super.key,
+    required this.roomId,
+    this.eventId,
+    this.roomBuilder,
+  });
 
   final String roomId;
 
@@ -4988,6 +5186,12 @@ class ChannelPeekPage extends StatefulWidget {
   /// именно на нём, а не в хвосте ленты. `shareItems` намеренно нет — шарить в
   /// канал, где ты не участник, нельзя.
   final String? eventId;
+
+  /// Подменяемый билдер открытой комнаты — используется только в host-тестах
+  /// для проверки перехода `ChannelPeekPage -> ChatPageWithRoom` без запуска
+  /// полного `ChatController`.
+  @visibleForTesting
+  final Widget Function(Room room, String? eventId)? roomBuilder;
 
   @override
   State<ChannelPeekPage> createState() => _ChannelPeekPageState();
@@ -5001,7 +5205,20 @@ class _ChannelPeekPageState extends State<ChannelPeekPage>
   bool _loading = true;
   bool _denied = false;
   Client? _client;
+  List<Client> _allClients = const [];
+  final List<StreamSubscription<SyncUpdate>> _syncSubscriptions = [];
   final ScrollController _scrollController = ScrollController();
+
+  /// Сколько ждём завершения первого `/sync` на холодном старте / после свежего
+  /// входа (например, переход по `#/rooms/!id?event=$ev` в вебе), прежде чем
+  /// считать, что пользователь не состоит в комнате.
+  static const Duration _initialSyncWaitTimeout = Duration(seconds: 12);
+
+  Room? _findJoinedRoom() {
+    final primary = _client;
+    if (primary == null) return null;
+    return findRoomAcrossClients(primary, _allClients, widget.roomId);
+  }
 
   /// Таймлайн пересобирается при КАЖДОЙ смене снимка: список событий SDK
   /// правит только из sync, а для не-joined комнаты sync не приходит.
@@ -5032,7 +5249,26 @@ class _ChannelPeekPageState extends State<ChannelPeekPage>
     // экран. didChangeDependencies зовётся до первого build и может повторяться,
     // поэтому загрузку запускаем ровно один раз.
     if (_client != null) return;
-    _client = Matrix.of(context).client;
+    final matrix = Matrix.of(context);
+    _client = matrix.client;
+    _allClients = List<Client>.from(matrix.widget.clients);
+    // Слушаем sync всех залогиненных клиентов: если комната приедет позже
+    // (холодный старт веба / свежий логин / принятый инвайт), экран сразу
+    // переключится на ChatPageWithRoom вместо вечной заглушки.
+    final seen = <Client>{};
+    for (final c in [_client!, ..._allClients]) {
+      if (!seen.add(c)) continue;
+      _syncSubscriptions.add(
+        c.onSync.stream.listen((_) {
+          if (!mounted) return;
+          if (_findJoinedRoom() != null) {
+            _stream?.dispose();
+            _stream = null;
+            setState(() {});
+          }
+        }),
+      );
+    }
     _load();
   }
 
@@ -5049,14 +5285,94 @@ class _ChannelPeekPageState extends State<ChannelPeekPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final sub in _syncSubscriptions) {
+      sub.cancel();
+    }
+    _syncSubscriptions.clear();
     _stream?.dispose();
     _timeline?.cancelSubscriptions();
     _scrollController.dispose();
     super.dispose();
   }
 
+  /// Дожидается загрузки локального стора и первого `/sync` у клиентов,
+  /// которые ещё ни разу не синхронизировались (холодный старт Web / новый
+  /// логин с `waitForFirstSync: false`), чтобы не показывать ложное
+  /// «Вы больше не участвуете в этом чате» до прихода списка комнат.
+  Future<bool> _waitForInitialRooms() async {
+    final clients = <Client>[];
+    final seen = <Client>{};
+    for (final c in [?_client, ..._allClients]) {
+      if (seen.add(c)) clients.add(c);
+    }
+    if (clients.isEmpty) return false;
+
+    await Future.wait(
+      clients.map(
+        (c) => c.roomsLoading?.catchError((_) {}) ?? Future<void>.value(),
+      ),
+    );
+    if (!mounted) return false;
+    if (_findJoinedRoom() != null) return true;
+
+    final pendingSync = clients
+        .where(
+          (c) =>
+              c.isLogged() &&
+              c.onSync.value == null &&
+              (c.prevBatch == null || c.rooms.isEmpty),
+        )
+        .toList();
+    if (pendingSync.isEmpty) return false;
+
+    final completer = Completer<bool>();
+    final subs = <StreamSubscription<SyncUpdate>>[];
+    var remaining = pendingSync.length;
+
+    void finish(bool found) {
+      if (!completer.isCompleted) completer.complete(found);
+    }
+
+    for (final c in pendingSync) {
+      var syncedOnce = false;
+      subs.add(
+        c.onSync.stream.listen((_) {
+          if (_findJoinedRoom() != null) {
+            finish(true);
+            return;
+          }
+          if (!syncedOnce) {
+            syncedOnce = true;
+            remaining--;
+            if (remaining <= 0) finish(false);
+          }
+        }),
+      );
+    }
+
+    try {
+      return await completer.future.timeout(
+        _initialSyncWaitTimeout,
+        onTimeout: () => _findJoinedRoom() != null,
+      );
+    } finally {
+      for (final sub in subs) {
+        await sub.cancel();
+      }
+    }
+  }
+
   Future<void> _load() async {
     final client = _client!;
+    if (await _waitForInitialRooms()) {
+      if (mounted) setState(() {});
+      return;
+    }
+    if (!mounted) return;
+    if (_findJoinedRoom() != null) {
+      setState(() {});
+      return;
+    }
     final ChannelPeekSnapshot? snapshot;
     try {
       snapshot = await loadChannelPeekSnapshot(client, widget.roomId);
@@ -5128,8 +5444,11 @@ class _ChannelPeekPageState extends State<ChannelPeekPage>
     // перестроение ChatPage: тот StatelessWidget и читает клиента через
     // Provider с listen:false, поэтому приезд комнаты в sync его не будит —
     // без этой проверки читатель остался бы в peek-ленте навсегда.
-    final joinedRoom = _client?.getRoomById(widget.roomId);
+    final joinedRoom = _findJoinedRoom();
     if (joinedRoom != null) {
+      if (widget.roomBuilder != null) {
+        return widget.roomBuilder!(joinedRoom, widget.eventId);
+      }
       // Ключ ОБЯЗАН совпадать с обычной веткой (routes.dart): иначе Flutter
       // считает это другим экраном и пересоздаёт ChatController с потерей
       // состояния при переходе peek → подписан.

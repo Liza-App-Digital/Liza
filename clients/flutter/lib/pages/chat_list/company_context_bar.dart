@@ -47,17 +47,13 @@ class CompanyContextBar extends StatelessWidget {
     );
     final canSeeMembers = space.ownPowerLevel.level >= 50;
     final isAdmin = space.ownPowerLevel.level >= adminPowerLevel;
-    final participantsCount =
-        memberCount ?? space.summary.mJoinedMemberCount ?? 1;
 
     return Container(
       key: ValueKey('company_context_bar_${space.id}'),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
         border: Border(
-          bottom: BorderSide(
-            color: theme.dividerColor.withValues(alpha: 0.5),
-          ),
+          bottom: BorderSide(color: theme.dividerColor.withValues(alpha: 0.5)),
         ),
       ),
       child: Row(
@@ -143,7 +139,11 @@ class CompanyContextBar extends StatelessWidget {
                       const Icon(Icons.people_outlined),
                       const SizedBox(width: 12),
                       Flexible(
-                        child: Text(l10n.countParticipants(participantsCount)),
+                        child: Text(
+                          memberCount == null
+                              ? l10n.companyRosterTitle
+                              : l10n.countParticipants(memberCount!),
+                        ),
                       ),
                     ],
                   ),

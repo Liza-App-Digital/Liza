@@ -19,6 +19,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/send_file_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/adaptive_dialog_action.dart';
+import 'package:liza/widgets/app_toast.dart';
 
 import '../../utils/test_client.dart';
 
@@ -155,17 +156,18 @@ void main() {
           // начинал входную анимацию (~250 мс) заново и на записи экрана не
           // появлялся ВООБЩЕ — это и был корень «ничего не происходит».
           // Тождество Element'а между кадрами и есть «не пересоздана».
-          final first = find.byType(SnackBar).evaluate().single;
+          expect(find.byType(SnackBar), findsNothing);
+          final first = find.byType(AppToastPill).evaluate().single;
           for (var i = 0; i < 10; i++) {
             await tester.pump(const Duration(milliseconds: 100));
           }
-          final after = find.byType(SnackBar).evaluate().single;
+          final after = find.byType(AppToastPill).evaluate().single;
           expect(
             identical(first, after),
             isTrue,
             reason:
-                'SnackBar пересоздан — значит вернулся паттерн '
-                'clearSnackBars()+showSnackBar() на тик, и индикатор снова '
+                'AppToastPill пересоздан — значит вернулся паттерн '
+                'пересоздания плашки на каждый тик, и индикатор снова '
                 'невидим пользователю',
           );
         },
@@ -289,7 +291,8 @@ void main() {
         expect(
           addMoreTile().onTap,
           isNull,
-          reason: 'гарды _sending и _addingMore обязаны быть взаимоисключающими',
+          reason:
+              'гарды _sending и _addingMore обязаны быть взаимоисключающими',
         );
 
         // Дать `_send` дойти до `finally` и снять плашку: её `SnackBar` живёт

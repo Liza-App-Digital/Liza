@@ -58,6 +58,29 @@ def _parents_txn(txn, room_id):
     return {parent for parent, raw in txn if _linked(json.loads(raw)["content"])}
 
 
+def _independent_space_txn(txn, room_id, creator):
+    """До правила единственного корня на сервере могли жить несколько компаний.
+
+    Одного отсутствия родителей в текущем состоянии недостаточно. Проверяем
+    местное создание и обе стороны связи за всю доступную историю. Бывшее
+    подпространство после отвязки не получает самостоятельный справочник.
+    """
+    txn.execute(
+        """
+        SELECT 1 FROM rooms r
+        JOIN room_stats_state s ON s.room_id = r.room_id
+        WHERE r.room_id = ? AND r.creator = ? AND s.room_type = 'm.space'
+          AND NOT EXISTS (
+              SELECT 1 FROM state_events ev
+              WHERE (ev.type = 'm.space.parent' AND ev.room_id = r.room_id)
+                 OR (ev.type = 'm.space.child' AND ev.state_key = r.room_id)
+          )
+        """,
+        (room_id, creator),
+    )
+    return txn.fetchone() is not None
+
+
 @dataclass(frozen=True)
 class Directory:
     members: frozenset[str]
@@ -235,6 +258,12 @@ class CompanyScope:
                     roots.add(remote)
                     continue
             if not parents and company_root is not None:
+                # Для удалённого пространства решение принимает его сервер.
+                if domain == self.local and await self.api.run_db_interaction(
+                    "company_independent_space", _independent_space_txn, rid, create.sender,
+                ) is True:
+                    roots.add(rid)
+                    continue
                 # Несогласованный корень (например, сосед ещё не обновлён)
                 # не превращает рабочие чаты в личные.
                 raise unavailable()
@@ -275,7 +304,7 @@ class CompanyScope:
         if not create or create.content.get("type") != "m.space":
             raise forbidden()
         domain = domain_of(create.sender)
-        if room_id != await self.root(domain):
+        if room_id != await self.resolve(room_id, requester, state):
             raise forbidden()
         get_invited = getattr(self.api._store, "get_invited_users_in_room", None)
         pending = frozenset(await get_invited(room_id)) if callable(get_invited) else frozenset()

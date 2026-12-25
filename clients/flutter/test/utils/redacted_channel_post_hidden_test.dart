@@ -109,31 +109,39 @@ void main() {
     });
   });
 
-  // AC:RL-channel-redacted-post-hidden/4
-  group('регресс-защита: обычный чат не меняет поведение', () {
-    test('удалённое сообщение видно при hideRedactedEvents=false', () {
-      final room = buildRoom(createContent: {});
-      expect(room.isChannel, isFalse);
+  // AC:RL-channel-redacted-post-hidden/4 (обновлено RL-silent-message-delete):
+  // удалённые сообщения скрываются без следа во всех типах чатов.
+  group(
+    'обычный чат и обсуждение: удалённые сообщения также скрываются без следа',
+    () {
+      test('удалённое сообщение скрыто даже при hideRedactedEvents=false', () {
+        final room = buildRoom(createContent: {});
+        expect(room.isChannel, isFalse);
 
-      final redacted = buildMessage(room, redacted: true);
-      expect(redacted.redacted, isTrue);
-      expect([redacted].filterByVisibleInGui(), hasLength(1));
-    });
+        final redacted = buildMessage(room, redacted: true);
+        expect(redacted.redacted, isTrue);
+        expect([redacted].filterByVisibleInGui(), isEmpty);
+        expect(
+          [redacted].filterByVisibleInGui(exceptionEventId: '\$msg'),
+          isEmpty,
+        );
+      });
 
-    test('удалённое сообщение скрыто при hideRedactedEvents=true', () async {
-      await AppSettings.hideRedactedEvents.setItem(true);
-      final room = buildRoom(createContent: {});
-      final redacted = buildMessage(room, redacted: true);
-      expect([redacted].filterByVisibleInGui(), isEmpty);
-    });
+      test('удалённое сообщение скрыто при hideRedactedEvents=true', () async {
+        await AppSettings.hideRedactedEvents.setItem(true);
+        final room = buildRoom(createContent: {});
+        final redacted = buildMessage(room, redacted: true);
+        expect([redacted].filterByVisibleInGui(), isEmpty);
+      });
 
-    test('чат-обсуждение канала — обычное поведение (надгробие видно)', () {
-      final room = buildRoom(
-        createContent: {'com.liza.chat.type': channelDiscussionChatType},
-      );
-      expect(room.isChannel, isFalse);
-      final redacted = buildMessage(room, redacted: true);
-      expect([redacted].filterByVisibleInGui(), hasLength(1));
-    });
-  });
+      test('чат-обсуждение канала — удалённое сообщение также скрыто', () {
+        final room = buildRoom(
+          createContent: {'com.liza.chat.type': channelDiscussionChatType},
+        );
+        expect(room.isChannel, isFalse);
+        final redacted = buildMessage(room, redacted: true);
+        expect([redacted].filterByVisibleInGui(), isEmpty);
+      });
+    },
+  );
 }

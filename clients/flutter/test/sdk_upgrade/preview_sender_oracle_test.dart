@@ -64,7 +64,7 @@ const Map<String, String> _expected4_1 = {
   'chat_list/group': 'Борис: привет от Бориса',
   'chat_list/group_own': 'Вы: своё сообщение',
   'chat_list/channel': 'Борис: привет от Бориса',
-  'chat_list/redacted': 'Удалено пользователем Борис',
+  'chat_list/redacted': 'Пока нет сообщений',
   'chat_list/media': '🖼️ Изображение от Борис',
   'chat_list/reply': 'Борис: ответ',
   'reply/dm': 'Борис: | привет от Бориса',
@@ -356,9 +356,9 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 50)),
         );
         await tester.pump(const Duration(seconds: 1));
-        final key = ValueKey(
-          '${event.eventId}_${event.type}_${event.redacted}',
-        );
+        final key = event.redacted
+            ? const ValueKey('null_null_null')
+            : ValueKey('${event.eventId}_${event.type}_${event.redacted}');
         final text = tester.widget<Text>(
           find.descendant(of: find.byKey(key), matching: find.byType(Text)),
         );

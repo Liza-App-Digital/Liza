@@ -18,6 +18,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat/mini_app_window.dart';
 import 'package:liza/utils/adaptive_orientation.dart';
+import 'package:liza/utils/apns_push_service.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/file_logger.dart';
@@ -91,6 +92,7 @@ void main([List<String> args = const []]) async {
 
       // До всего остального: падение на старте должно остаться на диске.
       await beginAppExitTracking();
+      ApnsPushService.installEarlyScreenLockObserver();
 
       await _optional(
         'context menu',

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'package:liza/l10n/l10n.dart';
@@ -7,6 +8,7 @@ import 'package:liza/pages/demo_auth/demo_auth_flow.dart';
 import 'package:liza/pages/demo_auth/resend_countdown_format.dart';
 import 'package:liza/pages/demo_auth/sms_code_source.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/web_ios_keyboard_fix.dart';
 import 'package:liza/pages/demo_auth/widgets/code_input.dart';
 import 'package:liza/pages/demo_auth/widgets/demo_auth_scaffold.dart';
 import 'package:liza/pages/demo_auth/widgets/otp_actions_row.dart';
@@ -371,10 +373,12 @@ class DemoPasswordInput extends StatefulWidget {
 
 class _DemoPasswordInputState extends State<DemoPasswordInput> {
   final _controller = TextEditingController();
+  final _focusNode = FocusNode();
   bool _obscure = true;
 
   @override
   void dispose() {
+    _focusNode.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -395,9 +399,18 @@ class _DemoPasswordInputState extends State<DemoPasswordInput> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         AutofillGroup(
-          child: TextField(
-            controller: _controller,
-            autofocus: widget.autofocus,
+          child: Listener(
+            onPointerUp: (_) => reopenWebIosKeyboardIfClosed(_focusNode),
+            child: TextField(
+              controller: _controller,
+              focusNode: _focusNode,
+              onTap: () => reopenWebIosKeyboardIfClosed(_focusNode),
+              autofocus:
+                  widget.autofocus &&
+                  shouldAutofocusAuthInput(
+                    isWeb: kIsWeb,
+                    platform: defaultTargetPlatform,
+                  ),
             enabled: !widget.isLoading,
             obscureText: _obscure,
             autocorrect: false,
@@ -425,6 +438,7 @@ class _DemoPasswordInputState extends State<DemoPasswordInput> {
                 onPressed: () => setState(() => _obscure = !_obscure),
               ),
             ),
+          ),
           ),
         ),
         const SizedBox(height: 24),

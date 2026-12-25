@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:matrix/matrix.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,13 +14,27 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/client_manager.dart';
+import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/secure_storage.dart';
 import 'db_file_guard.dart';
 import 'password_witness.dart';
 
 const _passwordStorageKey = 'database_password';
+
+/// На macOS пароль БД переносится в отдельный ключ с `first_unlock`
+/// (`kSecAttrAccessibleAfterFirstUnlock`): старый `database_password` записан с
+/// `unlocked` и на каждом сне/блокировке экрана давал `-25308`
+/// (`errSecInteractionNotAllowed`). Новый ключ читается после первой
+/// разблокировки ОС без ошибок; старый не удаляется ради безопасного отката.
+const _macOsFirstUnlockPasswordKey = 'database_password_after_first_unlock';
 const _maxRetries = 5;
+const _maxLockedRetries = 2;
+
+/// Включена ли на текущей платформе бесшовная миграция пароля БД macOS в
+/// `first_unlock`. Вынесено флагом ради детерминированных host-тестов.
+@visibleForTesting
+bool useMacOsFirstUnlockMigration = PlatformInfos.isMacOS;
 
 /// How many consecutive launches may fail with a null Keychain read (while a
 /// database file exists) before we stop preserving the unreadable DB and
@@ -81,7 +96,7 @@ Future<String?> getDatabaseCipher({
   String? password;
 
   try {
-    password = await _readWithRetry();
+    password = await _readDatabasePassword();
 
     if (password != null) {
       // Successful read — clear any prior transient-lock streak.
@@ -172,6 +187,24 @@ Future<String?> getDatabaseCipher({
       throw PlatformException(code: 'KeychainWriteMismatch');
     }
 
+    if (useMacOsFirstUnlockMigration) {
+      // Дублируем свежий пароль в `first_unlock`, чтобы последующие сны Мака
+      // не упирались в `-25308`. Сбой записи в зеркало не срывает старт.
+      try {
+        await _writeWithRetry(
+          newPassword,
+          key: _macOsFirstUnlockPasswordKey,
+          mOptions: macOsFirstUnlockOptions,
+        );
+      } catch (e, s) {
+        Logs().w(
+          'Unable to persist macOS first_unlock database password mirror',
+          e,
+          s,
+        );
+      }
+    }
+
     // New password persisted — clear the streak so the next launch starts fresh.
     await _resetKeychainLockedBootCount();
     await _recordWitness(password);
@@ -205,19 +238,60 @@ Future<String?> getDatabaseCipher({
   return password;
 }
 
+/// Читает пароль БД с учётом macOS-миграции `unlocked` → `first_unlock`.
+Future<String?> _readDatabasePassword() async {
+  if (!useMacOsFirstUnlockMigration) {
+    return _readWithRetry();
+  }
+  final migrated = await _readWithRetry(
+    key: _macOsFirstUnlockPasswordKey,
+    mOptions: macOsFirstUnlockOptions,
+  );
+  if (migrated != null) return migrated;
+
+  final legacy = await _readWithRetry(key: _passwordStorageKey);
+  if (legacy != null) {
+    // Бесшовно переносим существующий пароль в `first_unlock` при первом
+    // удачном чтении на разблокированном Маке. Старый ключ сохраняем для
+    // совместимости с откатом на старую сборку.
+    try {
+      await _writeWithRetry(
+        legacy,
+        key: _macOsFirstUnlockPasswordKey,
+        mOptions: macOsFirstUnlockOptions,
+      );
+      final verified = await flutterSecureStorage.read(
+        key: _macOsFirstUnlockPasswordKey,
+        mOptions: macOsFirstUnlockOptions,
+      );
+      if (verified == legacy) {
+        Logs().i('Migrated macOS database password to first_unlock keychain');
+      }
+    } catch (e, s) {
+      Logs().w('macOS database password first_unlock migration failed', e, s);
+    }
+  }
+  return legacy;
+}
+
 /// Read the database password with retries on [PlatformException].
-Future<String?> _readWithRetry() async {
+Future<String?> _readWithRetry({
+  String key = _passwordStorageKey,
+  MacOsOptions? mOptions,
+}) async {
   for (var attempt = 1; attempt <= _maxRetries; attempt++) {
     try {
-      return await flutterSecureStorage.read(key: _passwordStorageKey);
+      return await flutterSecureStorage.read(key: key, mOptions: mOptions);
     } on PlatformException catch (e, s) {
+      final limit = isKeychainLockedError(e) ? _maxLockedRetries : _maxRetries;
       Logs().w(
-        'Secure storage read attempt $attempt/$_maxRetries failed',
+        'Secure storage read attempt $attempt/$limit failed',
         e,
         s,
       );
-      if (attempt < _maxRetries) {
-        // Exponential backoff: 500ms, 1s, 2s, 4s, 8s (~15.5s total)
+      if (attempt < limit) {
+        // Exponential backoff: 500ms, 1s, 2s, 4s, 8s (при -25308 — короткий
+        // цикл ~500ms, чтобы повтор на разблокировке Мака не подвисал на 15с).
         await Future.delayed(
           Duration(milliseconds: 500 * (1 << (attempt - 1))),
         );
@@ -230,10 +304,18 @@ Future<String?> _readWithRetry() async {
 }
 
 /// Write the database password with retries on [PlatformException].
-Future<void> _writeWithRetry(String value) async {
+Future<void> _writeWithRetry(
+  String value, {
+  String key = _passwordStorageKey,
+  MacOsOptions? mOptions,
+}) async {
   for (var attempt = 1; attempt <= _maxRetries; attempt++) {
     try {
-      await flutterSecureStorage.write(key: _passwordStorageKey, value: value);
+      await flutterSecureStorage.write(
+        key: key,
+        value: value,
+        mOptions: mOptions,
+      );
       return;
     } on PlatformException catch (e, s) {
       Logs().w(

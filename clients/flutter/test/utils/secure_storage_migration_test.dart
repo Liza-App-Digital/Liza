@@ -159,7 +159,14 @@ void main() {
     test(
       'прочитанный пароль записывает свидетеля и не пишет в хранилище',
       () async {
+        // На macOS при наличии только старого ключа `database_password`
+        // выполняется разовая бесшовная миграция в `first_unlock`; если же
+        // целевой ключ уже присутствует (или на других платформах), повторной
+        // записи в хранилище нет.
         keychain['database_password'] = 'pw';
+        if (useMacOsFirstUnlockMigration) {
+          keychain['database_password_after_first_unlock'] = 'pw';
+        }
         expect(await getDatabaseCipher(), 'pw');
         expect(await passwordWitnessExists(dir.path), isTrue);
         expect(calls.where((c) => c.method == 'write'), isEmpty);

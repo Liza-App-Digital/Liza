@@ -14,7 +14,9 @@ from synapse.events import make_event_from_dict
 
 from synapse_modules.user_search_guard import UserSearchGuardModule
 from synapse_modules.user_search_guard._federation_servlet import UserSearchPolicyFederationServlet
-from synapse_modules.user_search_guard._scope import _parents_txn, parse_registry
+from synapse_modules.user_search_guard._scope import (
+    _independent_space_txn, _parents_txn, parse_registry,
+)
 from synapse_modules.user_search_guard.tests.test_module import (
     CONFIG,
     SingleSpaceGuardModule,
@@ -94,6 +96,84 @@ def test_real_root_only_and_no_guests_even_when_privacy_disabled(guard):
     assert run(module.scope.resolve(ROOT, ME)) == ROOT
     with pytest.raises(SynapseError):
         run(module.scope.resolve(PERSONAL, OUTSIDE))
+
+
+def test_legacy_space_is_its_own_directory_not_the_main_company(guard):
+    module, api, states, joined = guard
+    states[SUB] = room(True)
+    states[CHAT] = room(parent=SUB)
+    joined[SUB] = [ME, LOCAL_GUEST]
+    original = api.run_db_interaction
+
+    async def lookup(desc, func, *args):
+        if func is _independent_space_txn:
+            return args == (SUB, ME)
+        return await original(desc, func, *args)
+
+    api.run_db_interaction = lookup
+    api.http_client.get_json.return_value = {**REGISTRY, "space_id": SUB}
+    for rid in (SUB, CHAT):
+        assert run(module.scope.resolve(rid, ME)) == SUB
+    assert run(module.scope.resolve(ROOT, ME)) == ROOT
+    assert run(module.scope.directory(SUB, ME)).members == {ME, LOCAL_GUEST}
+    with pytest.raises(SynapseError) as err:
+        run(module.scope.directory(SUB, PEER))
+    assert err.value.code == 403
+    assert invite(guard, PEER, SUB)
+    assert not invite(guard, LOCAL_GUEST, SUB)
+    assert invite(guard, LOCAL_GUEST)
+    assert not invite(guard, DISABLED)
+    assert not invite(guard, SERVICE)
+    assert not invite(guard, AGENT, SUB)
+    assert invite(guard, AGENT)
+    assert invite(guard, OUTSIDE)
+    with pytest.raises(SynapseError):
+        run(module.scope.directory(CHAT, ME))
+    req = SimpleNamespace(user=SimpleNamespace(to_string=lambda: ME))
+    run(module.scope.check_initial_invites(req, {
+        "invite": [LOCAL_GUEST],
+        "initial_state": [{"type": "m.space.parent", "state_key": SUB,
+                           "content": {"via": [HOST]}}],
+    }, False))
+    states[CHAT][("m.space.parent", ROOT)] = event({"via": [HOST]})
+    with pytest.raises(SynapseError) as err:
+        run(module.scope.resolve(CHAT, ME))
+    assert err.value.code == 403
+
+
+def test_only_confirmed_independent_spaces_without_parent_history():
+    with sqlite3.connect(":memory:") as db:
+        cur = db.cursor()
+        cur.executescript("""
+            CREATE TABLE rooms(room_id TEXT, creator TEXT);
+            CREATE TABLE room_stats_state(room_id TEXT, room_type TEXT);
+            CREATE TABLE state_events(room_id TEXT, type TEXT, state_key TEXT);
+        """)
+        for rid in (SUB, CHAT):
+            cur.execute("INSERT INTO rooms VALUES(?, ?)", (rid, ME))
+            cur.execute("INSERT INTO room_stats_state VALUES(?, ?)",
+                        (rid, "m.space" if rid == SUB else None))
+        assert _independent_space_txn(cur, SUB, ME)
+        assert not _independent_space_txn(cur, SUB, OUTSIDE)
+        assert not _independent_space_txn(cur, CHAT, ME)
+        assert not _independent_space_txn(cur, "!unknown", ME)
+        for row in [(SUB, "m.space.parent", ROOT), (ROOT, "m.space.child", SUB)]:
+            cur.execute("INSERT INTO state_events VALUES(?, ?, ?)", row)
+            assert not _independent_space_txn(cur, SUB, ME)
+            cur.execute("DELETE FROM state_events")
+
+
+def test_unconfirmed_detached_space_still_fails_closed(guard):
+    module, api, states, joined = guard
+    states[SUB] = room(True)
+    api.run_db_interaction = AsyncMock(side_effect=[ROOT, set(), False])
+    with pytest.raises(SynapseError) as err:
+        run(module.scope.resolve(SUB, ME))
+    assert err.value.code == 503
+    api._store.is_partial_state_room.return_value = True
+    with pytest.raises(SynapseError):
+        run(module.scope.directory(SUB, ME))
+    api.http_client.get_json.assert_not_called()
 
 
 def test_scoped_search_reads_joined_profiles_before_limit_and_never_fans_out(guard):

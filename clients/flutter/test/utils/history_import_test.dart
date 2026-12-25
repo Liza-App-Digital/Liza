@@ -1538,6 +1538,166 @@ void main() {
     },
   );
 
+  for (final size in [const Size(320, 600), const Size(960, 680)]) {
+    testWidgets(
+      'Пропуск недоступного файла и битого зашифрованного сообщения требует подтверждения (${size.width.toInt()}px)',
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+        TargetPlatform.macOS,
+        TargetPlatform.windows,
+      }),
+      (tester) async {
+        final api = _Fixture(
+          userId: _local,
+          encryption: _ImportEncryption(_DeviceKeyManager()),
+        );
+        await tester.runAsync(() async {
+          api.addPickerRoom(_sourceId, 'Архив', encrypted: true, power: 0);
+          api.addPickerRoom(_targetId, 'Целевая группа');
+        });
+        final text = _text(r'$text', _day);
+        final brokenEncrypted = _encrypted(r'$broken', 'broken-session', '');
+        final missingFile = _event(
+          r'$missingFile',
+          _day,
+          content: {
+            'msgtype': 'm.file',
+            'body': 'карантин.pdf',
+            'url': 'mxc://example.test/quarantined',
+          },
+        );
+        final events = [text, brokenEncrypted, missingFile];
+        api.events[r'$text'] = text;
+        api.forwardPages[null] = _page('start', events);
+        api.pages[null] = _page('end', events);
+        var shared = 0;
+        api.memoryRequest = (request) async {
+          if (request.url.pathSegments.last == 'memory') {
+            return api._json({
+              'operations': [
+                if (api.operation?['completed'] == true)
+                  api.operation!['operation_id'],
+              ],
+              'excluded': 0,
+            });
+          }
+          if (request.method == 'GET') {
+            return api._json({
+              'total': 1,
+              'events': [
+                {...text, 'event_id': r'$copied', 'room_id': _targetId},
+              ],
+            });
+          }
+          shared += (jsonDecode(request.body)['messages'] as List).length;
+          return api._json({'added': 1, 'existing': 0});
+        };
+
+        await pumpImport(tester, api, size);
+        await tapAndWait(tester, find.text('Проверить импорт'));
+        await tester.tap(find.text('Выбрать чат'));
+        await tester.pumpAndSettle();
+        await tapAndWait(tester, find.text('Архив'));
+        await tapAndWait(
+          tester,
+          find.text('Далее'),
+          timeout: const Duration(seconds: 12),
+        );
+
+        // AC:RL-private-history-import/67
+        expect(
+          find.text(
+            'Можно пропустить недоступные сообщения и файлы или восстановить доступ и повторить проверку',
+          ),
+          findsOneWidget,
+        );
+        final available = find.text('Импортировать доступные сообщения');
+        expect(available.hitTestable(), findsOneWidget);
+
+        await tester.tap(available);
+        await tester.pumpAndSettle();
+        expect(find.text('Пропустить недоступные сообщения?'), findsOneWidget);
+        expect(
+          find.textContaining(
+            'К импорту — 1\n'
+            'Пропустим без расшифровки — 1\n'
+            'Пропустим с недоступными файлами — 1',
+          ),
+          findsOneWidget,
+        );
+        expect(api.writeCalls, isEmpty);
+
+        await tester.tap(find.text('Отмена'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(api.writeCalls, isEmpty);
+        expect(shared, 0);
+
+        await tester.tap(available);
+        await tester.pumpAndSettle();
+        await tapAndWait(tester, find.text('Импортировать'));
+        expect(find.text('История импортирована'), findsOneWidget);
+        expect(api.eventReads, [r'$text']);
+        expect(api.sentEvents.length, 1);
+        expect(shared, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'Подтверждение пропуска только недоступного файла не показывает счётчик расшифровки',
+    (tester) async {
+      final api = _Fixture(userId: _local);
+      await tester.runAsync(() async {
+        api.addPickerRoom(_sourceId, 'Архив', power: 0);
+        api.addPickerRoom(_targetId, 'Целевая группа');
+      });
+      final text = _text(r'$text', _day);
+      final missingFile = _event(
+        r'$missingFile',
+        _day,
+        content: {
+          'msgtype': 'm.file',
+          'body': 'карантин.pdf',
+          'url': 'mxc://example.test/quarantined',
+        },
+      );
+      api.events[r'$text'] = text;
+      api.forwardPages[null] = _page('start', [text, missingFile]);
+      api.pages[null] = _page('end', [text, missingFile]);
+
+      await pumpImport(tester, api, const Size(320, 600));
+      await tapAndWait(tester, find.text('Проверить импорт'));
+      await tester.tap(find.text('Выбрать чат'));
+      await tester.pumpAndSettle();
+      await tapAndWait(tester, find.text('Архив'));
+      await tapAndWait(
+        tester,
+        find.text('Далее'),
+        timeout: const Duration(seconds: 12),
+      );
+
+      final available = find.text('Импортировать доступные сообщения');
+      expect(available.hitTestable(), findsOneWidget);
+      await tester.tap(available);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Пропустить недоступные сообщения?'), findsOneWidget);
+      expect(
+        find.textContaining('К импорту — 1\nПропустим с недоступными файлами — 1'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Пропустим без расшифровки'), findsNothing);
+      await tapAndWait(tester, find.text('Импортировать'));
+      expect(find.text('История импортирована'), findsOneWidget);
+      expect(api.eventReads, [r'$text']);
+      expect(api.sentEvents.length, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Итог завершённого импорта доступен при новом открытии диалога', (
     tester,
   ) async {
@@ -2391,11 +2551,145 @@ void main() {
     expect(plan.total, 1);
     expect(plan.canStart, isFalse);
     expect(plan.canSkipMissingKeys, isFalse);
+    expect(plan.canSkipUnavailable, isTrue);
     await expectLater(
       api.service.execute(plan, skipMissingKeys: true),
       throwsA(_failure('not_ready')),
     );
     expect(api.writeCalls, isEmpty);
+
+    // AC:RL-private-history-import/66
+    api.events[r'$text'] = _text(r'$text', _day);
+    final done = await api.service.execute(plan, skipUnavailable: true);
+    expect(done.completed, isTrue);
+    expect(done.total, 1);
+    expect(api.eventReads, [r'$text']);
+    expect(api.sentEvents.length, 1);
+  });
+
+  test(
+    'с явным подтверждением пропускает сообщение с недоступным файлом и сохраняет ответ',
+    () async {
+      final api = _Fixture();
+      final text = _text(r'$text', _day);
+      final missingFile = _event(
+        r'$file',
+        _day,
+        content: {
+          'msgtype': 'm.file',
+          'body': 'карантин.pdf',
+          'url': 'mxc://example.test/missing',
+        },
+      );
+      final reply = _text(r'$reply', _day, extra: _reply(r'$file'));
+      final edit = _text(
+        r'$edit',
+        _day,
+        extra: {
+          'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$file'},
+          'm.new_content': {'msgtype': 'm.text', 'body': 'правка'},
+        },
+      );
+      final reaction = _event(
+        r'$reaction',
+        _day,
+        type: 'm.reaction',
+        content: {
+          'm.relates_to': {
+            'rel_type': 'm.annotation',
+            'event_id': r'$file',
+            'key': '+',
+          },
+        },
+      );
+      api.pages[null] = _page('start', [
+        reaction,
+        edit,
+        reply,
+        missingFile,
+        text,
+      ]);
+      api.events.addAll({r'$text': text, r'$reply': reply});
+
+      final plan = await api.preflight();
+      // AC:RL-private-history-import/65
+      expect(plan.total, 2);
+      expect(plan.missingFiles, 1);
+      expect(plan.missingFileEvents, 1);
+      expect(plan.missingFileEventIds, [r'$file']);
+      expect(plan.fallbackReplies, 1);
+      expect(plan.relationSkipped, 2);
+      expect(plan.canStart, isFalse);
+      expect(plan.canSkipMissingKeys, isFalse);
+      expect(plan.canSkipUnavailable, isTrue);
+      await expectLater(
+        api.service.execute(plan),
+        throwsA(_failure('not_ready')),
+      );
+      await expectLater(
+        api.service.execute(plan, skipMissingKeys: true),
+        throwsA(_failure('not_ready')),
+      );
+      expect(api.writeCalls, isEmpty);
+
+      final done = await api.service.execute(plan, skipUnavailable: true);
+      expect(done.completed, isTrue);
+      expect(done.total, 2);
+      expect(api.eventReads, [r'$text', r'$reply']);
+      final items = (api.operation!['items'] as List)
+          .cast<Map<String, Object?>>();
+      expect(items.map((item) => item['event_id']), [r'$text', r'$reply']);
+      expect(items.last['fallback_reply'], isTrue);
+      expect(api.sentEvents.length, 2);
+    },
+  );
+
+  test('нельзя пропустить недоступные файлы при превышении лимита или нуле готовых', () async {
+    final truncatedApi = _Fixture();
+    truncatedApi.pages[null] = _page('start', [
+      for (var i = 0; i <= historyImportEventLimit; i++)
+        _text('\$event-$i', _day),
+      _event(
+        r'$missingFile',
+        _day,
+        content: {
+          'msgtype': 'm.file',
+          'body': 'документ',
+          'url': 'mxc://example.test/missing',
+        },
+      ),
+    ]);
+    final truncatedPlan = await truncatedApi.preflight();
+    expect(truncatedPlan.truncated, isTrue);
+    expect(truncatedPlan.missingFiles, 1);
+    expect(truncatedPlan.canSkipUnavailable, isFalse);
+    await expectLater(
+      truncatedApi.service.execute(truncatedPlan, skipUnavailable: true),
+      throwsA(_failure('not_ready')),
+    );
+    expect(truncatedApi.writeCalls, isEmpty);
+
+    final emptyApi = _Fixture();
+    emptyApi.pages[null] = _page('start', [
+      _event(
+        r'$onlyMissing',
+        _day,
+        content: {
+          'msgtype': 'm.file',
+          'body': 'документ',
+          'url': 'mxc://example.test/missing',
+        },
+      ),
+    ]);
+    final emptyPlan = await emptyApi.preflight();
+    expect(emptyPlan.total, 0);
+    expect(emptyPlan.missingFiles, 1);
+    expect(emptyPlan.canSkipUnavailable, isFalse);
+    await expectLater(
+      emptyApi.service.execute(emptyPlan, skipUnavailable: true),
+      throwsA(_failure('not_ready')),
+    );
+    expect(emptyApi.writeCalls, isEmpty);
   });
 
   test('нельзя подтвердить пропуск ключей при превышении лимита', () async {

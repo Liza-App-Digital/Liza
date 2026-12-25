@@ -131,7 +131,7 @@ class InvitationSelectionView extends StatelessWidget {
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      l10n.companyScopeLoadFailed,
+                      controller.scopeFailure!.label(l10n),
                       textAlign: TextAlign.center,
                       style: theme.textTheme.titleMedium,
                     ),

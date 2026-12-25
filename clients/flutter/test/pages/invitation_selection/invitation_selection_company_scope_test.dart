@@ -520,6 +520,12 @@ void main() {
         await open(tester);
         await search(tester, 'Анна');
         expect(find.byKey(_error), findsOneWidget);
+        expect(state(tester).scopeFailure, switch (failure) {
+          'resolve' => CompanyLoadFailure.space,
+          'bots' => CompanyLoadFailure.agents,
+          'search' => CompanyLoadFailure.search,
+          _ => CompanyLoadFailure.members,
+        });
         expect(row(_member), findsNothing);
         expect(row(_outside), findsNothing);
         expect(row(_cup), findsNothing);
@@ -784,7 +790,8 @@ void main() {
       directory.members.add(federatedJoined);
       final encodedRoom = Uri.encodeComponent(_root);
       for (final roomPart in [encodedRoom, Uri.encodeComponent(encodedRoom)]) {
-        final invitePath = '/client/v3/rooms/$roomPart/members?membership=invite';
+        final invitePath =
+            '/client/v3/rooms/$roomPart/members?membership=invite';
         fakeApi(client).api['GET']![invitePath] = (_) => {
           'chunk': [
             {

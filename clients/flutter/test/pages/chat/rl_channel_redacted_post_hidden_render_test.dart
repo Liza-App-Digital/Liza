@@ -239,7 +239,7 @@ void main() {
   for (final type in [null, channelDiscussionChatType]) {
     testWidgets(
       'AC:RL-channel-redacted-post-hidden/4 — ${type ?? 'обычный чат'}: '
-      'надгробие удалённого сообщения остаётся в ленте',
+      'удалённое сообщение исчезает без следа, живое на месте',
       (tester) async {
         final room = buildRoom(type);
         await pump(
@@ -248,15 +248,17 @@ void main() {
         );
 
         expect(messageOf(r'$live'), findsOneWidget);
-        expect(messageOf(r'$deleted'), findsOneWidget);
+        expect(messageOf(r'$deleted'), findsNothing);
+        expect(find.text('🔥'), findsNothing);
         await unmount(tester);
       },
     );
   }
 
   testWidgets(
-    'AC:RL-channel-redacted-post-hidden/5 — Message удалённого поста канала в '
-    'обход фильтра: ни реакций, ни «Прокомментировать»',
+    'AC:RL-channel-redacted-post-hidden/5 AC:RL-silent-message-delete/2 — '
+    'Message удалённого поста канала в обход фильтра: схлопывается в ноль '
+    'без реакций и «Прокомментировать»',
     (tester) async {
       final room = buildRoom(channelChatType);
       final timeline = timelineOf(room, withLive: false);
@@ -284,7 +286,13 @@ void main() {
         ),
       );
 
-      expect(messageOf(r'$deleted'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is Message && w.event.eventId == r'$deleted',
+          skipOffstage: false,
+        ),
+        findsOneWidget,
+      );
       expect(find.byType(ChannelPostFooter), findsNothing);
       expect(find.text(ru.channelAddComment), findsNothing);
       expect(find.text('🔥'), findsNothing);

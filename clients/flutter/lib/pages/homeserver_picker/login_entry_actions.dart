@@ -8,6 +8,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/phone_country.dart';
 import 'package:liza/utils/phone_country_resolver.dart';
 import 'package:liza/utils/phone_input_formatter.dart';
+import 'package:liza/utils/web_ios_keyboard_fix.dart';
 
 /// Кнопки/поле ввода первого экрана.
 ///
@@ -64,6 +65,7 @@ class LoginEntryActions extends StatefulWidget {
 
 class _LoginEntryActionsState extends State<LoginEntryActions> {
   final TextEditingController _phone = TextEditingController();
+  final FocusNode _phoneFocus = FocusNode();
 
   /// Живая маска: раскладывает цифры по формату страны прямо при вводе.
   final PhoneInputFormatter _mask = PhoneInputFormatter();
@@ -120,7 +122,7 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
     final resolver = widget.countryResolver;
     if (resolver == null) return;
     final country = await resolver.resolveByIp();
-    if (!mounted || country == null || _touched) return;
+    if (!mounted || country == null || _touched || _phoneFocus.hasFocus) return;
     setState(() => _applyCountry(country));
   }
 
@@ -137,6 +139,7 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
 
   @override
   void dispose() {
+    _phoneFocus.dispose();
     _phone.dispose();
     super.dispose();
   }
@@ -184,9 +187,13 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
             ),
           ),
           SizedBox(height: 8 * widget.density),
-          TextField(
-            controller: _phone,
-            keyboardType: TextInputType.phone,
+          Listener(
+            onPointerUp: (_) => reopenWebIosKeyboardIfClosed(_phoneFocus),
+            child: TextField(
+              controller: _phone,
+              focusNode: _phoneFocus,
+              onTap: () => reopenWebIosKeyboardIfClosed(_phoneFocus),
+              keyboardType: TextInputType.phone,
             autofillHints: const [AutofillHints.telephoneNumber],
             inputFormatters: [
               // Маска сама фильтрует мусор, снимает `tel:`, BiDi-метки и
@@ -244,6 +251,7 @@ class _LoginEntryActionsState extends State<LoginEntryActions> {
               }
             }),
             onSubmitted: (_) => _submit(),
+          ),
           ),
           SizedBox(height: 8 * widget.density),
           // Ошибка рисуется УСЛОВНО, без зарезервированного места: пустой

@@ -6107,6 +6107,15 @@
   "historyImportSkipKeysTitle": "Skip messages with missing keys?",
   "historyImportSkipKeysSummary": "Events to import — {ready}\nMessages to skip — {skipped}\n\nThe original chat will stay unchanged. Skipped messages won’t be added to the copy automatically",
   "@historyImportSkipKeysSummary": {"placeholders":{"ready":{"type":"int"},"skipped":{"type":"int"}}},
+  "historyImportSkipUnavailableHint": "You can skip unavailable messages and files or restore access and check again",
+  "historyImportSkipUnavailableTitle": "Skip unavailable messages?",
+  "historyImportSkipUnavailableReady": "Events to import — {count}",
+  "@historyImportSkipUnavailableReady": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableKeys": "Messages that can’t be decrypted — {count}",
+  "@historyImportSkipUnavailableKeys": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableFiles": "Messages with unavailable files — {count}",
+  "@historyImportSkipUnavailableFiles": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableFooter": "The original chat will stay unchanged. Skipped messages won’t be added to the copy automatically",
   "historyImportStartPartial": "Import available history",
   "historyImportStatus": "Check import status",
   "historyImportCheckingStatus": "Checking import status…",
@@ -6341,6 +6350,10 @@
     }
   },
   "companyScopeLoadFailed": "Could not load company members",
+  "companyResolveFailed": "Could not identify the company for this chat",
+  "companyRosterTitle": "Company members",
+  "companyAgentsLoadFailed": "Could not load company agents",
+  "companySearchFailed": "Could not search this company",
   "companyScopeNoMatches": "No matches in {company}",
   "@companyScopeNoMatches": {
     "placeholders": {

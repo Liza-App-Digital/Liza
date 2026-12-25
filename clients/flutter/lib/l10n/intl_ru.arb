@@ -6065,6 +6065,15 @@
   "historyImportSkipKeysTitle": "Пропустить сообщения без ключей?",
   "historyImportSkipKeysSummary": "К импорту — {ready}\nПропустим без ключей — {skipped}\n\nИсходный чат не изменится. Пропущенные сообщения не добавятся в копию автоматически",
   "@historyImportSkipKeysSummary": {"placeholders":{"ready":{"type":"int"},"skipped":{"type":"int"}}},
+  "historyImportSkipUnavailableHint": "Можно пропустить недоступные сообщения и файлы или восстановить доступ и повторить проверку",
+  "historyImportSkipUnavailableTitle": "Пропустить недоступные сообщения?",
+  "historyImportSkipUnavailableReady": "К импорту — {count}",
+  "@historyImportSkipUnavailableReady": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableKeys": "Пропустим без расшифровки — {count}",
+  "@historyImportSkipUnavailableKeys": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableFiles": "Пропустим с недоступными файлами — {count}",
+  "@historyImportSkipUnavailableFiles": {"placeholders":{"count":{"type":"int"}}},
+  "historyImportSkipUnavailableFooter": "Исходный чат не изменится. Пропущенные сообщения не добавятся в копию автоматически",
   "historyImportStartPartial": "Импортировать доступную историю",
   "historyImportStatus": "Проверить состояние импорта",
   "historyImportCheckingStatus": "Проверяем состояние импорта…",
@@ -6298,6 +6307,10 @@
     }
   },
   "companyScopeLoadFailed": "Не удалось загрузить состав компании",
+  "companyResolveFailed": "Не удалось определить компанию для этого чата",
+  "companyRosterTitle": "Участники компании",
+  "companyAgentsLoadFailed": "Не удалось загрузить агентов компании",
+  "companySearchFailed": "Не удалось выполнить поиск в компании",
   "companyScopeNoMatches": "Нет совпадений в компании {company}",
   "@companyScopeNoMatches": {
     "placeholders": {

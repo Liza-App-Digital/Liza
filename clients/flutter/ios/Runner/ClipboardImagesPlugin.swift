@@ -16,13 +16,21 @@ import UIKit
 ///    внутри авторизованного UIKit вызова `paste(_:)` растры считываются без
 ///    системного алерта и передаются в Dart событием `nativeImagesPasted`.
 ///
+/// ВАЖНО: `channel` ОБЯЗАН быть сильной ссылкой (НЕ `weak`): в Flutter engine
+/// (`FlutterChannels.mm:setMethodCallHandler`) обработчик бинарного мессенджера
+/// намеренно НЕ удерживает `FlutterMethodChannel`. Со слабой ссылкой `channel`
+/// освобождался ARC сразу после `register(with:)`, и `paste(_:)` читал буфер
+/// (показывая системный баннер «Liza: вставлено из …»), но молча терял
+/// картинку из-за `Self.channel == nil`.
+///
 /// Совпадает с `MethodChannel('liza/clipboard')` в
 /// `lib/utils/clipboard_paste.dart`.
 public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
     private static let channelName = "liza/clipboard"
 
-    private static weak var channel: FlutterMethodChannel?
+    private static var channel: FlutterMethodChannel?
     private static var nativeImagePasteEnabled = false
+    private static var pasteSessionGeneration: UInt64 = 0
     private static var swizzleInstalled = false
 
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -38,21 +46,34 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
         case "images":
-            result(Self.readClipboardPngs())
+            result(Self.encodeImages(Self.readClipboardUIImages()))
         case "setNativeImagePasteEnabled":
             Self.nativeImagePasteEnabled = (call.arguments as? Bool) ?? false
+            Self.pasteSessionGeneration &+= 1
             result(nil)
         default:
             result(FlutterMethodNotImplemented)
         }
     }
 
-    private static func readClipboardPngs() -> [FlutterStandardTypedData] {
-        // `UIPasteboard.general.images` — все растры буфера. Нормализуем в PNG,
-        // чтобы клиент не гадал формат (mimeType image/png).
-        let images = UIPasteboard.general.images ?? []
-        return images.compactMap { image in
-            guard let data = image.pngData() else { return nil }
+    /// Читает растры из `UIPasteboard.general` синхронно (внутри авторизованного
+    /// UIKit вызова `paste(_:)`). Если `images` пуст (некоторые источники iOS
+    /// заполняют только одиночный `image`), подхватывает `UIPasteboard.general.image`.
+    private static func readClipboardUIImages() -> [UIImage] {
+        if let multiple = UIPasteboard.general.images, !multiple.isEmpty {
+            return multiple
+        }
+        if let single = UIPasteboard.general.image {
+            return [single]
+        }
+        return []
+    }
+
+    private static func encodeImages(_ images: [UIImage]) -> [FlutterStandardTypedData] {
+        images.compactMap { image in
+            guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.92) else {
+                return nil
+            }
             return FlutterStandardTypedData(bytes: data)
         }
     }
@@ -120,10 +141,21 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
             if Self.nativeImagePasteEnabled,
                UIPasteboard.general.hasImages,
                !Self.clipboardTextIsHttpUrl() {
-                let pngs = Self.readClipboardPngs()
-                if !pngs.isEmpty, let channel = Self.channel {
-                    DispatchQueue.main.async {
-                        channel.invokeMethod("nativeImagesPasted", arguments: pngs)
+                let uiImages = Self.readClipboardUIImages()
+                let capturedGen = Self.pasteSessionGeneration
+                if !uiImages.isEmpty, let channel = Self.channel {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let encoded = Self.encodeImages(uiImages)
+                        guard !encoded.isEmpty else { return }
+                        DispatchQueue.main.async {
+                            // Если за время фонового кодирования пользователь
+                            // закрыл или сменил чат, не вставляем картинку в чужой чат.
+                            guard Self.nativeImagePasteEnabled,
+                                  Self.pasteSessionGeneration == capturedGen else {
+                                return
+                            }
+                            channel.invokeMethod("nativeImagesPasted", arguments: encoded)
+                        }
                     }
                     return
                 }
