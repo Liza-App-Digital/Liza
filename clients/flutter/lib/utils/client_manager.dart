@@ -8,7 +8,6 @@ import 'package:flutter_vodozemac/flutter_vodozemac.dart' as vod;
 import 'package:matrix/encryption/utils/key_verification.dart';
 import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:universal_html/html.dart' as html;
 
 import 'package:liza/utils/liza_client.dart';
 import 'package:liza/utils/push_contract.dart';
@@ -21,6 +20,8 @@ import 'package:liza/utils/mcp_connections.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/init_with_restore.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/safe_image_resizer.dart';
+import 'package:liza/utils/web_notification_adapter.dart';
 import 'package:liza/utils/share_keys_with.dart';
 import 'matrix_sdk_extensions/flutter_matrix_dart_sdk_database/builder.dart';
 
@@ -174,6 +175,7 @@ abstract class ClientManager {
       httpClient: CustomHttpClient.createHTTPClient(
         androidSdkVersion: androidSdk,
       ),
+      customImageResizer: safeResizeImage,
       verificationMethods: {
         KeyVerificationMethod.numbers,
         if (kIsWeb || PlatformInfos.isMobile || PlatformInfos.isLinux)
@@ -312,9 +314,7 @@ abstract class ClientManager {
 
   static void sendInitNotification(String title, String body) async {
     if (kIsWeb) {
-      if (html.Notification.supported) {
-        html.Notification(title, body: body);
-      }
+      WebNotificationAdapter.show(title, body: body);
       return;
     }
     if (Platform.isLinux) {

@@ -279,13 +279,17 @@ Future<String?> _readWithRetry({
   String key = _passwordStorageKey,
   MacOsOptions? mOptions,
 }) async {
+  final stage = key == _macOsFirstUnlockPasswordKey ? 'first_unlock' : 'legacy';
   for (var attempt = 1; attempt <= _maxRetries; attempt++) {
     try {
       return await flutterSecureStorage.read(key: key, mOptions: mOptions);
     } on PlatformException catch (e, s) {
       final limit = isKeychainLockedError(e) ? _maxLockedRetries : _maxRetries;
+      final osStatus = _extractOsStatus(e);
       Logs().w(
-        'Secure storage read attempt $attempt/$limit failed',
+        'Secure storage read failed (stage=$stage attempt=$attempt/$limit '
+        'code=${e.code} osStatus=${osStatus ?? 'none'} '
+        'locked=${isKeychainLockedError(e)})',
         e,
         s,
       );
@@ -301,6 +305,13 @@ Future<String?> _readWithRetry({
     }
   }
   return null;
+}
+
+/// Извлекает числовой OSStatus (например `-25308`) из [PlatformException]
+/// без утечки произвольного текста или ключей (P-14 #2326).
+String? _extractOsStatus(PlatformException e) {
+  final source = '${e.code} ${e.message ?? ''} ${e.details ?? ''}';
+  return RegExp(r'-\d{4,6}').firstMatch(source)?.group(0);
 }
 
 /// Write the database password with retries on [PlatformException].

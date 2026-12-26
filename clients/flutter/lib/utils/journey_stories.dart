@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/stories/story_model.dart';
 
 /// Круг ленты, каким его видит человек.
@@ -82,6 +83,7 @@ abstract final class JourneyStories {
   static Map<String, Object> _status(Object? error) => {
     if (error is MatrixException)
       if (error.response?.statusCode case final int code) 'http_status': code,
+    if (error != null) 'err_class': netErrorClass(error),
   };
 
   /// Почему комната не отдала сторис. Одна запись на комнату и операцию за
@@ -141,7 +143,13 @@ abstract final class JourneyStories {
     var presence = await _presence(client, snapshot, people);
     if (content.differs || presence.differs) {
       await Future<void>.delayed(settle);
-      snapshot = take() ?? snapshot;
+      final fresh = take();
+      if (fresh == null) {
+        // Лента ушла с экрана во время settle — не сравниваем с устаревшим
+        // снимком (P-13: ложный presence_mismatch после скрытия ленты).
+        return;
+      }
+      snapshot = fresh;
       if (content.differs) {
         content = content.confirmedBy(await _content(client, snapshot, sample));
       }

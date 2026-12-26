@@ -10,6 +10,7 @@ import logging
 from collections.abc import Mapping
 
 from ._logic import (
+    CHANNEL_STORIES_OF_KEY,
     CHAT_TYPE_KEY,
     DEFAULT_BOT_LOCALPARTS,
     DEFAULT_BOTS_HOMESERVER,
@@ -18,6 +19,7 @@ from ._logic import (
     is_bot_user,
     is_hidden_room,
     is_local_room,
+    is_stories_room_name,
     level_from_power,
     power_from_content,
 )
@@ -86,7 +88,13 @@ def _content_from_json(raw: str | None) -> dict | None:
 
 
 def build_dossier_groups(
-    rows, *, target_id: str, server_name: str, dm_room_ids, bot_dm_room_ids
+    rows,
+    *,
+    target_id: str,
+    server_name: str,
+    dm_room_ids,
+    bot_dm_room_ids,
+    allowed_room_ids=None,
 ) -> dict:
     groups: dict[str, list] = {
         "spaces": [],
@@ -107,6 +115,8 @@ def build_dossier_groups(
     ) in rows:
         if not is_local_room(room_id, server_name):
             continue
+        if allowed_room_ids is not None and room_id not in allowed_room_ids:
+            continue
         is_bot_dm = room_id in bot_dm_room_ids
         if room_id in dm_room_ids and not is_bot_dm:
             continue
@@ -116,9 +126,16 @@ def build_dossier_groups(
         create_content = _content_from_json(create_raw) or {}
         chat_type = create_content.get(CHAT_TYPE_KEY)
         legacy_stories = create_content.get(LEGACY_STORIES_KEY) is True
+        channel_stories_of = create_content.get(CHANNEL_STORIES_OF_KEY)
         topology_content = _content_from_json(topology_raw)
 
         if is_hidden_room(topology_content, chat_type, legacy_stories):
+            continue
+        if channel_stories_of is not None:
+            continue
+        if room_type not in ("m.space", "com.liza.channel") and is_stories_room_name(
+            name
+        ):
             continue
 
         # Легаси-ключ определяет ТИП комнаты (зеркало lizaChatType), но при
@@ -129,6 +146,8 @@ def build_dossier_groups(
             room_type,
             chat_type,
             legacy_stories=legacy_stories and topology_content is None,
+            channel_stories_of=channel_stories_of,
+            room_name=name,
         )
         if group is None:
             continue
@@ -140,6 +159,7 @@ def build_dossier_groups(
                 "name": name,
                 "avatar": avatar,
                 "level": level_from_power(power),
+                "power_level": power,
             }
         )
 
@@ -218,7 +238,9 @@ class DossierBuilder:
                 rooms.update(str(room) for room in value)
         return rooms
 
-    async def collect(self, target_id: str) -> dict:
+    async def collect(
+        self, target_id: str, *, allowed_room_ids=None
+    ) -> dict:
         rows = await self._fetch_rows(target_id)
         dm_rooms = await self._dm_room_ids(target_id)
         bot_dm_rooms = await self._bot_dm_room_ids(target_id)
@@ -228,6 +250,7 @@ class DossierBuilder:
             server_name=self._server_name,
             dm_room_ids=dm_rooms,
             bot_dm_room_ids=bot_dm_rooms,
+            allowed_room_ids=allowed_room_ids,
         )
 
     async def power_in_room(self, user_id: str, room_id: str) -> int:

@@ -8,8 +8,8 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/url_launcher.dart';
-import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
+import 'package:liza/widgets/user_avatar.dart';
 import 'linkified_span.dart';
 
 class PollWidget extends StatelessWidget {
@@ -140,18 +140,20 @@ class PollWidget extends StatelessWidget {
                                 ),
                                 const SizedBox(width: 2),
                                 ...votedUserIds.map((userId) {
-                                  final user = event.room
-                                      .getState(EventTypes.RoomMember, userId)
-                                      ?.asUser(event.room);
+                                  final user =
+                                      event.room
+                                          .getState(
+                                            EventTypes.RoomMember,
+                                            userId,
+                                          )
+                                          ?.asUser(event.room) ??
+                                      User(userId, room: event.room);
                                   return Padding(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 2.0,
                                     ),
-                                    child: Avatar(
-                                      mxContent: user?.avatarUrl,
-                                      name:
-                                          user?.calcDisplayname() ??
-                                          userId.localpart,
+                                    child: UserAvatar(
+                                      user: user,
                                       size:
                                           12 * AppSettings.fontSizeFactor.value,
                                     ),

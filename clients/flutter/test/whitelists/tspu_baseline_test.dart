@@ -22,6 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
 import 'package:liza/utils/custom_http_client.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 
 const _host = 'synapse.liza.local';
 final _uri = Uri.parse('https://$_host/_matrix/client/versions');
@@ -231,9 +232,38 @@ void main() {
     expect(attempts, 3);
   });
 
-  test(
-    'переход на зеркало ≤ 8 с от первого отказа',
-    () {},
-    skip: 'ждёт EndpointRouter (LABA-3214) и зеркальный вход (LABA-3212)',
-  );
+  test('переход на зеркало ≤ 8 с от первого отказа (drop / rst / dns / tls-hang)', () async {
+    const mirrorHost = 'mirror.liza.local';
+    FailoverState.resetForTest();
+    EndpointSource.override = {_host: mirrorHost};
+    addTearDown(() {
+      FailoverState.resetForTest();
+      EndpointSource.override = null;
+    });
+    for (final mode in ['drop', 'dns', 'rst', 'tls-hang']) {
+      FailoverState.resetForTest();
+      EndpointSource.override = {_host: mirrorHost};
+      await _ctlCall('POST', '/mode', {'entry': 'primary', 'mode': mode});
+      await _ctlCall('POST', '/mode', {'entry': 'mirror', 'mode': 'pass'});
+      final sw = Stopwatch()..start();
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final client = CustomHttpClient.createHTTPClient();
+        try {
+          final resp = await client.get(_uri).timeout(_cap);
+          sw.stop();
+          results.add(
+            _Measure('failover-$mode', 'ok', sw.elapsed, status: resp.statusCode),
+          );
+          expect(resp.statusCode, 200, reason: 'mode=$mode');
+          expect(
+            sw.elapsed,
+            lessThanOrEqualTo(const Duration(seconds: 8)),
+            reason: 'mode=$mode превысил бюджет 8 с: ${sw.elapsed}',
+          );
+        } finally {
+          client.close();
+        }
+      }, _StandOverrides());
+    }
+  }, timeout: const Timeout(Duration(seconds: 60)));
 }

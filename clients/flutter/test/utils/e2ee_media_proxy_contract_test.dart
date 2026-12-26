@@ -91,6 +91,14 @@ void main() {
     final client = using ?? HttpClient();
     try {
       final response = await (await client.getUrl(Uri.parse(url))).close();
+      if (response.statusCode != HttpStatus.ok &&
+          response.statusCode != HttpStatus.partialContent) {
+        await response.drain<void>();
+        throw HttpException(
+          'HTTP ${response.statusCode}',
+          uri: Uri.parse(url),
+        );
+      }
       final result = <int>[];
       await for (final chunk in response) {
         result.addAll(chunk);

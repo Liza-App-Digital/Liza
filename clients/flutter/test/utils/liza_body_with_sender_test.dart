@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/liza_body_with_sender.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'test_client.dart';
 
 // ledger:RL-matrix-sdk-upgrade
@@ -120,6 +121,74 @@ void main() {
     expect(
       await lizaBodyWithSenderFetched(e, i18n, withSenderNamePrefix: true),
       lizaBodyWithSender(e, i18n, withSenderNamePrefix: true),
+    );
+  });
+
+  test(
+    'AC:RL-private-history-import/70 импортированное голосовое и медиа показывают реального автора',
+    () {
+    final legacyRoom = Room(
+      id: '!kOtmRlJufxfxAMFvoZ:synapse.liza.laba.prodamus.tech',
+      client: client,
+      membership: Membership.join,
+    );
+    legacyRoom.setState(
+      User(
+        '@daniel:example.invalid',
+        room: legacyRoom,
+        membership: 'join',
+        displayName: 'Даниэль Фурман',
+      ),
+    );
+    final legacyVoice = Event(
+      eventId: r'$legacy-voice',
+      senderId: '@liza_history_import:example.invalid',
+      originServerTs: DateTime.fromMillisecondsSinceEpoch(1000),
+      type: EventTypes.Message,
+      unsigned: const {
+        'ru.liza.history_import.author': {
+          'user_id': '@daniel:example.invalid',
+          'joined': true,
+        },
+      },
+      content: const {
+        'msgtype': MessageTypes.Audio,
+        'body': 'voice.ogg',
+        'info': {'duration': 28000},
+        historyImportEventKey: {
+          'operation_id': 'op-1',
+          'mode': 'timeline',
+          'kind': 'event',
+        },
+      },
+      room: legacyRoom,
+    );
+    expect(legacyVoice.isVoiceAudioEvent, isTrue);
+    expect(
+      lizaBodyWithSender(legacyVoice, i18n),
+      i18n.voiceMessage('Даниэль Фурман', const Duration(seconds: 28)),
+    );
+
+    final importedImage = Event(
+      eventId: r'$imported-image',
+      senderId: '@liza_history_import:example.invalid',
+      originServerTs: DateTime.fromMillisecondsSinceEpoch(2000),
+      type: EventTypes.Message,
+      content: const {
+        'msgtype': MessageTypes.Image,
+        'body': 'pic.png',
+        historyImportEventKey: {
+          'operation_id': 'op-2',
+          'mode': 'timeline',
+          'kind': 'event',
+          'author_name': 'Анна Котова',
+        },
+      },
+      room: room,
+    );
+    expect(
+      lizaBodyWithSender(importedImage, i18n),
+      i18n.sentAPicture('Анна Котова'),
     );
   });
 }

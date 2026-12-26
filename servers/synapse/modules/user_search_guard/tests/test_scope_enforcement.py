@@ -536,3 +536,35 @@ def test_company_invite_blocks_already_joined_and_pending_invited_members(guard)
     assert not invite(guard, PEER, ROOT)
     assert not invite(guard, already_invited, ROOT)
     assert not invite(guard, already_knocking, ROOT)
+
+
+def test_unavailable_reasons_stay_fail_closed_503(guard, caplog):
+    module, api, states, _ = guard
+    caplog.set_level("WARNING")
+
+    # 1. partial_state комнаты → 503 fail-closed с причиной partial_state
+    api._store.is_partial_state_room = AsyncMock(return_value=True)
+    with pytest.raises(SynapseError) as err:
+        run(module.scope.resolve(CHAT, ME))
+    assert err.value.code == 503
+    assert err.value.errcode == "M_UNAVAILABLE"
+    assert "reason=partial_state" in caplog.text
+
+    # 2. Недоступный registry → 503 fail-closed с причиной registry_unavailable
+    caplog.clear()
+    api._store.is_partial_state_room = AsyncMock(return_value=False)
+    api.http_client.get_json = AsyncMock(side_effect=RuntimeError("conn refused"))
+    with pytest.raises(SynapseError) as err2:
+        run(module.scope.directory(ROOT, ME))
+    assert err2.value.code == 503
+    assert err2.value.errcode == "M_UNAVAILABLE"
+    assert "reason=registry_unavailable" in caplog.text
+
+    # 3. Некорректный ответ registry → 503 с причиной registry_invalid
+    caplog.clear()
+    api.http_client.get_json = AsyncMock(return_value={"space_id": "!other", "registered": [], "agents": []})
+    with pytest.raises(SynapseError) as err3:
+        run(module.scope.directory(ROOT, ME))
+    assert err3.value.code == 503
+    assert "reason=registry_invalid" in caplog.text
+

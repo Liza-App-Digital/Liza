@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from synapse.api.constants import EventTypes, Membership
 from synapse.api.errors import AuthError
-from synapse.handlers.liza_history_import_content import IMPORT_FIELD
+from synapse.events import FrozenEventV2, make_event_from_dict
+from synapse.events.utils import clone_event
+from synapse.handlers.liza_history_import_content import IMPORT_FIELD, VOICE_FIELD
 from synapse.storage.database import make_in_list_sql_clause
 from synapse.types import JsonDict, get_domain_from_id
 from synapse.util.iterutils import batch_iter
@@ -20,6 +22,57 @@ HISTORY_ROOM_ADMISSION_LOCK: Final = "liza_history_room_admission"
 HISTORY_IMPORT_AUTHOR_FIELD: Final = "ru.liza.history_import.author"
 ASSISTANT_USER_ID: Final = "@liza:bots.liza.ru"
 ASSISTANT_SERVER_NAME: Final = "bots.liza.ru"
+LEGACY_IMPORTED_VOICE_ROOMS: Final = frozenset(
+    {"!kOtmRlJufxfxAMFvoZ:synapse.liza.laba.prodamus.tech"}
+)
+
+
+def clone_event_with_legacy_imported_voice(event: "EventBase") -> "EventBase":
+    """Возвращает копию события, восстанавливая маркер голосового у прежнего импорта."""
+    if (
+        event.room_id not in LEGACY_IMPORTED_VOICE_ROOMS
+        or event.type != EventTypes.Message
+        or event.internal_metadata.is_redacted()
+        or IMPORT_FIELD not in event.content
+    ):
+        return clone_event(event)
+
+    needs_top = (
+        event.content.get("msgtype") == "m.audio" and VOICE_FIELD not in event.content
+    )
+    new_content = event.content.get("m.new_content")
+    needs_nested = (
+        isinstance(new_content, Mapping)
+        and new_content.get("msgtype") == "m.audio"
+        and VOICE_FIELD not in new_content
+    )
+    if not needs_top and not needs_nested:
+        return clone_event(event)
+
+    # Вычисляем оригинальный event_id до модификации content, чтобы не менять ID.
+    original_event_id = event.event_id
+    event_dict = dict(event.get_dict())
+    content = dict(event.content)
+    if needs_top:
+        content[VOICE_FIELD] = {}
+    if needs_nested and isinstance(new_content, Mapping):
+        updated_new_content = dict(new_content)
+        updated_new_content[VOICE_FIELD] = {}
+        content["m.new_content"] = updated_new_content
+    event_dict["content"] = content
+
+    new_event = make_event_from_dict(
+        event_dict, event.room_version, event.internal_metadata.get_dict()
+    )
+    if isinstance(new_event, FrozenEventV2):
+        new_event._event_id = original_event_id
+    new_event.internal_metadata.stream_ordering = (
+        event.internal_metadata.stream_ordering
+    )
+    new_event.internal_metadata.instance_name = event.internal_metadata.instance_name
+    new_event.internal_metadata.outlier = event.internal_metadata.outlier
+    new_event.internal_metadata.redacted_by = event.internal_metadata.redacted_by
+    return new_event
 
 
 def is_assistant_user(user_id: str | None) -> bool:

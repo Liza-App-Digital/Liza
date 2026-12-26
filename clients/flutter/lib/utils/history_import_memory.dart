@@ -108,7 +108,8 @@ extension HistoryImportMemory on HistoryImportService {
                   'm.image' => 'photo',
                   'm.video' => 'video',
                   'm.audio' =>
-                    body.containsKey('org.matrix.msc3245.voice')
+                    body.containsKey('org.matrix.msc3245.voice') ||
+                            isLegacyImportedVoiceRoom(target.id)
                         ? 'voice'
                         : 'audio',
                   'm.file' => 'document',

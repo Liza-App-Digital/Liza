@@ -55,6 +55,7 @@ import 'package:liza/utils/knock_requests.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
+import 'package:liza/widgets/company_actions_menu.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
 import 'test_client.dart';
@@ -592,7 +593,7 @@ void main() {
       await settle(tester);
       await tester.tap(find.byType(PopupMenuButton<SpaceActions>));
       await settle(tester);
-      final item = find.text('Пригласить');
+      final item = find.text('Пригласить в компанию');
       expect(item, visible ? findsOneWidget : findsNothing);
       if (visible) {
         await tester.tap(item);
@@ -668,7 +669,12 @@ void main() {
       ),
     );
     await settle(tester);
-    expect(find.byType(ChatSettingsPopupMenu), findsOneWidget);
+    expect(
+      find.byType(
+        room.isSpace ? CompanyActionsPopupMenu : ChatSettingsPopupMenu,
+      ),
+      findsOneWidget,
+    );
   }
 
   const linkText = 'Получить ссылку-приглашение';

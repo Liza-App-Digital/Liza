@@ -50,6 +50,7 @@ class _Session implements InlineVideoSession {
   int disposals = 0;
   bool? loop;
   bool? muted;
+  String? lastAttemptId;
   Completer<void>? pending;
   Completer<void>? pendingDispose;
   @override
@@ -59,10 +60,12 @@ class _Session implements InlineVideoSession {
     Event event, {
     required bool loop,
     required bool muted,
+    String? attemptId,
   }) async {
     opens++;
     this.loop = loop;
     this.muted = muted;
+    lastAttemptId = attemptId;
     await pending?.future;
   }
 
@@ -287,6 +290,7 @@ void main() {
     expect(sessions.single.opens, 1);
     expect(sessions.single.loop, isTrue);
     expect(sessions.single.muted, isTrue);
+    expect(sessions.single.lastAttemptId, matches(RegExp(r'^[0-9a-f]{32}$')));
     scroll.jumpTo(850);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));

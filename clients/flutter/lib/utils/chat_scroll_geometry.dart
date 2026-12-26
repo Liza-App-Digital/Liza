@@ -114,6 +114,86 @@ Future<DividerAlignment?> alignRowBottomToDivider(
   return result;
 }
 
+/// Определяет, вмешался ли пользователь прокруткой во время ожидания кадра
+/// перед повторной доводкой разделителя (P-09 UNREAD-DIVIDER).
+///
+/// `userScrollDirection != ScrollDirection.idle` выставляется ТОЛЬКО
+/// пользовательским жестом/колесом — проверяем его независимо от
+/// `isAutoScrolling`, чтобы не пропустить пользовательский жест.
+bool hasUserInterruptedDividerRetry({
+  required ScrollDirection userScrollDirection,
+  required bool isAutoScrolling,
+  required double currentPixels,
+  required double initialPixels,
+}) {
+  if (userScrollDirection != ScrollDirection.idle) return true;
+  if (!isAutoScrolling && (currentPixels - initialPixels).abs() > 1.0) {
+    return true;
+  }
+  return false;
+}
+
+/// Ограниченная однократная повторная попытка доводки разделителя после
+/// `row_absent` в длинной ленте (P-09 UNREAD-DIVIDER). Немедленно прерывается
+/// при пользовательском скролле, смене комнаты/timeline или размонтировании.
+Future<DividerAlignment?> retryAlignRowBottomToDivider(
+  AutoScrollController controller,
+  String rowId, {
+  required int Function() recomputeIndex,
+  required bool Function() isAlive,
+}) async {
+  if (!isAlive() || !controller.hasClients) return null;
+  final initialPixels = controller.position.pixels;
+  var userInteracted = hasUserInterruptedDividerRetry(
+    userScrollDirection: controller.position.userScrollDirection,
+    isAutoScrolling: controller.isAutoScrolling,
+    currentPixels: initialPixels,
+    initialPixels: initialPixels,
+  );
+  if (userInteracted) return null;
+
+  void detectUserScroll() {
+    if (!controller.hasClients) return;
+    if (hasUserInterruptedDividerRetry(
+      userScrollDirection: controller.position.userScrollDirection,
+      isAutoScrolling: controller.isAutoScrolling,
+      currentPixels: controller.position.pixels,
+      initialPixels: initialPixels,
+    )) {
+      userInteracted = true;
+    }
+  }
+
+  controller.addListener(detectUserScroll);
+  try {
+    await WidgetsBinding.instance.endOfFrame;
+    if (userInteracted || !isAlive() || !controller.hasClients) return null;
+    if (hasUserInterruptedDividerRetry(
+      userScrollDirection: controller.position.userScrollDirection,
+      isAutoScrolling: controller.isAutoScrolling,
+      currentPixels: controller.position.pixels,
+      initialPixels: initialPixels,
+    )) {
+      return null;
+    }
+    final index = recomputeIndex();
+    if (index < 0) return null;
+    await controller.scrollToIndex(
+      index,
+      duration: Duration.zero,
+      preferPosition: AutoScrollPosition.middle,
+    );
+    if (userInteracted || !isAlive()) return null;
+    return await alignRowBottomToDivider(
+      controller,
+      rowId,
+      isAlive: () => !userInteracted && isAlive(),
+    );
+  } finally {
+    controller.removeListener(detectUserScroll);
+  }
+}
+
 /// Строка, за которую держим ленту, пока снизу вставляются новые: новейшая на
 /// экране и её нижний край.
 typedef RowAnchor = ({String rowId, double bottom});

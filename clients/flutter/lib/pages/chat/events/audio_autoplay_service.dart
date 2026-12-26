@@ -19,6 +19,7 @@ import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/network_recovery_trigger.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/web_audio_cache.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../../utils/matrix_sdk_extensions/event_extension.dart';
@@ -265,9 +266,9 @@ Future<MatrixFile> _downloadAudioAttachment(
   int? fileSize,
   void Function(double progress)? onProgress,
   AudioPrepareStats? stats,
-) {
+) async {
   stats?.fileBytes = fileSize;
-  return withForegroundDeadline((onBytes) {
+  Future<MatrixFile> fetchNetwork() => withForegroundDeadline((onBytes) {
     stats?.startAttempt();
     return event.downloadAndDecryptAttachmentHealed(
       onDownloadProgress: (received) {
@@ -279,6 +280,21 @@ Future<MatrixFile> _downloadAudioAttachment(
       },
     );
   }, kAudioPrepareNetworkTimeout);
+
+  if (!kIsWeb) return fetchNetwork();
+
+  // Web (P-11, AUDIO-PLAY): дискового кэша SDK нет — используем ограниченный
+  // in-memory LRU-кэш, чтобы повторное воспроизведение не качало файл заново.
+  final result = await WebAudioCache.instance.getOrLoad(
+    WebAudioCache.keyForEvent(event),
+    fetchNetwork,
+  );
+  if (result.source == WebAudioFetchSource.cacheHit) {
+    stats?.fromMemoryCache = true;
+    stats?.onReceived(result.file.bytes.length);
+    onProgress?.call(1.0);
+  }
+  return result.file;
 }
 
 /// Скачивает+расшифровывает аудио-вложение [event] и готовит локальный файл к

@@ -7,7 +7,11 @@ import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 import 'package:vodozemac/vodozemac.dart';
 import 'package:matrix/encryption/utils/base64_unpadded.dart';
+import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/bandwidth_estimator.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/foreground_witness.dart';
+import 'package:liza/utils/playback_correlation.dart';
 import 'package:liza/utils/video_flight_recorder.dart';
 
 enum E2eeProxyPhase {
@@ -26,12 +30,24 @@ class E2eeProxySnapshot {
   final int activeRequests;
   final E2eeProxyPhase phase;
   final String? failureReason;
+  final int httpReqs;
+  final int http206;
+  final int? lastStatus;
+  final int? ttfbP50Ms;
+  final int? ttfbMaxMs;
+  final int decryptMs;
 
   const E2eeProxySnapshot({
     required this.receivedBytes,
     required this.activeRequests,
     required this.phase,
     this.failureReason,
+    this.httpReqs = 0,
+    this.http206 = 0,
+    this.lastStatus,
+    this.ttfbP50Ms,
+    this.ttfbMaxMs,
+    this.decryptMs = 0,
   });
 }
 
@@ -93,6 +109,21 @@ class E2eeMediaProxy {
   })
   aesCtrImpl = CryptoUtils.aesCtr;
 
+  /// Публичная обёртка AES-CTR для использования и в [E2eeStreamingFallback].
+  static Uint8List decryptAesCtr({
+    required Uint8List input,
+    required Uint8List key,
+    required Uint8List iv,
+  }) => aesCtrImpl(input: input, key: key, iv: iv);
+
+  /// Публичный расчёт IV с добавленным [blockOffset] (для E2EE fallback).
+  static Uint8List adjustIv(Uint8List baseIv, int blockOffset) =>
+      _adjustIv(baseIv, blockOffset);
+
+  /// Публичный резолвер authenticated-media URI для E2EE-вложений.
+  static Future<Uri> resolveDownloadUri(Event event) =>
+      resolveE2eeDownloadUri(event);
+
   /// Базовый URL прокси (напр. http://127.0.0.1:54321).
   /// null если сервер не запущен.
   String? get baseUrl {
@@ -144,7 +175,11 @@ class E2eeMediaProxy {
 
   /// Зарегистрировать E2EE-сессию для воспроизведения.
   /// Возвращает URL вида `http://127.0.0.1:PORT/SESSION_ID`.
-  Future<String> registerSession({required Event event}) async {
+  Future<String> registerSession({
+    required Event event,
+    String? attemptId,
+    int sourceGeneration = 1,
+  }) async {
     await ensureStarted();
 
     // URL для скачивания зашифрованного вложения (authenticated media).
@@ -176,11 +211,14 @@ class E2eeMediaProxy {
     final sessionId = _newSessionId();
     _sessions[sessionId] = _ProxySession(
       downloadUri: downloadUri,
+      homeserverUri: event.room.client.homeserver,
       accessToken: event.room.client.accessToken,
       keyBytes: keyBytes,
       ivBytes: ivBytes,
       fileSize: fileSize,
       mimetype: mimetype,
+      attemptId: attemptId,
+      sourceGeneration: sourceGeneration,
       witness: ForegroundWitness.attach(),
       ownsWitness: true,
     );
@@ -223,6 +261,8 @@ class E2eeMediaProxy {
     String? accessToken,
     String mimetype = 'video/mp4',
     String? sessionId,
+    String? attemptId,
+    int sourceGeneration = 1,
     ForegroundWitness? witness,
     Duration headersTimeout = const Duration(seconds: 30),
     Duration bodyIdleTimeout = const Duration(seconds: 60),
@@ -235,16 +275,20 @@ class E2eeMediaProxy {
     }
     _sessions[id] = _ProxySession(
       downloadUri: downloadUri,
+      homeserverUri: downloadUri,
       accessToken: accessToken,
       keyBytes: keyBytes,
       ivBytes: ivBytes,
       fileSize: fileSize,
       mimetype: mimetype,
+      attemptId: attemptId,
+      sourceGeneration: sourceGeneration,
       witness: witness,
       headersTimeout: headersTimeout,
       bodyIdleTimeout: bodyIdleTimeout,
       progressTimeout: progressTimeout,
       backoffBase: backoffBase,
+      allowLoopback: true,
     );
     return '$baseUrl/${Uri.encodeComponent(id)}';
   }
@@ -288,7 +332,10 @@ class E2eeMediaProxy {
           session.failureReason = reason;
         }
         Logs().w('E2eeMediaProxy request failed: $reason');
-        operation.abortDownstream();
+        // P0.4: если заголовки ещё не отправлены, отдаём libmpv честный HTTP 502/503
+        // с заголовком причины вместо немого socket.destroy(), чтобы плеер не крутил
+        // слепой TCP reconnect на фатальной ошибке прокси/Range.
+        await operation.failOrAbortDownstream(reason);
       }
     } finally {
       operation.finish();
@@ -362,6 +409,7 @@ class E2eeMediaProxy {
       keyBytes: session.keyBytes,
       baseIv: session.ivBytes,
       rangeStart: rangeStart,
+      onDecryptDurationMs: (ms) => session.decryptMs += ms,
     )) {
       operation.checkCancelled();
       if (!headersSent) {
@@ -373,6 +421,7 @@ class E2eeMediaProxy {
         headers.write('\r\n');
         socket.write(headers.toString());
         headersSent = true;
+        operation.headersSent = true;
       }
       socket.add(chunk);
       // flush обеспечивает backpressure: upstream не вычитывается целиком в RAM.
@@ -399,6 +448,14 @@ class E2eeMediaProxy {
     var retries = 0;
     var effectiveEnd = rangeEnd;
     var knownTotal = session.fileSize > 0 ? session.fileSize : null;
+    // Локальный перебор кандидатов при connect-отказе: глобальный FailoverState
+    // переключаем ТОЛЬКО после реального ответа зеркала (без «моргания» контура
+    // на мёртвых/ненастроенных зеркалах).
+    final candidates = AppConfig.hostFailoverEnabled
+        ? EndpointSource.aliasesFor(session.downloadUri.host)
+        : const <MirrorCandidate>[];
+    var localCandidateIdx = -1;
+    var localForcePrimary = false;
     operation.progress.resume();
     try {
       while (effectiveEnd == null || pos <= effectiveEnd) {
@@ -414,11 +471,23 @@ class E2eeMediaProxy {
         var end = UpstreamEnd.complete;
         StreamIterator<List<int>>? body;
         E2eeProxyDeadline? stage;
+        MirrorCandidate? localCandidate;
+        final Uri effectiveUri;
+        if (localForcePrimary) {
+          effectiveUri = session.downloadUri;
+        } else if (localCandidateIdx >= 0 &&
+            localCandidateIdx < candidates.length) {
+          localCandidate = candidates[localCandidateIdx];
+          effectiveUri = session.downloadUri.replace(host: localCandidate.host);
+        } else {
+          effectiveUri = EndpointSource.effectiveUri(session.downloadUri);
+        }
+        final usedMirror = effectiveUri.host != session.downloadUri.host;
         try {
           operation.phase = E2eeProxyPhase.connecting;
           stage = E2eeProxyDeadline(session.headersTimeout, session.witness)
             ..resume();
-          final pending = client.getUrl(session.downloadUri).then((req) {
+          final pending = client.getUrl(effectiveUri).then((req) {
             if (attempt.stopped || operation.cancelled) {
               req.abort();
               throw _ProxyCancelled();
@@ -427,15 +496,44 @@ class E2eeMediaProxy {
             return req;
           });
           final req = await operation.wait(pending, stage: stage);
-          if (session.accessToken != null) {
-            req.headers.set('authorization', 'Bearer ${session.accessToken}');
-          }
+          final reqSeq = ++session.httpReqs;
+          req.followRedirects = false;
+          // P1-6: единая политика доверенных origin для Authorization + X-Liza-Playback.
+          final hdrs = PlaybackCorrelation.buildHeaders(
+            targetUri: effectiveUri,
+            homeserverUri: session.homeserverUri,
+            accessToken: session.accessToken,
+            attemptId: session.attemptId,
+            sourceGeneration: session.sourceGeneration,
+            requestSeq: reqSeq,
+            allowLoopback: session.allowLoopback,
+          );
+          hdrs.forEach((k, v) => req.headers.set(k, v));
           req.headers.set('range', 'bytes=$pos-${effectiveEnd ?? ''}');
           final upstream = await operation.wait(req.close(), stage: stage);
           stage.dispose();
           stage = null;
           status = upstream.statusCode;
+          // Подтверждаем переключение контура ТОЛЬКО после реального ответа.
+          if (localCandidate != null) {
+            FailoverState.stick(
+              session.downloadUri.host,
+              contourId: localCandidate.contourId,
+              reason: 'connect_fail',
+            );
+            localCandidateIdx = -1;
+          } else if (localForcePrimary) {
+            FailoverState.unstick(
+              session.downloadUri.host,
+              reason: 'mirror_down',
+            );
+            localForcePrimary = false;
+          }
+          FailoverState.answered(session.downloadUri.host);
           ttfbMs = attemptClock.elapsedMilliseconds;
+          session.lastStatus = status;
+          if (status == HttpStatus.partialContent) session.http206++;
+          session.ttfbs.add(ttfbMs);
           final (responseEnd, total) = _validateResponse(
             upstream,
             knownTotal,
@@ -501,9 +599,31 @@ class E2eeMediaProxy {
           final recoverable =
               e is HttpException ||
               e is SocketException ||
+              e is TlsException ||
               e is _RetryableProxyFailure ||
               e is TimeoutException;
           if (!recoverable) rethrow;
+          // Connect-отказ до получения статуса: локально пробуем следующий
+          // кандидат (зеркало 0 → зеркало 1 → основной), НЕ меняя глобальный
+          // FailoverState до реального ответа.
+          if (status == null &&
+              FailoverState.modeOverride == ContourModeOverride.auto &&
+              candidates.isNotEmpty &&
+              (e is SocketException ||
+                  e is TlsException ||
+                  e is TimeoutException ||
+                  e is HttpException)) {
+            if (!usedMirror) {
+              localForcePrimary = false;
+              localCandidateIdx = 0;
+            } else if (localCandidateIdx >= 0 &&
+                localCandidateIdx + 1 < candidates.length) {
+              localCandidateIdx++;
+            } else {
+              localCandidateIdx = -1;
+              localForcePrimary = true;
+            }
+          }
           // Разрыв сразу после сна не расходует попытки; retry ждёт foreground.
           if (!(session.witness?.failureExplainedBySuspension ?? false)) {
             if (++retries > _maxUpstreamRetries) {
@@ -527,6 +647,12 @@ class E2eeMediaProxy {
             durationMs: attemptClock.elapsedMilliseconds,
             end: end,
           );
+          if (attemptBytes > 0 && attemptClock.elapsedMilliseconds > 0) {
+            BandwidthEstimator.instance.addTimedSample(
+              attemptBytes,
+              attemptClock.elapsed,
+            );
+          }
           stage?.dispose();
           attempt.abort();
           if (body != null) await body.cancel();
@@ -589,6 +715,7 @@ class E2eeMediaProxy {
     required Uint8List keyBytes,
     required Uint8List baseIv,
     required int rangeStart,
+    void Function(int ms)? onDecryptDurationMs,
   }) async* {
     final blockOffset = rangeStart ~/ 16;
     final byteOffset = rangeStart % 16;
@@ -611,11 +738,16 @@ class E2eeMediaProxy {
       pending = pending.sublist(alignedLen);
 
       final chunkIv = _adjustIv(adjustedIv, encryptedProcessed ~/ 16);
+      final decWatch = onDecryptDurationMs == null ? null : (Stopwatch()..start());
       final decrypted = aesCtrImpl(
         input: toDecrypt,
         key: keyBytes,
         iv: chunkIv,
       );
+      if (decWatch != null) {
+        decWatch.stop();
+        onDecryptDurationMs?.call(decWatch.elapsedMilliseconds);
+      }
       encryptedProcessed += toDecrypt.length;
 
       yield (isFirstChunk && byteOffset > 0)
@@ -628,11 +760,16 @@ class E2eeMediaProxy {
     if (pending.isNotEmpty) {
       final toDecrypt = Uint8List.fromList(pending);
       final chunkIv = _adjustIv(adjustedIv, encryptedProcessed ~/ 16);
+      final decWatch = onDecryptDurationMs == null ? null : (Stopwatch()..start());
       final decrypted = aesCtrImpl(
         input: toDecrypt,
         key: keyBytes,
         iv: chunkIv,
       );
+      if (decWatch != null) {
+        decWatch.stop();
+        onDecryptDurationMs?.call(decWatch.elapsedMilliseconds);
+      }
       yield (isFirstChunk && byteOffset > 0)
           ? decrypted.sublist(byteOffset)
           : decrypted;
@@ -665,11 +802,15 @@ class E2eeMediaProxy {
 
 class _ProxySession {
   final Uri downloadUri;
+  final Uri? homeserverUri;
   final String? accessToken;
   final Uint8List keyBytes;
   final Uint8List ivBytes;
   final int fileSize;
   final String mimetype;
+  final String? attemptId;
+  final int sourceGeneration;
+  final bool allowLoopback;
   final ForegroundWitness? witness;
   final bool ownsWitness;
   final Duration headersTimeout;
@@ -679,6 +820,11 @@ class _ProxySession {
   final operations = <_ProxyOperation>{};
   _ProxyOperation? latestOperation;
   int receivedBytes = 0;
+  int httpReqs = 0;
+  int http206 = 0;
+  int? lastStatus;
+  int decryptMs = 0;
+  final ttfbs = <int>[];
   bool cancelled = false;
   bool completedOnce = false;
   String? failureReason;
@@ -691,6 +837,10 @@ class _ProxySession {
     required this.ivBytes,
     required this.fileSize,
     required this.mimetype,
+    this.homeserverUri,
+    this.attemptId,
+    this.sourceGeneration = 1,
+    this.allowLoopback = false,
     this.witness,
     this.ownsWitness = false,
     this.headersTimeout = const Duration(seconds: 30),
@@ -712,11 +862,24 @@ class _ProxySession {
         : completedOnce
         ? E2eeProxyPhase.completed
         : E2eeProxyPhase.idle;
+    int? p50;
+    int? maxTtfb;
+    if (ttfbs.isNotEmpty) {
+      final sorted = List<int>.of(ttfbs)..sort();
+      p50 = sorted[sorted.length ~/ 2];
+      maxTtfb = sorted.last;
+    }
     return E2eeProxySnapshot(
       receivedBytes: receivedBytes,
       activeRequests: active.length,
       phase: phase,
       failureReason: phase == E2eeProxyPhase.failed ? failureReason : null,
+      httpReqs: httpReqs,
+      http206: http206,
+      lastStatus: lastStatus,
+      ttfbP50Ms: p50,
+      ttfbMaxMs: maxTtfb,
+      decryptMs: decryptMs,
     );
   }
 }
@@ -821,6 +984,7 @@ class _ProxyOperation {
   _UpstreamAttempt? attempt;
   E2eeProxyPhase phase = E2eeProxyPhase.connecting;
   bool completed = false;
+  bool headersSent = false;
   int? totalBytes;
   bool _downstreamClosed = false;
   Socket? _socket;
@@ -894,6 +1058,47 @@ class _ProxyOperation {
       await socket.flush();
       await socket.close();
     }
+  }
+
+  /// Если заголовки ещё не отправлены, отдаём диагностируемый HTTP 502/503
+  /// вместо немого сброса сокета (P0.4), иначе рвём поток.
+  Future<void> failOrAbortDownstream(String reason) async {
+    if (_downstreamClosed) return;
+    final safeReason = reason.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final status =
+        reason.startsWith('http-5') || reason.contains('timeout')
+        ? 503
+        : 502;
+    final reasonPhrase = status == 503 ? 'Service Unavailable' : 'Bad Gateway';
+    if (!headersSent) {
+      final socket = _socket;
+      if (socket != null) {
+        _downstreamClosed = true;
+        try {
+          socket.write(
+            'HTTP/1.1 $status $reasonPhrase\r\n'
+            'Connection: close\r\n'
+            'Content-Length: 0\r\n'
+            'X-Liza-Proxy-Error: $safeReason\r\n\r\n',
+          );
+          await socket.flush();
+          await socket.close();
+          return;
+        } catch (_) {
+          socket.destroy();
+          return;
+        }
+      } else {
+        _downstreamClosed = true;
+        try {
+          downstream.statusCode = status;
+          downstream.headers.set('x-liza-proxy-error', safeReason);
+          await downstream.close();
+          return;
+        } catch (_) {}
+      }
+    }
+    abortDownstream();
   }
 
   void abortDownstream() {

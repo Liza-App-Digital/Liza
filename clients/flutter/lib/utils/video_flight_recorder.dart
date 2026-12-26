@@ -36,6 +36,12 @@ class VideoFlightRecorder {
   static const maxEvents = 20;
   static const maxContextBytes = 8 * 1024;
 
+  // Строгие лимиты Tier 3 для маяка QoE v2 (синхронизированы с media_qoe_protocol.py, P1-3).
+  static const beaconMaxUpstream = 24;
+  static const beaconMaxSamples = 60;
+  static const beaconMaxEvents = 30;
+  static const beaconMaxBytes = 4 * 1024;
+
   final Stopwatch _clock;
   final _upstream = <Map<String, Object>>[];
   final _samples = <List<int>>[];
@@ -125,6 +131,54 @@ class VideoFlightRecorder {
         samples = samples.sublist((samples.length / 4).ceil());
       } else {
         upstream = upstream.sublist(1);
+      }
+      ctx = build();
+    }
+    return ctx;
+  }
+
+  /// Компактный Tier 3 `flight` строго в рамках лимитов `media_qoe_protocol.py` (P1-3):
+  /// ≤ 30 events, ≤ 60 samples, ≤ 24 upstream, ≤ 4096 UTF-8 байт.
+  Map<String, Object> toBeaconContext({VideoFlightRecorder? upstreamFrom}) {
+    var samples = List<List<int>>.of(_samples);
+    if (samples.length > beaconMaxSamples) {
+      samples = samples.sublist(samples.length - beaconMaxSamples);
+    }
+    var upstream = List<Map<String, Object>>.of(
+      (upstreamFrom ?? this)._upstream,
+    );
+    if (upstream.length > beaconMaxUpstream) {
+      upstream = upstream.sublist(upstream.length - beaconMaxUpstream);
+    }
+    var events = List<List<Object>>.of(_events);
+    if (events.length > beaconMaxEvents) {
+      events = events.sublist(events.length - beaconMaxEvents);
+    }
+    var truncated =
+        _dropped > 0 ||
+        samples.length < _samples.length ||
+        upstream.length < (upstreamFrom ?? this)._upstream.length ||
+        events.length < _events.length;
+
+    Map<String, Object> build() => {
+      'elapsed_s': (elapsedMs ~/ 1000).clamp(0, 86400),
+      'upstream': upstream,
+      'samples': samples,
+      'events': events,
+      'truncated': truncated,
+    };
+
+    var ctx = build();
+    while (utf8.encode(jsonEncode(ctx)).length > beaconMaxBytes) {
+      truncated = true;
+      if (samples.isNotEmpty) {
+        samples.removeAt(0);
+      } else if (upstream.isNotEmpty) {
+        upstream.removeAt(0);
+      } else if (events.isNotEmpty) {
+        events.removeAt(0);
+      } else {
+        break;
       }
       ctx = build();
     }

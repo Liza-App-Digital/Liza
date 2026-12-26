@@ -43,7 +43,10 @@ class HistoryMemory:
 
     def _allowed(self, target: RoomSnapshot, audience: list[str]) -> bool:
         # Нельзя раскрыть прежнюю копию новому участнику через общую память.
-        return (target.members - {self.imports.service_user_id}) <= set(audience)
+        # Ассистент получает историю отдельно после подтверждения администратора.
+        return (
+            target.members - {self.imports.service_user_id, ASSISTANT}
+        ) <= set(audience)
 
     async def operations(self, requester: Requester, room_id: str) -> JsonDict:
         target = await self._target(requester, room_id)
@@ -64,17 +67,19 @@ class HistoryMemory:
         ]
         return {"operations": operations, "excluded": len(rows) - len(operations)}
 
-    async def _manifest(self, requester: Requester, room_id: str, op: str) -> JsonDict:
+    async def _manifest(
+        self, requester: Requester, room_id: str, op: str
+    ) -> tuple[RoomSnapshot, JsonDict]:
         target = await self._target(requester, room_id)
         manifest, completed = await self.imports._load(room_id, op, requester)
         if not completed or not self._allowed(target, manifest["audience"]):
             raise NotFoundError()
-        return manifest
+        return target, manifest
 
     async def page(
         self, requester: Requester, room_id: str, op: str, start: int
     ) -> JsonDict:
-        manifest = await self._manifest(requester, room_id, op)
+        _, manifest = await self._manifest(requester, room_id, op)
         total = len(manifest["items"])
         if not 0 <= start < total:
             raise invalid_content()
@@ -90,7 +95,7 @@ class HistoryMemory:
             or sum(len(m["text"].encode()) for m in messages) > 400000
         ):
             raise invalid_content()
-        manifest = await self._manifest(requester, room_id, op)
+        target, manifest = await self._manifest(requester, room_id, op)
         ids = {m["event_id"] for m in messages}
         if len(ids) != len(messages):
             raise invalid_content()
@@ -125,6 +130,7 @@ class HistoryMemory:
 
         # Клиент знает открытый текст. Происхождение, автор, время и связи — из журнала.
         items = manifest["items"]
+        names = dict(manifest["author_names"])
         out = []
         for message in messages:
             eid = message["event_id"]
@@ -144,13 +150,15 @@ class HistoryMemory:
                 or items[indices[edit]]["source_sender"] != author
             ):
                 raise invalid_content()
+            if author not in names:
+                names[author] = await self.imports._name(target, author)
             origin = [room_id, manifest["source_room_id"], item["event_id"]]
             out.append(
                 {
                     "event_id": eid,
                     "origin": hashlib.sha256(encode_canonical_json(origin)).hexdigest(),
                     "author": author,
-                    "name": manifest["author_names"].get(author) or author,
+                    "name": names[author] or author,
                     "ts": item["source_ts"],
                     "kind": message["kind"],
                     "text": message["text"],

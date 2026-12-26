@@ -125,10 +125,22 @@ class FileLogger {
     try {
       final data = _buffer.toString();
       _buffer.clear();
-      _logFile?.writeAsStringSync(data, mode: FileMode.append, flush: true);
-      _docsLogFile?.writeAsStringSync(data, mode: FileMode.append, flush: true);
-    } catch (e) {
-      debugPrint('FileLogger drain failed: $e');
+      // Пишем основной файл и зеркало независимо: отказ одного (disk full /
+      // Windows lock errno=32) не должен терять запись во второй (P-15).
+      try {
+        _logFile?.writeAsStringSync(data, mode: FileMode.append, flush: true);
+      } catch (e) {
+        debugPrint('FileLogger primary drain failed: $e');
+      }
+      try {
+        _docsLogFile?.writeAsStringSync(
+          data,
+          mode: FileMode.append,
+          flush: true,
+        );
+      } catch (e) {
+        debugPrint('FileLogger docs drain failed: $e');
+      }
     } finally {
       _flushing = false;
     }

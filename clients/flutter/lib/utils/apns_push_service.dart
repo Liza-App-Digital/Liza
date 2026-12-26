@@ -442,6 +442,25 @@ class ApnsPushService {
     }
   }
 
+  /// Синхронизирует активный контур (обычный/белый) и плоскую карту зеркал
+  /// в App Group (iOS/macOS), чтобы NSE (`NotificationService.swift`,
+  /// `ReadBannerSweep.swift`) в белых списках ходил за аватаром и статусом
+  /// прочитанности через зеркало (LABA-3215).
+  static Future<void> saveMirrorRouting({
+    required bool active,
+    required Map<String, String> mirrorMap,
+  }) async {
+    if (kIsWeb || (!Platform.isIOS && !Platform.isMacOS)) return;
+    try {
+      await _channel.invokeMethod('saveMirrorRouting', {
+        'active': active,
+        'mirrorMap': mirrorMap,
+      });
+    } catch (e) {
+      Logs().w('[APNs] saveMirrorRouting failed', e);
+    }
+  }
+
   /// Выход из аккаунта [clientName]: натив удаляет его `accessToken.<cn>`
   /// (и легаси-ключи, если в них тот же токен или аккаунтов не осталось) и
   /// перезаписывает список аккаунтов [remaining] для холодной чистки NSE.

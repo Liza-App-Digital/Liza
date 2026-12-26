@@ -276,8 +276,17 @@ class SystemPasteboardReader implements PasteboardReader {
   static const MethodChannel _channel = MethodChannel('liza/clipboard');
 
   @override
-  Future<String?> text() =>
-      Clipboard.getData(Clipboard.kTextPlain).then((data) => data?.text);
+  Future<String?> text() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      return data?.text;
+    } on PlatformException catch (e) {
+      debugPrint('[Clipboard] text read failed: ${e.code}');
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   @override
   Future<List<XFile>> files() async {

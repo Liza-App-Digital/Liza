@@ -4,8 +4,10 @@ import 'dart:math';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/ghost_rooms.dart';
+import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/liza_client.dart';
 import 'package:liza/utils/monitoring.dart';
+import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
 const _joinedRoomsTimeout = Duration(seconds: 15);
@@ -44,6 +46,9 @@ Future<void> pruneGhostRooms(
     )).toSet();
   } catch (e) {
     Logs().w('[ghost-room] joined_rooms недоступен, пропуск', e);
+    Journey.record('ghost_rooms', 'probe_failed', {
+      'err_class': netErrorClass(e),
+    });
     return;
   }
 
@@ -64,7 +69,15 @@ Future<void> pruneGhostRooms(
     seenInSync: seenInSync,
     now: DateTime.now(),
   );
-  if (candidates.isEmpty) return;
+  if (candidates.isEmpty) {
+    Journey.record('ghost_rooms', 'consistent', {
+      'candidates': 0,
+      'probed': 0,
+      'removed': 0,
+      'local_rooms': localJoined.length,
+    });
+    return;
+  }
   if (candidates.length > ghostMaxProbes) {
     Monitoring.reportGhostRooms(
       candidates: candidates.length,
@@ -72,6 +85,12 @@ Future<void> pruneGhostRooms(
       removed: 0,
       aborted: true,
     );
+    Journey.record('ghost_rooms', 'aborted_limit', {
+      'candidates': candidates.length,
+      'probed': 0,
+      'removed': 0,
+      'local_rooms': localJoined.length,
+    });
     return;
   }
 
@@ -99,6 +118,13 @@ Future<void> pruneGhostRooms(
       // посередине клиент остался бы без синхронизации до перезапуска.
       client.backgroundSync = true;
       Logs().w('[ghost-room] сбой ресинка', e, s);
+      Journey.record('ghost_rooms', 'confirmed', {
+        'candidates': candidates.length,
+        'probed': probes.length,
+        'removed': 0,
+        'local_rooms': localJoined.length,
+        'err_class': netErrorClass(e),
+      });
       return;
     }
     Monitoring.reportGhostRooms(
@@ -108,6 +134,12 @@ Future<void> pruneGhostRooms(
       aborted: false,
       resynced: true,
     );
+    Journey.record('ghost_rooms', 'resynced', {
+      'candidates': candidates.length,
+      'probed': probes.length,
+      'removed': remove.length,
+      'local_rooms': localJoined.length,
+    });
     return;
   }
 
@@ -136,6 +168,22 @@ Future<void> pruneGhostRooms(
     removed: removed,
     aborted: decision.aborted,
   );
+  final confirmedCount = probes.values
+      .where((p) => p == GhostProbe.gone)
+      .length;
+  final outcome = decision.aborted
+      ? 'aborted_limit'
+      : removed > 0
+      ? 'removed'
+      : confirmedCount > 0
+      ? 'confirmed'
+      : 'consistent';
+  Journey.record('ghost_rooms', outcome, {
+    'candidates': candidates.length,
+    'probed': probes.length,
+    'removed': removed,
+    'local_rooms': localJoined.length,
+  });
 }
 
 /// Неотправленное (в полёте или упавшее) [Client.clearCache] стёр бы вместе с

@@ -33,6 +33,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/avatar.dart';
+import 'package:liza/widgets/company_actions_menu.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/hover_builder.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -80,6 +81,7 @@ enum SpaceChildAction { edit, moveToSpace, removeFromSpace }
 
 enum SpaceActions {
   details,
+  editDescription,
   newSubspace,
   settings,
   invite,
@@ -302,8 +304,13 @@ class _SpaceViewState extends State<SpaceView> {
     switch (action) {
       case SpaceActions.details:
         await space?.postLoad();
-        context.push('/rooms/${widget.spaceId}/details/info');
+        if (mounted) context.push('/rooms/${widget.spaceId}/details/info');
         break;
+      case SpaceActions.editDescription:
+        if (space == null) return;
+        await space.postLoad();
+        if (mounted) await editRoomTopicDialog(context, space);
+        return;
       case SpaceActions.newSubspace:
         _addChatOrSubspace(AddRoomType.subspace);
         return;
@@ -318,7 +325,9 @@ class _SpaceViewState extends State<SpaceView> {
         break;
       case SpaceActions.members:
         await space?.postLoad();
-        context.push('/rooms/${widget.spaceId}/details/members');
+        if (mounted && space != null) {
+          context.push(membersRouteForRoom(space));
+        }
         break;
       case SpaceActions.deleteCompanyViaSupport:
         if (space == null) return;
@@ -528,17 +537,6 @@ class _SpaceViewState extends State<SpaceView> {
       room,
       ownCompanyRootId: Matrix.of(context).singleSpaceService.mainRootSpaceId,
     );
-    final canSeeMembers = room?.canSeeSpaceMembers == true;
-    // В компании «Пригласить» — только у тех, кому можно приглашать.
-    final showInvite =
-        room != null &&
-        companyInviteEntryVisible(context, room, legacyVisible: canSeeMembers);
-    // Та же таблица, что в меню шапки и контекстном меню плитки: до LABA-2533
-    // здесь стоял свой `isOwnCompany`-гейт и корзина на leave — SSOT LABA-2540
-    // сюда не доходил.
-    final leaveKind = room == null
-        ? LeaveActionKind.leaveSpace
-        : leaveActionKindFor(context, room);
     return Scaffold(
       appBar: AppBar(
         leading: LizaThemes.isColumnMode(context)
@@ -562,108 +560,12 @@ class _SpaceViewState extends State<SpaceView> {
           ),
         ),
         actions: [
-          PopupMenuButton<SpaceActions>(
-            useRootNavigator: true,
-            onSelected: _onSpaceAction,
-            itemBuilder: (context) => [
-              PopupMenuItem(
-                value: SpaceActions.details,
-                child: Row(
-                  mainAxisSize: .min,
-                  children: [
-                    const Icon(Icons.info_outline),
-                    const SizedBox(width: 12),
-                    Flexible(child: Text(L10n.of(context).details)),
-                  ],
-                ),
-              ),
-              if (isAdmin)
-                PopupMenuItem(
-                  value: SpaceActions.settings,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      const Icon(Icons.settings_outlined),
-                      const SizedBox(width: 12),
-                      Flexible(child: Text(L10n.of(context).settings)),
-                    ],
-                  ),
-                ),
-              // Вне компании пункт видит модератор/админ (гейт по power level:
-              // у старых пространств порог invite равен 0, и canInvite не
-              // отсекал бы никого). В пространстве компании — все участники;
-              // без права invite тап показывает плашку (задача 13).
-              if (showInvite)
-                PopupMenuItem(
-                  value: SpaceActions.invite,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      const Icon(Icons.person_add_outlined),
-                      const SizedBox(width: 12),
-                      Flexible(child: Text(L10n.of(context).invite)),
-                    ],
-                  ),
-                ),
-              // Список участников пространства — база юзеров компании, поэтому
-              // виден только модератору/админу. Тем же правилом закрыт пункт
-              // «Пригласить» выше.
-              if (canSeeMembers)
-                PopupMenuItem(
-                  value: SpaceActions.members,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      const Icon(Icons.group_outlined),
-                      const SizedBox(width: 12),
-                      Flexible(
-                        child: Text(
-                          L10n.of(context).countParticipants(
-                            room?.summary.mJoinedMemberCount ?? 1,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (leaveKind == LeaveActionKind.deleteCompanyViaSupport)
-                PopupMenuItem(
-                  value: SpaceActions.deleteCompanyViaSupport,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      const Icon(Icons.support_agent_outlined),
-                      const SizedBox(width: 12),
-                      Flexible(
-                        child: Text(
-                          leaveActionLabel(L10n.of(context), leaveKind),
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              else if (leaveKind != LeaveActionKind.hidden)
-                PopupMenuItem(
-                  value: SpaceActions.leave,
-                  child: Row(
-                    mainAxisSize: .min,
-                    children: [
-                      Icon(
-                        leaveKind == LeaveActionKind.declineInvite
-                            ? Icons.delete_outlined
-                            : Icons.logout_outlined,
-                      ),
-                      const SizedBox(width: 12),
-                      Flexible(
-                        child: Text(
-                          leaveActionLabel(L10n.of(context), leaveKind),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
+          if (room != null)
+            CompanyActionsPopupMenu(
+              space: room,
+              useRootNavigator: true,
+              onAction: _onSpaceAction,
+            ),
         ],
       ),
       body: room == null

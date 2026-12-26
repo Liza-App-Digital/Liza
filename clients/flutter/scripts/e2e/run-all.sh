@@ -10,7 +10,7 @@
 # середине → trap прибирает симулятор/эмулятор, иначе следующий прогон уйдёт в OOM.
 #
 # Выключатели: E2E_SKIP_IOS=1, E2E_SKIP_ANDROID=1, E2E_WITH_WINDOWS=1,
-#              E2E_FORCE=1 (гнать мобильные даже при красном golden/macOS).
+#              E2E_FORCE=1 (гнать мобильные даже при сбоях предыдущих фаз).
 set -uo pipefail
 cd "$(dirname "$0")/../../../.."   # корень репо
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -148,15 +148,13 @@ if run_to 600 make e2e-local; then ok "macOS"; else
 fi
 collect_macos_shots   # забрать кандидаты-скриншоты из sandbox независимо от исхода
 
-# fail-fast вверх по цене: красный golden/macOS → мобильные не гоняем (дорого
-# валидировать поверх сломанного), кроме явного E2E_FORCE=1.
-UPSTREAM_RED=0
-[ ${#FAIL[@]} -gt 0 ] && UPSTREAM_RED=1
+# Фиксируем сбои до мобильных фаз. Ошибка iOS не отменяет проверку Android.
+UPSTREAM_FAILURES="${FAIL[*]:-}"
 
 # ── A2. iOS-симулятор ──
 phase "iOS"
 if [ "${E2E_SKIP_IOS:-0}" = 1 ]; then skip "iOS" "E2E_SKIP_IOS=1"
-elif [ "$UPSTREAM_RED" = 1 ] && [ "${E2E_FORCE:-0}" != 1 ]; then skip "iOS" "SKIP_UPSTREAM (golden/macOS красные)"
+elif [ -n "$UPSTREAM_FAILURES" ] && [ "${E2E_FORCE:-0}" != 1 ]; then skip "iOS" "SKIP_UPSTREAM ($UPSTREAM_FAILURES)"
 elif ! xcrun simctl list runtimes 2>/dev/null | grep -qi ios; then
   skip "iOS" "SKIP_NO_TOOLING (нет iOS-runtime: xcodebuild -downloadPlatform iOS)"
 elif [ "$(avail_mb)" -lt 3000 ]; then skip "iOS" "SKIP_NO_RAM ($(avail_mb)<3000 МБ)"
@@ -179,7 +177,7 @@ phase "Android"
 BOOTED_EMU=0
 [ -n "$REUSE_ANDROID" ] && "$ADB" devices 2>/dev/null | grep -q "^$REUSE_ANDROID" && BOOTED_EMU=1
 if [ "${E2E_SKIP_ANDROID:-0}" = 1 ]; then skip "Android" "E2E_SKIP_ANDROID=1"
-elif [ "$UPSTREAM_RED" = 1 ] && [ "${E2E_FORCE:-0}" != 1 ]; then skip "Android" "SKIP_UPSTREAM (golden/macOS красные)"
+elif [ -n "$UPSTREAM_FAILURES" ] && [ "${E2E_FORCE:-0}" != 1 ]; then skip "Android" "SKIP_UPSTREAM ($UPSTREAM_FAILURES)"
 elif [ ! -x "$ADB" ]; then skip "Android" "SKIP_NO_TOOLING (нет Android SDK: $ANDROID_HOME)"
 elif [ "$(avail_mb)" -lt 4000 ] && [ "$BOOTED_EMU" = 0 ]; then skip "Android" "SKIP_NO_RAM ($(avail_mb)<4000 МБ, эмулятор не загружен)"
 else
@@ -237,8 +235,18 @@ fi
 
 # ── Реконсиляция реестра регрессии (что «полное» отличает от «прогнать всё») ──
 phase "ledger (реестр регрессии)"
-if bash clients/flutter/scripts/e2e/ledger-check.sh; then ok "ledger"; else
-  bad "ledger" "UNCOVERED (запись без живого стража — возможно потеряно)"
+ledger_rc=0
+ledger_report=$(bash clients/flutter/scripts/e2e/ledger-check.sh) || ledger_rc=$?
+printf '%s\n' "$ledger_report"
+if [ "$ledger_rc" -eq 0 ]; then
+  ok "ledger"
+else
+  ledger_failures=$(awk '/^(UNCOVERED|AC_UNASSERTED|BAD_AREA) \([1-9][0-9]*\):/ {
+    sub(/:$/, "", $2)
+    printf "%s%s %s", sep, $1, $2
+    sep = ", "
+  }' <<< "$ledger_report")
+  bad "ledger" "${ledger_failures:-exit $ledger_rc}"
 fi
 
 # ── Визуальные baseline (Ярус B): reference-скриншоты реального UI ──

@@ -14,6 +14,51 @@ const Set<String> _prefixedMessageTypes = {
   MessageTypes.None,
 };
 
+String? _localizedMediaWithAuthor(Event event, MatrixLocalizations i18n) {
+  if (event.redactedBecause != null) return null;
+  if (event.historyImport == null && !event.isVoiceAudioEvent) return null;
+  final authorName =
+      event.historyAuthorLabel ??
+      event.displayAuthorFromMemory.calcDisplayname(i18n: i18n);
+  if (event.type == EventTypes.Sticker) {
+    return i18n.sentASticker(authorName);
+  }
+  if (event.type != EventTypes.Message && event.type != EventTypes.Encrypted) {
+    return null;
+  }
+  switch (event.messageType) {
+    case MessageTypes.Audio:
+      if (event.isVoiceAudioEvent) {
+        final durationInt =
+            event.content
+                .tryGetMap<String, Object?>('info')
+                ?.tryGet<int>('duration') ??
+            event.content
+                .tryGetMap<String, Object?>('org.matrix.msc1767.audio')
+                ?.tryGet<int>('duration');
+        return i18n.voiceMessage(
+          authorName,
+          durationInt == null || durationInt < 0
+              ? null
+              : Duration(milliseconds: durationInt),
+        );
+      }
+      return i18n.sentAnAudio(authorName);
+    case MessageTypes.Image:
+      return i18n.sentAPicture(authorName);
+    case MessageTypes.Video:
+      return i18n.sentAVideo(authorName);
+    case MessageTypes.File:
+      return i18n.sentAFile(authorName);
+    case MessageTypes.Location:
+      return i18n.sharedTheLocation(authorName);
+    case MessageTypes.Sticker:
+      return i18n.sentASticker(authorName);
+    default:
+      return null;
+  }
+}
+
 /// Текст события для превью (чат-лист, пуш, закрепы, ответы, баннеры) с
 /// префиксом «Имя:» / «Вы:».
 ///
@@ -40,6 +85,10 @@ String lizaBodyWithSender(
     return source == null || source.isEmpty
         ? locals.historyImportLabel
         : locals.historyImportMarker(source);
+  }
+  final mediaBody = _localizedMediaWithAuthor(event, i18n);
+  if (mediaBody != null) {
+    return mediaBody;
   }
   final body = event.calcLocalizedBody(
     i18n,
@@ -80,8 +129,9 @@ Future<String> lizaBodyWithSenderFetched(
   if (event.redacted) {
     await event.redactedBecause?.fetchSenderUser();
   }
-  if (withSenderNamePrefix &&
+  if ((withSenderNamePrefix || event.historyImport != null) &&
       (event.type == EventTypes.Message ||
+          event.type == EventTypes.Sticker ||
           event.type.contains(EventTypes.Encrypted))) {
     await event.fetchDisplayAuthor();
   }

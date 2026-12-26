@@ -268,7 +268,7 @@ void main() {
     expect(find.text('!noname:srv'), findsNothing);
   });
 
-  testWidgets('чипы-фильтры показаны и по умолчанию выбран "Все"',
+  testWidgets('чипы-фильтры типов сущностей скрыты, разделы показаны напрямую',
       (tester) async {
     await tester.pumpWidget(
       _wrap(
@@ -295,55 +295,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Все'), findsOneWidget);
-    // "Боты" — только чип-фильтр, группы ботов в досье нет.
-    expect(find.text('Боты'), findsOneWidget);
-    final allChip = tester.widget<ChoiceChip>(
-      find.ancestor(
-        of: find.text('Все'),
-        matching: find.byType(ChoiceChip),
-      ),
-    );
-    expect(allChip.selected, isTrue);
+    expect(find.byType(ChoiceChip), findsNothing);
+    expect(find.text('Все'), findsNothing);
+    expect(find.text('Боты'), findsNothing);
     expect(find.text('Компания'), findsOneWidget);
-    expect(find.text('Чат'), findsOneWidget);
-  });
-
-  testWidgets('выбор чипа фильтрует группы', (tester) async {
-    await tester.pumpWidget(
-      _wrap(
-        AccessAdminPanel(
-          dossier: _dossier(
-            spaces: const [
-              DossierEntry(
-                roomId: '!s:srv',
-                name: 'Компания',
-                level: AccessLevel.admin,
-              ),
-            ],
-            chats: const [
-              DossierEntry(
-                roomId: '!c:srv',
-                name: 'Чат',
-                level: AccessLevel.user,
-              ),
-            ],
-          ),
-          onToggleActive: () {},
-        ),
-        client,
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final chatsChip = find.ancestor(
-      of: find.text('Чаты'),
-      matching: find.byType(ChoiceChip),
-    );
-    await tester.tap(chatsChip);
-    await tester.pumpAndSettle();
-
-    expect(find.text('Компания'), findsNothing);
     expect(find.text('Чат'), findsOneWidget);
   });
 

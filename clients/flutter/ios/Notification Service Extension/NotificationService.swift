@@ -369,40 +369,21 @@ class NotificationService: UNNotificationServiceExtension {
     private func fetchAvatar(senderId: String?, clientName: String?, completion: @escaping (URL?) -> Void) {
         // Токен аккаунта-адресата пуша (`accessToken.<client_name>`), как у
         // ReadBannerSweep; легаси-ключ — только при одном аккаунте.
+        let defaults = UserDefaults(suiteName: appGroup())
         guard let creds = ReadBannerSweep.credentials(
                 clientName: clientName,
-                defaults: UserDefaults(suiteName: appGroup())
+                defaults: defaults
               ),
               let sender = senderId,
               !sender.isEmpty else {
             completion(nil)
             return
         }
-        let homeserver = creds.homeserver
+        let candidates = ReadBannerSweep.candidateBaseUrls(for: creds.homeserver, defaults: defaults)
         let accessToken = creds.accessToken
-
-        // Step 1: GET /_matrix/client/v3/profile/{userId}/avatar_url
         let encodedSender = sender.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sender
-        guard let profileUrl = URL(string: "\(homeserver)/_matrix/client/v3/profile/\(encodedSender)/avatar_url") else {
-            completion(nil)
-            return
-        }
 
-        var profileRequest = URLRequest(url: profileUrl)
-        profileRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        profileRequest.timeoutInterval = 5
-
-        URLSession.shared.dataTask(with: profileRequest) { data, _, error in
-            guard let data = data, error == nil,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let mxcUrl = json["avatar_url"] as? String,
-                  mxcUrl.hasPrefix("mxc://") else {
-                os_log("[LizaPushHelper] Avatar profile lookup failed or no avatar")
-                completion(nil)
-                return
-            }
-
-            // Step 2: Convert mxc:// to authenticated thumbnail URL
+        func downloadThumb(base: String, mxcUrl: String) {
             let mxcParts = String(mxcUrl.dropFirst(6)) // remove "mxc://"
             let parts = mxcParts.split(separator: "/", maxSplits: 1)
             guard parts.count == 2 else {
@@ -412,14 +393,14 @@ class NotificationService: UNNotificationServiceExtension {
             let server = String(parts[0])
             let mediaId = String(parts[1])
 
-            guard let thumbnailUrl = URL(string: "\(homeserver)/_matrix/client/v1/media/thumbnail/\(server)/\(mediaId)?width=64&height=64&method=crop") else {
+            guard let thumbnailUrl = URL(string: "\(base)/_matrix/client/v1/media/thumbnail/\(server)/\(mediaId)?width=64&height=64&method=crop") else {
                 completion(nil)
                 return
             }
 
             var thumbRequest = URLRequest(url: thumbnailUrl)
             thumbRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            thumbRequest.timeoutInterval = 5
+            thumbRequest.timeoutInterval = 3
 
             URLSession.shared.dataTask(with: thumbRequest) { imgData, _, error in
                 guard let imgData = imgData, error == nil, !imgData.isEmpty else {
@@ -428,7 +409,6 @@ class NotificationService: UNNotificationServiceExtension {
                     return
                 }
 
-                // Step 3: Save to temp file for UNNotificationAttachment
                 let tmpUrl = FileManager.default.temporaryDirectory
                     .appendingPathComponent("avatar_\(mediaId).jpg")
                 do {
@@ -439,6 +419,35 @@ class NotificationService: UNNotificationServiceExtension {
                     completion(nil)
                 }
             }.resume()
-        }.resume()
+        }
+
+        // Step 1: GET /_matrix/client/v3/profile/{userId}/avatar_url (с fallback на зеркало)
+        func tryProfile(_ idx: Int) {
+            guard idx < candidates.count,
+                  let profileUrl = URL(string: "\(candidates[idx])/_matrix/client/v3/profile/\(encodedSender)/avatar_url") else {
+                completion(nil)
+                return
+            }
+            var profileRequest = URLRequest(url: profileUrl)
+            profileRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            profileRequest.timeoutInterval = 3
+
+            URLSession.shared.dataTask(with: profileRequest) { data, _, error in
+                if error != nil && idx + 1 < candidates.count {
+                    tryProfile(idx + 1)
+                    return
+                }
+                guard let data = data, error == nil,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let mxcUrl = json["avatar_url"] as? String,
+                      mxcUrl.hasPrefix("mxc://") else {
+                    os_log("[LizaPushHelper] Avatar profile lookup failed or no avatar")
+                    completion(nil)
+                    return
+                }
+                downloadThumb(base: candidates[idx], mxcUrl: mxcUrl)
+            }.resume()
+        }
+        tryProfile(0)
     }
 }

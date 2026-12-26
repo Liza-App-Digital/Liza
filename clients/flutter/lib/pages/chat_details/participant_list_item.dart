@@ -10,10 +10,10 @@ import 'package:liza/utils/stories/open_user_stories.dart';
 import 'package:liza/utils/stories/stories_seen_store.dart';
 import 'package:liza/pages/chat_details/participant_row_actions.dart';
 import 'package:liza/widgets/member_actions_popup_menu_button.dart';
-import '../../widgets/avatar.dart';
 import '../../widgets/matrix.dart';
 import '../../widgets/member_room_role.dart';
 import '../../widgets/story_avatar_ring.dart';
+import '../../widgets/user_avatar.dart';
 import '../../widgets/user_identifier.dart';
 import '../../widgets/user_role_badge.dart';
 
@@ -170,73 +170,18 @@ class ParticipantListItem extends StatelessWidget {
               openStories: () => openUserStories(context, user.id),
             ),
             title: Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              spacing: 8,
+              spacing: 6,
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 2,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      user.calcDisplayname(),
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                    ),
-                    UserRoleBadge(
-                      userId: user.id,
-                      hideRoleCodes: const {'admin', 'moderator'},
-                    ),
-                    if (isHidden)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.visibility_off_outlined,
-                              size: 12,
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              L10n.of(context).memberHiddenBadge,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                fontSize: 10,
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    if (membershipBatch != null)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.secondaryContainer,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          membershipBatch,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            fontSize: 10,
-                            color: theme.colorScheme.onSecondaryContainer,
-                          ),
-                        ),
-                      ),
-                  ],
+                Text(
+                  user.calcDisplayname(),
+                  overflow: TextOverflow.ellipsis,
+                  maxLines: 1,
+                ),
+                UserRoleBadge(
+                  userId: user.id,
+                  hideRoleCodes: const {'admin', 'moderator'},
                 ),
                 if (permissionBatch.isNotEmpty)
                   Container(
@@ -257,6 +202,53 @@ class ParticipantListItem extends StatelessWidget {
                         color: user.powerLevel.level >= adminPowerLevel
                             ? theme.colorScheme.onTertiary
                             : theme.colorScheme.onTertiaryContainer,
+                      ),
+                    ),
+                  ),
+                if (isHidden)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.visibility_off_outlined,
+                          size: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          L10n.of(context).memberHiddenBadge,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (membershipBatch != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.secondaryContainer,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      membershipBatch,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10,
+                        color: theme.colorScheme.onSecondaryContainer,
                       ),
                     ),
                   ),
@@ -296,9 +288,8 @@ class ParticipantListItem extends StatelessWidget {
             ),
             leading: Opacity(
               opacity: user.membership == Membership.join ? 1 : 0.5,
-              child: Avatar(
-                mxContent: user.avatarUrl,
-                name: user.calcDisplayname(),
+              child: UserAvatar(
+                user: user,
                 presenceUserId: user.stateKey,
                 isHexagonal: Matrix.of(context).isAiUser(user.id),
                 storyRing: storyRing,

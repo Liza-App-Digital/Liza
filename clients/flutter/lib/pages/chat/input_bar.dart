@@ -67,7 +67,7 @@ List<String> roomBotParticipants(
     if (mxid == myId || !seen.add(mxid)) continue;
     if (_isBotParticipantMxid(mxid, isBotOrAi: isBotOrAi) ||
         BotCommandsRegistry.instance
-            .commandsFor(room.client, mxid, scope: 'group')
+            .commandsFor(room.client, mxid, scope: 'group', roomId: room.id)
             .isNotEmpty) {
       bots.add(mxid);
     }
@@ -93,6 +93,7 @@ List<Map<String, String?>> botCommandSuggestions(
         room.client,
         botMxid,
         scope: 'private',
+        roomId: room.id,
       ))
         if (!skipNames.contains(c.command) &&
             c.command.startsWith(commandSearch))
@@ -117,6 +118,7 @@ List<Map<String, String?>> botCommandSuggestions(
       room.client,
       mxid,
       scope: 'group',
+      roomId: room.id,
     )) {
       if (skipNames.contains(c.command)) continue;
       entries.add((mxid, c));
@@ -150,6 +152,7 @@ bool roomHasBotCommand(BuildContext context, Room room, String name) {
       partner,
       name,
       scope: 'private',
+      roomId: room.id,
     );
   }
   final bots = roomBotParticipants(
@@ -162,6 +165,7 @@ bool roomHasBotCommand(BuildContext context, Room room, String name) {
       mxid,
       name,
       scope: 'group',
+      roomId: room.id,
     ),
   );
 }
@@ -178,7 +182,7 @@ bool isBotDmRoom(BuildContext context, Room room) {
         isBotOrAi: Matrix.of(context).isBotOrAiUser,
       ) ||
       BotCommandsRegistry.instance
-          .commandsFor(room.client, partner, scope: 'private')
+          .commandsFor(room.client, partner, scope: 'private', roomId: room.id)
           .isNotEmpty;
 }
 
@@ -426,6 +430,7 @@ class _InputBarState extends State<InputBar> {
           target.client,
           partner,
           scope: 'private',
+          roomId: target.id,
         );
       } else {
         if (_avatarRightsPending) {
@@ -454,6 +459,7 @@ class _InputBarState extends State<InputBar> {
                 target.client,
                 botMxid,
                 scope: 'group',
+                roomId: target.id,
               ),
           ]);
         }

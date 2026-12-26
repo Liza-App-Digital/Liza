@@ -4,8 +4,14 @@ import 'package:liza/utils/chat_topology.dart';
 
 const historyImportEventKey = 'ru.liza.history_import';
 const _historyImportAuthorKey = 'ru.liza.history_import.author';
+const _legacyImportedVoiceRoomIds = {
+  '!kOtmRlJufxfxAMFvoZ:synapse.liza.laba.prodamus.tech',
+};
 final _authorRequests = Expando<Future<void>>();
 final _checkedEncryptedCopies = Expando<bool>();
+
+bool isLegacyImportedVoiceRoom(String roomId) =>
+    _legacyImportedVoiceRoomIds.contains(roomId);
 
 class HistoryImportAuthor {
   const HistoryImportAuthor._(this.userId, this._joinedAtRead);
@@ -87,6 +93,11 @@ extension HistoryImportEvent on Event {
   }
 
   String get displayAuthorId => historyImport?.author?.userId ?? senderId;
+
+  bool get isVoiceAudioEvent =>
+      messageType == MessageTypes.Audio &&
+      (content.containsKey('org.matrix.msc3245.voice') ||
+          (isLegacyImportedVoiceRoom(room.id) && historyImport != null));
 
   User get displayAuthorFromMemory {
     final original = historyImport?.author;

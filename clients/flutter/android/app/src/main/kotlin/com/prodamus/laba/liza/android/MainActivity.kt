@@ -8,9 +8,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.Executors
 
@@ -29,6 +31,9 @@ class MainActivity : FlutterActivity() {
 
     /** Канал «Сохранить как»: принимает ПУТЬ, а не байты (LABA-3011). */
     private var fileSaveChannel: MethodChannel? = null
+
+    /** Канал свободного места на диске для потокового E2EE fallback (P1-7 / AC-28). */
+    private var storageChannel: MethodChannel? = null
 
     private class PendingSave(val result: MethodChannel.Result, val path: String, val name: String)
 
@@ -157,6 +162,29 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+        storageChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, STORAGE_CHANNEL)
+            .also { storage ->
+                storage.setMethodCallHandler { call, result ->
+                    if (call.method != "getFreeDiskBytes") {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                    val reqPath = call.argument<String>("path")
+                    clipboardExecutor.execute {
+                        val bytes: Long? = try {
+                            val candidate = if (!reqPath.isNullOrEmpty() && File(reqPath).exists()) {
+                                reqPath
+                            } else {
+                                applicationContext.cacheDir.absolutePath
+                            }
+                            StatFs(candidate).availableBytes
+                        } catch (_: Exception) {
+                            null
+                        }
+                        runOnUiThread { result.success(bytes) }
+                    }
+                }
+            }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -267,6 +295,8 @@ class MainActivity : FlutterActivity() {
         pushTapChannel = null
         pushHealthChannel?.setMethodCallHandler(null)
         pushHealthChannel = null
+        storageChannel?.setMethodCallHandler(null)
+        storageChannel = null
         // Страховка от «залипшего» флага: android:configChanges в манифесте
         // покрывает поворот/смену темы/плотности — ЭТА Activity из-за них не
         // пересоздаётся. Но она умирает при возврате из фона после kill
@@ -292,6 +322,8 @@ class MainActivity : FlutterActivity() {
         const val FILE_SAVE_CHANNEL = "liza/file_save"
         /** Совпадает с `BackgroundPush.androidPushTapChannel`. */
         const val PUSH_TAP_CHANNEL = "liza/push_tap"
+        /** Совпадает с `E2eeStreamingFallback.storageChannelName`. */
+        const val STORAGE_CHANNEL = "liza/storage"
         private const val REQUEST_SAVE = 0x4C53
 
         /** Не поле Activity: система убивает её под открытым диалогом, а движок

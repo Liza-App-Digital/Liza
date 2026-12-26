@@ -689,6 +689,11 @@ class SingleSpaceGuardModule:
             membership=membership,
             room_id=event.room_id,
             main_root_space_id=main_id,
+            sender=event.sender,
+            state_key=getattr(event, "state_key", None),
+            is_local_target=self._api.is_mine(
+                getattr(event, "state_key", "") or ""
+            ),
         ):
             logger.warning(
                 "single_space_guard: blocked %s of main root-space %s",
@@ -711,6 +716,11 @@ class SingleSpaceGuardModule:
                     is_direct=is_direct,
                     has_space_parent=False,
                     is_local=self._api.is_mine(event.sender),
+                    chat_type=event.content.get("com.liza.chat.type"),
+                    legacy_stories=event.content.get("com.liza.stories") is True,
+                    channel_stories_of=event.content.get(
+                        "com.liza.channel.stories_of"
+                    ),
                 )
                 if candidate and event.room_id != main_id:
                     creator = await self._main_space_creator(main_id)

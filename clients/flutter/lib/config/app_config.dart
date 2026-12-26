@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ui';
 
 abstract class AppConfig {
@@ -107,18 +108,69 @@ abstract class AppConfig {
   static String authProxyHostForHomeserver(String? host) =>
       isLocalHost(host) ? 'liza.local' : authProxyBaseUrl;
 
-  /// Запасные адреса homeserver (первая ступень LABA-3214, источник —
-  /// `EndpointSource`; позже его заменит подписанный список из version-gate,
-  /// LABA-3213). Тот же прод-Synapse и тот же токен под другим именем: спасает,
-  /// когда до основного имени не удаётся даже соединиться (DNS/SNI/правило
-  /// VPN по имени — 17.12 у Новокшонова), но НЕ от блокировки по IP — edge
-  /// общий. Пустая таблица — поведение прежнее.
+  /// Запасные адреса homeserver на том же edge Selectel (используются для
+  /// SNI-диагностики в `NetSnapshotProbe`; переключение белого контура
+  /// LABA-3210/3213/3214 идёт через `MirrorManifestStore` и `EndpointSource`).
   static const Map<String, String> homeserverAliases = {
     'synapse.liza.laba.prodamus.tech': 'prod.hc.liza.ru',
   };
 
-  /// Выключатель отката перехода на запасной адрес.
+  /// Выключатель отката перехода на запасной адрес / белый контур.
   static const bool hostFailoverEnabled = true;
+
+  /// Вшитые публичные ключи Ed25519 для проверки `mirrors.json` (не секрет:
+  /// заполнено после `python -m app.cli mirrors keygen`, чтобы разработчикам
+  /// и CI не приходилось передавать `--dart-define` при сборке).
+  static const Map<String, String> _pinnedMirrorPublicKeys = {
+    'k1': 'cAK6+Jyr2YSJ9cpTgx3TrHt1zJKnmqEcP3znGleKJnA',
+  };
+
+  /// Переопределение/дополнение публичных ключей через `--dart-define=MIRROR_PUBKEYS=...`.
+  static const String mirrorPublicKeysJson = String.fromEnvironment(
+    'MIRROR_PUBKEYS',
+    defaultValue: '',
+  );
+
+  static Map<String, String> get mirrorPublicKeys {
+    final merged = <String, String>{..._pinnedMirrorPublicKeys};
+    final raw = mirrorPublicKeysJson.trim();
+    if (raw.isEmpty) return Map.unmodifiable(merged);
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        for (final e in decoded.entries) {
+          if (e.key is String &&
+              e.value is String &&
+              (e.value as String).trim().isNotEmpty) {
+            merged[(e.key as String).trim()] = (e.value as String).trim();
+          }
+        }
+      }
+    } catch (_) {}
+    return Map.unmodifiable(merged);
+  }
+
+  /// Вшитые независимые bootstrap-URL для подписанного `mirrors.json`
+  /// (VK Cloud S3 / Yandex Object Storage; заполняются один раз после создания
+  /// бакета, чтобы сборки не требовали `--dart-define`).
+  static const List<String> _pinnedMirrorBootstrapUrls = [
+    // 'https://hb.ru-msk.vkcloud-storage.ru/<bucket>/mirrors.json',
+  ];
+
+  /// Дополнительные bootstrap-URL через `--dart-define=MIRROR_BOOTSTRAP_URLS=...`.
+  static const String mirrorBootstrapUrlsRaw = String.fromEnvironment(
+    'MIRROR_BOOTSTRAP_URLS',
+    defaultValue: '',
+  );
+
+  static List<String> get mirrorBootstrapUrls {
+    final out = <String>[..._pinnedMirrorBootstrapUrls];
+    for (final item in mirrorBootstrapUrlsRaw.split(',')) {
+      final url = item.trim();
+      if (url.startsWith('https://') && !out.contains(url)) out.add(url);
+    }
+    return List.unmodifiable(out);
+  }
 
   /// База Liza Bot API (BotFather). Панель BotFather в композере ходит
   /// на `{base}/liza/mybots` (список ботов и mini App владельца). Эмулятор один

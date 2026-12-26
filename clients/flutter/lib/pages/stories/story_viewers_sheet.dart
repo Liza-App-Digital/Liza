@@ -5,8 +5,8 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/stories/story_reactions.dart';
-import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 /// Лист «Просмотры» своей сторис (LABA-2616, как в популярных мессенджерах): зрители
 /// сегмента и эмодзи их реакций, отреагировавшие сверху. Вёрстка строки —
@@ -121,8 +121,8 @@ class _StoryViewerTileState extends State<_StoryViewerTile> {
         final user = snapshot.data ?? fallback;
         final name = user.calcDisplayname();
         return ListTile(
-          leading: Avatar(
-            mxContent: user.avatarUrl,
+          leading: UserAvatar(
+            user: user,
             name: name,
             isHexagonal: Matrix.of(context).isAiUser(widget.row.userId),
           ),

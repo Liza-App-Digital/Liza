@@ -393,10 +393,18 @@ class TranscriptionService {
               contentType: _mediaTypeFromName(file.name),
             ),
           );
+        final deadline = Stopwatch()..start();
         final streamed = await _httpClient
             .send(request)
             .timeout(_requestTimeout, onTimeout: () => throw _timeout(uri));
-        return http.Response.fromStream(streamed);
+        // Чтение тела ответа ограничиваем оставшимся бюджетом _requestTimeout,
+        // иначе зависший response stream мог висеть бесконечно (P-12).
+        final remaining = _requestTimeout - deadline.elapsed;
+        if (remaining <= Duration.zero) throw _timeout(uri);
+        return http.Response.fromStream(streamed).timeout(
+          remaining,
+          onTimeout: () => throw _timeout(uri),
+        );
       },
       uri,
       trace,

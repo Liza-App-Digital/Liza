@@ -592,12 +592,17 @@ class BackgroundPush {
   static const systemBannerWait = Duration(seconds: 5);
   static const _systemBannerPoll = Duration(milliseconds: 250);
 
-  /// Столько промахов подряд — и не ждём: на этом Маке APNs опаздывает на
-  /// минуты, ожидание только задерживало бы каждый баннер.
+  /// Столько промахов подряд — временно не ждём для ЭТОГО аккаунта: на части
+  /// Маков APNs опаздывает на минуты, ожидание задерживало бы каждый баннер.
+  /// Через [systemBannerMissProbeInterval] делаем контрольную попытку, чтобы
+  /// аккаунт не застревал в `miss_limit` навсегда (P-08).
   static const systemBannerMissLimit = 5;
-  var _systemBannerMisses = 0;
-  // Пачка одновременных ожиданий (пробуждение Мака) — один промах, не пять.
-  var _burstMissCounted = false;
+  static const systemBannerMissProbeInterval = Duration(minutes: 5);
+  final _systemBannerMissesByClient = <String, int>{};
+  // Пачка одновременных ожиданий (пробуждение Мака) — один промах per-account.
+  final _burstMissCountedByClient = <String, bool>{};
+  final _awaitingCountByClient = <String, int>{};
+  final _missProbeAtByClient = <String, DateTime>{};
   final _awaitingSystemBanner = <String>{};
   // Окно APNs считается от начала ожидания, а не от локального показа: тот
   // случается уже после ожидания, и опоздание в 5–13 с обнуляло бы промахи.
@@ -605,8 +610,22 @@ class BackgroundPush {
   // Событие уже отдано системе: поздний `willPresent` не должен его глушить.
   final _yieldedToSystem = <String>[];
   // Почему ожидание системного баннера пропущено: без причины дубль нельзя
-  // отнести ни к E2EE, ни к промахам, ни к незарегистрированному pusher.
+  // отнести ни к промахам, ни к незарегистрированному pusher, ни к активному окну.
   final _waitSkipReasons = <String, String>{};
+
+  void _resetSystemBannerMisses(String? clientName) {
+    if (clientName == null || clientName.isEmpty) return;
+    _systemBannerMissesByClient.remove(clientName);
+    _missProbeAtByClient.remove(clientName);
+    _burstMissCountedByClient.remove(clientName);
+  }
+
+  /// Очистить состояние ожидания системного баннера для аккаунта (logout /
+  /// сброс pusher).
+  void clearSystemBannerState(String clientName) {
+    _resetSystemBannerMisses(clientName);
+    _awaitingCountByClient.remove(clientName);
+  }
 
   void _noteWaitSkip(String eventId, String reason) {
     _waitSkipReasons.remove(eventId);
@@ -626,21 +645,24 @@ class BackgroundPush {
   /// `willPresent` не зовётся, система рисует APNs сама — локальный баннер,
   /// показанный раньше, давал второй баннер и второй звук (снимать оригинал
   /// приходилось уже после звука). `true` — баннер показала система, локальный
-  /// не нужен. Ждём только когда APNs вообще может прийти: pusher поставлен,
-  /// приложение неактивно и событие не зашифровано (у APNs-баннера для E2EE
-  /// нет текста, а NSE на macOS мёртв).
+  /// не нужен. Ждём для любого неактивного чата с живым pusher, **включая
+  /// E2EE** (P-08: один системный баннер приоритетнее второго дубля поверх
+  /// системного; 146/258 дублей 23–25.12 были ровно из-за пропуска E2EE).
   Future<bool> awaitSystemBanner(
     String eventId, {
     required String clientName,
     required bool encrypted,
+    DateTime? now,
     @visibleForTesting Future<bool> Function()? appActive,
     @visibleForTesting Future<bool> Function(String eventId)? lookup,
   }) async {
     if (eventId.isEmpty) return false;
+    final currentTime = now ?? DateTime.now();
     Future<bool> delivered() =>
         isDeliveredByOs(eventId, clientName: clientName, lookup: lookup);
     var waited = Duration.zero;
     bool yielded() {
+      _resetSystemBannerMisses(clientName);
       _yieldedToSystem.add(eventId);
       if (_yieldedToSystem.length > _locallyShownLimit) {
         _yieldedToSystem.removeAt(0);
@@ -657,24 +679,32 @@ class BackgroundPush {
       return true;
     }
 
-    if (encrypted ||
-        _systemBannerMisses >= systemBannerMissLimit ||
-        pusherRegisteredByClient[clientName] != true) {
+    if (pusherRegisteredByClient[clientName] != true) {
       if (await delivered()) return yielded();
-      _noteWaitSkip(
-        eventId,
-        encrypted
-            ? 'encrypted'
-            : _systemBannerMisses >= systemBannerMissLimit
-            ? 'miss_limit'
-            : 'no_pusher',
-      );
+      _noteWaitSkip(eventId, 'no_pusher');
       return false;
+    }
+
+    final misses = _systemBannerMissesByClient[clientName] ?? 0;
+    if (misses >= systemBannerMissLimit) {
+      if (await delivered()) return yielded();
+      final nextProbeAt = _missProbeAtByClient[clientName];
+      if (nextProbeAt != null && currentTime.isBefore(nextProbeAt)) {
+        _noteWaitSkip(eventId, 'miss_limit');
+        return false;
+      }
+      // Cooldown истёк — делаем одну контрольную попытку ожидания, заранее
+      // сдвигая следующее окно пробы, чтобы пачка не ждала целиком.
+      _missProbeAtByClient[clientName] = currentTime.add(
+        systemBannerMissProbeInterval,
+      );
     }
     // Регистрируем до первого await: пока ждём, Лизу могут активировать, и
     // тогда гейт `willPresent` обязан отдать этому событию баннер.
     _awaitingSystemBanner.add(eventId);
-    _systemWaitStartedAt[eventId] = DateTime.now();
+    _awaitingCountByClient[clientName] =
+        (_awaitingCountByClient[clientName] ?? 0) + 1;
+    _systemWaitStartedAt[eventId] = currentTime;
     if (_systemWaitStartedAt.length > _locallyShownLimit) {
       _systemWaitStartedAt.remove(_systemWaitStartedAt.keys.first);
     }
@@ -692,13 +722,18 @@ class BackgroundPush {
         await Future<void>.delayed(_systemBannerPoll);
         waited += _systemBannerPoll;
         if (await delivered()) {
-          _systemBannerMisses = 0;
           return yielded();
         }
       }
-      if (!_burstMissCounted) {
-        _burstMissCounted = true;
-        _systemBannerMisses++;
+      if (_burstMissCountedByClient[clientName] != true) {
+        _burstMissCountedByClient[clientName] = true;
+        final nextMisses = (_systemBannerMissesByClient[clientName] ?? 0) + 1;
+        _systemBannerMissesByClient[clientName] = nextMisses;
+        if (nextMisses >= systemBannerMissLimit) {
+          _missProbeAtByClient[clientName] = (now ?? DateTime.now()).add(
+            systemBannerMissProbeInterval,
+          );
+        }
       }
       PushAckLog.instance.record(
         eventId,
@@ -709,7 +744,13 @@ class BackgroundPush {
       return false;
     } finally {
       _awaitingSystemBanner.remove(eventId);
-      if (_awaitingSystemBanner.isEmpty) _burstMissCounted = false;
+      final remaining = (_awaitingCountByClient[clientName] ?? 1) - 1;
+      if (remaining <= 0) {
+        _awaitingCountByClient.remove(clientName);
+        _burstMissCountedByClient.remove(clientName);
+      } else {
+        _awaitingCountByClient[clientName] = remaining;
+      }
     }
   }
 
@@ -1006,11 +1047,11 @@ class BackgroundPush {
     final submittedAt = local?.submittedAt;
     final localAccountMatches =
         local?.clientName != null && local!.clientName == raw['client_name'];
-    // APNs укладывается в окно ожидания — снова есть смысл его ждать.
+    // APNs укладывается в окно ожидания — снова есть смысл его ждать (per-account).
     final waitedSince = _systemWaitStartedAt[eventId] ?? submittedAt;
     if (waitedSince != null &&
         receivedAt.difference(waitedSince) <= systemBannerWait) {
-      _systemBannerMisses = 0;
+      _resetSystemBannerMisses(accountName ?? clients.singleOrNull?.clientName);
     }
     final deliverFn =
         deliver ??
@@ -1591,6 +1632,7 @@ class BackgroundPush {
         // Серверный пушер отсутствует/расходится (удалён после reject, ротация
         // токена) — флаг перестаёт лгать до успешного повторного постинга.
         pusherRegisteredByClient[client.clientName] = false;
+        clearSystemBannerState(client.clientName);
         // Synapse `add_pusher` = upsert по (app_id, pushkey, user_name): при
         // расхождении только по данным (data.*, имена) достаточно POST — без
         // предварительного DELETE нет окна «удалён → ещё не создан», а разовая

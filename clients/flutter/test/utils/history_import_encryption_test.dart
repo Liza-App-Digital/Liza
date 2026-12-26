@@ -91,4 +91,50 @@ void main() {
       historyImportEventKey: {'author_name': 'Анна'},
     });
   });
+
+  test(
+    'AC:RL-private-history-import/69 сохраняет маркер голосового и параметры волны для m.audio',
+    () {
+    final voice = buildEncryptedHistoryContent(
+      original: const {
+        'body': 'voice.ogg',
+        'msgtype': 'm.audio',
+        'org.matrix.msc3245.voice': {'extra': 'ignored'},
+        'org.matrix.msc1767.audio': {
+          'duration': 28400,
+          'waveform': [10, 512, 2048],
+        },
+        'info': {'mimetype': 'audio/ogg', 'duration': 28400},
+      },
+      sourceRoomId: source,
+      targetRoomId: target,
+      copies: const {},
+      references: const {},
+      files: const {'url': encryptedFile},
+      authorName: 'Даниэль',
+      fallbackReply: false,
+    );
+    expect(voice['org.matrix.msc3245.voice'], <String, Object?>{});
+    expect(voice['org.matrix.msc1767.audio'], {
+      'duration': 28400,
+      'waveform': [10, 512, 1024],
+    });
+
+    final regularAudio = buildEncryptedHistoryContent(
+      original: const {
+        'body': 'song.mp3',
+        'msgtype': 'm.audio',
+        'info': {'mimetype': 'audio/mpeg', 'duration': 90000},
+      },
+      sourceRoomId: source,
+      targetRoomId: target,
+      copies: const {},
+      references: const {},
+      files: const {'url': encryptedFile},
+      authorName: 'Даниэль',
+      fallbackReply: false,
+    );
+    expect(regularAudio.containsKey('org.matrix.msc3245.voice'), isFalse);
+    expect(regularAudio.containsKey('org.matrix.msc1767.audio'), isFalse);
+  });
 }

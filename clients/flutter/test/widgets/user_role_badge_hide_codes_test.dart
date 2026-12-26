@@ -66,7 +66,9 @@ void main() {
 
     // AC-3: developer + {admin,moderator} → плашка показана (граница «только два
     // кода»). AC:RL-search-hide-admin-moderator-badge/3
-    testWidgets('AC-3: developer в поиске → плашка показана', (tester) async {
+    testWidgets('AC-3: developer в поиске → единая чёрная плашка «Р» показана', (
+      tester,
+    ) async {
       const role = RoleView(code: 'developer', label: 'Разработчик');
       await _pump(
         tester,
@@ -75,10 +77,16 @@ void main() {
       // AC:RL-chat-audit-december/9
       expect(_badge(), findsNothing);
       expect(find.text('Разработчик'), findsNothing);
-      expect(
-        tester.widget<Text>(find.text('Р')).style?.color,
-        Colors.red.shade800,
+      final letter = tester.widget<Text>(find.text('Р'));
+      final box = tester.widget<DecoratedBox>(
+        find.ancestor(
+          of: find.text('Р'),
+          matching: find.byType(DecoratedBox),
+        ).first,
       );
+      final scheme = Theme.of(tester.element(find.text('Р'))).colorScheme;
+      expect((box.decoration as BoxDecoration).color, scheme.onSurface);
+      expect(letter.style?.color, scheme.surface);
     });
 
     testWidgets('Дополнительная роль разработчика не заменяет тип агента', (

@@ -93,15 +93,31 @@ def is_protected_membership_change(
     membership,
     room_id: str,
     main_root_space_id,
+    sender: str | None = None,
+    state_key: str | None = None,
+    is_local_target: bool = True,
 ) -> bool:
-    """True если событие - выход/бан из главного пространства (надо запретить)."""
+    """True если событие - запрещённый выход/бан из главного пространства.
+
+    Защищаем только самостоятельный выход локального пользователя из своей
+    компании (`sender == state_key` и локальный аккаунт). Исключение участника
+    администратором (`sender != state_key`) и отписка внешнего пользователя
+    (`not is_local_target`) разрешены.
+    """
     if main_root_space_id is None:
         return False
     if event_type != MEMBER_EVENT:
         return False
     if membership not in PROTECTED_MEMBERSHIPS:
         return False
-    return room_id == main_root_space_id
+    if room_id != main_root_space_id:
+        return False
+    if sender is not None and state_key is not None:
+        if sender != state_key:
+            return False
+        if not is_local_target:
+            return False
+    return True
 
 
 def is_space_chunk(chunk: dict) -> bool:
@@ -115,11 +131,15 @@ def is_auto_add_candidate(
     is_direct: bool,
     has_space_parent: bool,
     is_local: bool,
+    chat_type: str | None = None,
+    legacy_stories: bool = False,
+    channel_stories_of=None,
 ) -> bool:
     """True если комнату надо авто-добавить в компанию.
 
-    Кандидат: локальная (на этом homeserver) группа — не space, не DM, и ещё
-    не вложена ни в одно пространство (нет m.space.parent / не child).
+    Кандидат: локальная (на этом homeserver) группа — не space, не DM, не
+    служебная комната (сторисы/обсуждение канала) и ещё не вложена ни в одно
+    пространство (нет m.space.parent / не child).
     """
     if not is_local:
         return False
@@ -128,6 +148,10 @@ def is_auto_add_candidate(
     if is_direct:
         return False
     if has_space_parent:
+        return False
+    if legacy_stories or chat_type in ("stories", "channel_discussion"):
+        return False
+    if channel_stories_of is not None:
         return False
     return True
 

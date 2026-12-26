@@ -141,6 +141,7 @@ class ReaderProfileResolver {
   /// полёте и не действует отрицательный кэш. Идемпотентно — вызывать можно
   /// из `initState` любого числа аватарок.
   void ensure(String userId) {
+    if (!client.isLogged()) return;
     final entry = _entry(userId);
     if (entry.value != null || _inFlight.contains(userId)) return;
     final retry = _retryAfter[userId];
@@ -164,13 +165,31 @@ class ReaderProfileResolver {
     return _entries[userId]?.value;
   }
 
+  static Uri? _validAvatarUri(Uri? uri) =>
+      uri != null && uri.host.isNotEmpty && uri.toString() != 'null'
+      ? uri
+      : null;
+
+  final Set<String> _failedThumbs = {};
+
+  /// Прочитать уже загруженный в память профиль без запуска сетевого запроса.
+  ReaderProfile? peek(String userId) => _entries[userId]?.value;
+
+  /// Известно ли уже в этой сессии, что миниатюра [url] для [userId] не
+  /// загрузилась (позволяет соседним виджетам комнаты сразу переключиться на
+  /// свежий `avatarUrl` из профиля, не повторяя сбой).
+  bool isKnownFailedThumb(String userId, Uri? url) =>
+      url != null && _failedThumbs.contains('$userId|$url');
+
   /// Миниатюра аватарки не загрузилась. Возможно, member-событие устарело, а
   /// у человека уже другой `avatar_url`: один раз на пару (userId, URL) за
   /// сессию берём свежий профиль мимо суточного кэша SDK. Перекачки картинки
   /// нет — цикл декода исключён.
   Future<void> recheckAfterThumbFailure(String userId, Uri? failedUrl) async {
-    if (!_valid(userId)) return;
-    if (!_rechecked.add('$userId|$failedUrl')) return;
+    if (!client.isLogged() || !_valid(userId)) return;
+    final key = '$userId|$failedUrl';
+    if (failedUrl != null) _failedThumbs.add(key);
+    if (!_rechecked.add(key)) return;
     try {
       await _acquire();
       try {
@@ -179,10 +198,11 @@ class ReaderProfileResolver {
           timeout: timeout,
           maxCacheAge: Duration.zero,
         );
-        if (profile.avatarUrl != null && profile.avatarUrl != failedUrl) {
+        final freshAvatar = _validAvatarUri(profile.avatarUrl);
+        if (freshAvatar != null && freshAvatar != failedUrl) {
           _entry(userId).value = ReaderProfile(
             displayName: profile.displayname,
-            avatarUrl: profile.avatarUrl,
+            avatarUrl: freshAvatar,
           );
           AvatarStats.instance.recordEvent(AvatarEvent.thumbRecheckChanged);
         }
@@ -228,13 +248,14 @@ class ReaderProfileResolver {
       try {
         loadCalls++;
         final profile = await client.getUserProfile(userId, timeout: timeout);
+        final avatarUrl = _validAvatarUri(profile.avatarUrl);
         entry.value = ReaderProfile(
           displayName: profile.displayname,
-          avatarUrl: profile.avatarUrl,
+          avatarUrl: avatarUrl,
         );
         _transientFailures.remove(userId);
         _retryAfter.remove(userId);
-        outcome = profile.avatarUrl == null
+        outcome = avatarUrl == null
             ? ReaderProfileOutcome.noAvatar
             : ReaderProfileOutcome.resolved;
       } finally {

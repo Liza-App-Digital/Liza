@@ -5,6 +5,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 
 /// Тихая предзагрузка свежего небольшого голосового, пока пузырь на экране.
 ///
@@ -61,7 +62,7 @@ abstract final class AudioPrefetch {
           ?.tryGet<int>('size');
       final ok = shouldPrefetch(
         isWeb: kIsWeb,
-        isVoice: event.content.containsKey('org.matrix.msc3245.voice'),
+        isVoice: event.isVoiceAudioEvent,
         pendingWithoutBytes: event.isPendingMediaWithoutBytes,
         sizeBytes: size,
         age: DateTime.now().difference(event.originServerTs),

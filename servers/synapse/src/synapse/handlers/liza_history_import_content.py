@@ -29,6 +29,10 @@ _MATRIX_LINK = re.compile(
 _INFO_KEYS: Final = frozenset(
     {"size", "w", "h", "duration", "mimetype", "blurhash", "xyz.amorgan.blurhash"}
 )
+VOICE_FIELD: Final = "org.matrix.msc3245.voice"
+AUDIO_FIELD: Final = "org.matrix.msc1767.audio"
+_MAX_WAVEFORM_SAMPLES: Final = 1024
+_MAX_WAVEFORM_VALUE: Final = 1024
 MEGOLM: Final = "m.megolm.v1.aes-sha2"
 _MEGOLM_KEYS: Final = frozenset(
     {"algorithm", "ciphertext", "device_id", "sender_key", "session_id"}
@@ -89,6 +93,35 @@ def _message(content: Mapping, *, sticker: bool = False) -> JsonDict:
                 and isinstance(value, (int, str))
                 and not isinstance(value, bool)
             }
+    if not sticker and result.get("msgtype") == "m.audio":
+        if isinstance(content.get(VOICE_FIELD), Mapping):
+            result[VOICE_FIELD] = {}
+        raw_audio = content.get(AUDIO_FIELD)
+        if isinstance(raw_audio, Mapping):
+            audio: JsonDict = {}
+            duration = raw_audio.get("duration")
+            if (
+                isinstance(duration, int)
+                and not isinstance(duration, bool)
+                and duration >= 0
+            ):
+                audio["duration"] = duration
+            raw_waveform = raw_audio.get("waveform")
+            if (
+                isinstance(raw_waveform, list)
+                and 0 < len(raw_waveform) <= _MAX_WAVEFORM_SAMPLES
+                and all(
+                    isinstance(sample, int)
+                    and not isinstance(sample, bool)
+                    and sample >= 0
+                    for sample in raw_waveform
+                )
+            ):
+                audio["waveform"] = [
+                    min(sample, _MAX_WAVEFORM_VALUE) for sample in raw_waveform
+                ]
+            if audio:
+                result[AUDIO_FIELD] = audio
     return result
 
 

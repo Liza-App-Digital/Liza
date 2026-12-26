@@ -114,8 +114,17 @@ void main() {
       final ln = File(
         'lib/widgets/local_notifications_extension.dart',
       ).readAsStringSync();
-      expect(cm, contains('html.Notification.supported'));
-      expect(ln, contains('html.Notification.supported'));
+      final mx = File('lib/widgets/matrix.dart').readAsStringSync();
+      final adapter = File(
+        'lib/utils/web_notification_adapter.dart',
+      ).readAsStringSync();
+      expect(cm, contains('WebNotificationAdapter.show'));
+      expect(ln, contains('WebNotificationAdapter.show'));
+      expect(mx, contains('WebNotificationAdapter.requestPermissionIfNeeded'));
+      expect(cm, isNot(contains('html.Notification')));
+      expect(ln, isNot(contains('html.Notification')));
+      expect(mx, isNot(contains('html.Notification')));
+      expect(adapter, contains('html.Notification.supported'));
     },
   );
 }

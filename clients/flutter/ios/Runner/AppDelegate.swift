@@ -200,6 +200,37 @@ private final class LifecycleMutedRegistrar: NSObject {
     if let registrar = registry.registrar(forPlugin: "LizaKeyboardGuardPlugin") {
       LizaKeyboardGuardPlugin.register(with: registrar)
     }
+
+    // Проверка свободного места на диске для потокового E2EE video fallback (P1-7 / AC-28).
+    if let registrar = registry.registrar(forPlugin: "LizaStorageChannel") {
+      FlutterMethodChannel(name: "liza/storage", binaryMessenger: registrar.messenger())
+        .setMethodCallHandler { call, result in
+          guard call.method == "getFreeDiskBytes" else {
+            result(FlutterMethodNotImplemented)
+            return
+          }
+          let args = call.arguments as? [String: Any]
+          let rawPath = args?["path"] as? String
+          let url = (rawPath != nil && !rawPath!.isEmpty)
+            ? URL(fileURLWithPath: rawPath!)
+            : FileManager.default.temporaryDirectory
+          do {
+            let values = try url.resourceValues(forKeys: [
+              .volumeAvailableCapacityForImportantUsageKey,
+              .volumeAvailableCapacityKey,
+            ])
+            if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
+              result(NSNumber(value: important))
+            } else if let avail = values.volumeAvailableCapacity, avail >= 0 {
+              result(NSNumber(value: avail))
+            } else {
+              result(nil)
+            }
+          } catch {
+            result(nil)
+          }
+        }
+    }
   }
 }
 

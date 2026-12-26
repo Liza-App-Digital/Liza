@@ -2,11 +2,15 @@
 //
 // «Ссылка на созвон» берётся у сервера, а не только из локального кеша:
 // потерянная локально запись не должна прятать трубку при живом событии.
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/call_link.dart';
+import 'package:liza/utils/journey.dart';
 
+import 'media_qoe_test_support.dart';
 import 'test_client.dart';
 
 const _roomId = '!cl:fakeServer.notExisting';
@@ -130,4 +134,64 @@ void main() {
       expect(CallLink.urlOf(room2), isNull);
     },
   );
+
+  test('датчик call_link фиксирует все исходы без URL и roomId, TTL изолирован по аккаунту', () async {
+    final sink = RecordingSink();
+    Journey.sink = sink;
+    Journey.resetForTest();
+    CallLink.resetChecksForTest();
+    addTearDown(() {
+      Journey.sink = null;
+      CallLink.resetChecksForTest();
+    });
+
+    final (client1, room1, api1) = await _setup();
+    addTearDown(() => client1.dispose(closeDatabase: true));
+
+    // missing_local
+    api1.api['GET']![_path] = (_) => {'url': 'https://secret-meet.example/j/42'};
+    expect(await CallLink.sync(room1, force: true), isTrue);
+    expect(sink.finishes.last['kind'], 'call_link');
+    expect(sink.finishes.last['outcome'], 'missing_local');
+    expect(jsonEncode(sink.finishes.last), isNot(contains('secret-meet')));
+    expect(jsonEncode(sink.finishes.last), isNot(contains(_roomId)));
+
+    // consistent
+    expect(await CallLink.sync(room1, force: true), isFalse);
+    expect(sink.finishes.last['outcome'], 'consistent');
+
+    // mismatch
+    api1.api['GET']![_path] = (_) => {'url': 'https://other-meet.example/j/99'};
+    expect(await CallLink.sync(room1, force: true), isTrue);
+    expect(sink.finishes.last['outcome'], 'mismatch');
+
+    // stale_local (M_NOT_FOUND)
+    api1.api['GET']![_path] = (_) => {'errcode': 'M_NOT_FOUND', 'error': 'gone'};
+    expect(await CallLink.sync(room1, force: true), isTrue);
+    expect(sink.finishes.last['outcome'], 'stale_local');
+
+    // probe_failed (M_FORBIDDEN)
+    api1.api['GET']![_path] = (_) => {'errcode': 'M_FORBIDDEN', 'error': 'no'};
+    expect(await CallLink.sync(room1, force: true), isFalse);
+    expect(sink.finishes.last['outcome'], 'probe_failed');
+
+    // Изоляция _checkedAt по аккаунту: второй аккаунт с тем же roomId НЕ блокируется TTL первого.
+    final api2 = FakeMatrixApi();
+    var calls2 = 0;
+    api2.api['GET']![_path] = (_) {
+      calls2++;
+      return {'url': 'https://acc2.example/j/1'};
+    };
+    final client2 = Client(
+      'Second Account',
+      httpClient: api2,
+      database: client1.database,
+      verificationMethods: const {},
+    )..homeserver = client1.homeserver
+     ..accessToken = client1.accessToken;
+    addTearDown(() => client2.dispose(closeDatabase: false));
+    final room2 = Room(id: _roomId, client: client2);
+    expect(await CallLink.sync(room2), isTrue);
+    expect(calls2, 1);
+  });
 }

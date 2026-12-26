@@ -97,8 +97,26 @@ enum ReadBannerSweep {
         }
     }
 
-    static func notificationsRequest(_ creds: Credentials) -> URLRequest? {
-        let base = creds.homeserver.hasSuffix("/") ? String(creds.homeserver.dropLast()) : creds.homeserver
+    static func candidateBaseUrls(for canonicalBase: String, defaults: UserDefaults?) -> [String] {
+        let trimmed = canonicalBase.hasSuffix("/") ? String(canonicalBase.dropLast()) : canonicalBase
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              let map = defaults?.dictionary(forKey: "liza.mirror.map") as? [String: String],
+              let mirrorHost = map[host], !mirrorHost.isEmpty else {
+            return [trimmed]
+        }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.host = mirrorHost
+        guard let mirrorBase = comps?.string, mirrorBase != trimmed else {
+            return [trimmed]
+        }
+        let mirrorActive = defaults?.bool(forKey: "liza.mirror.active") ?? false
+        return mirrorActive ? [mirrorBase, trimmed] : [trimmed, mirrorBase]
+    }
+
+    static func notificationsRequest(_ creds: Credentials, baseUrlOverride: String? = nil) -> URLRequest? {
+        let rawBase = baseUrlOverride ?? creds.homeserver
+        let base = rawBase.hasSuffix("/") ? String(rawBase.dropLast()) : rawBase
         guard let url = URL(string: "\(base)/_matrix/client/v3/notifications?limit=\(limit)") else { return nil }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
@@ -120,48 +138,74 @@ enum ReadBannerSweep {
     ) {
         let names = defaults?.stringArray(forKey: "client_names") ?? []
         let owner = clientName?.isEmpty == false ? clientName : (names.count == 1 ? names.first : nil)
-        guard let owner = owner, let creds = credentials(clientName: owner, defaults: defaults),
-              let request = notificationsRequest(creds) else {
+        guard let owner = owner, let creds = credentials(clientName: owner, defaults: defaults) else {
+            completion(0)
+            return
+        }
+        let candidates = candidateBaseUrls(for: creds.homeserver, defaults: defaults)
+        guard !candidates.isEmpty else {
             completion(0)
             return
         }
         let once = Once(completion)
-        let task = session.dataTask(with: request) { data, response, error in
-            guard error == nil,
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let data = data,
-                  let read = readEventIds(from: data), !read.isEmpty else {
+        let taskLock = NSLock()
+        var activeTask: URLSessionDataTask?
+        func tryIndex(_ idx: Int) {
+            guard once.pending,
+                  idx < candidates.count,
+                  let request = notificationsRequest(creds, baseUrlOverride: candidates[idx]) else {
                 once.call(0)
                 return
             }
-            listRequests { notes in
-                let currentNames = defaults?.stringArray(forKey: "client_names")
-                guard currentNames == names else { return once.call(0) }
-                let ids = identifiersToRemove(
-                    delivered: notes.map { Delivered(identifier: $0.identifier,
-                                                     userInfo: $0.content.userInfo) },
-                    readEventIds: read,
-                    clientName: owner,
-                    clientCount: names.count
-                )
-                let readIds = Set(ids)
-                let reads = notes.compactMap { note -> [String: String]? in
-                    guard readIds.contains(note.identifier),
-                          var descriptor = DeliveredBanner.descriptor(note) else { return nil }
-                    descriptor["readBy"] = owner
-                    return descriptor
+            let task = session.dataTask(with: request) { data, response, error in
+                if error != nil && idx + 1 < candidates.count {
+                    tryIndex(idx + 1)
+                    return
                 }
-                guard !reads.isEmpty else { return once.call(0) }
-                DeliveredBanner.remove(reads, singleAccount: names.count == 1,
-                    scopeIsCurrent: { once.pending && defaults?.stringArray(forKey: "client_names") == names &&
-                        credentials(clientName: owner, defaults: defaults) == creds },
-                    listRequests: listRequests, removeRequests: removeRequests
-                ) { absent in once.call(absent.count) }
+                guard error == nil,
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let data = data,
+                      let read = readEventIds(from: data), !read.isEmpty else {
+                    once.call(0)
+                    return
+                }
+                listRequests { notes in
+                    let currentNames = defaults?.stringArray(forKey: "client_names")
+                    guard currentNames == names else { return once.call(0) }
+                    let ids = identifiersToRemove(
+                        delivered: notes.map { Delivered(identifier: $0.identifier,
+                                                         userInfo: $0.content.userInfo) },
+                        readEventIds: read,
+                        clientName: owner,
+                        clientCount: names.count
+                    )
+                    let readIds = Set(ids)
+                    let reads = notes.compactMap { note -> [String: String]? in
+                        guard readIds.contains(note.identifier),
+                              var descriptor = DeliveredBanner.descriptor(note) else { return nil }
+                        descriptor["readBy"] = owner
+                        return descriptor
+                    }
+                    guard !reads.isEmpty else { return once.call(0) }
+                    DeliveredBanner.remove(reads, singleAccount: names.count == 1,
+                        scopeIsCurrent: { once.pending && defaults?.stringArray(forKey: "client_names") == names &&
+                            credentials(clientName: owner, defaults: defaults) == creds },
+                        listRequests: listRequests, removeRequests: removeRequests
+                    ) { absent in once.call(absent.count) }
+                }
             }
+            taskLock.lock()
+            activeTask = task
+            taskLock.unlock()
+            task.resume()
         }
-        task.resume()
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 0.5) {
-            task.cancel()
+        tryIndex(0)
+        let totalBudget = timeout * TimeInterval(candidates.count) + 0.5
+        DispatchQueue.global().asyncAfter(deadline: .now() + totalBudget) {
+            taskLock.lock()
+            let t = activeTask
+            taskLock.unlock()
+            t?.cancel()
             once.call(0)
         }
     }

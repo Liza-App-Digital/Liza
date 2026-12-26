@@ -13,13 +13,16 @@ from synapse.api.liza_roles import USER_ROLE_ACCOUNT_DATA
 from synapse.appservice import ApplicationService
 from synapse.handlers import liza_history_import as handler
 from synapse.handlers.liza_history_access import (
+    ASSISTANT_USER_ID,
     get_history_import_media_access,
     is_protected_history_room,
 )
 from synapse.handlers.liza_history_import_content import (
+    AUDIO_FIELD,
     IMPORT_FIELD,
     IMPORT_SERVICE,
     MEGOLM,
+    VOICE_FIELD,
 )
 from synapse.rest.client import liza_history_import, login, room
 from synapse.server import HomeServer
@@ -573,3 +576,226 @@ class HistoryImportAccessTestCase(FederatingHomeserverTestCase):
             self.assertEqual(
                 denied.json_body["errcode"], "LIZA_IMPORT_REQUIRES_MEMBERSHIP"
             )
+
+    def test_voice_metadata_preserved_on_unencrypted_import(self) -> None:
+        # AC:RL-private-history-import/69
+        audio_bytes = b"OggS-fake-voice"
+        digest = hashlib.sha256(audio_bytes).hexdigest()
+        voice = self.helper.send_event(
+            self.source,
+            EventTypes.Message,
+            {
+                "msgtype": "m.audio",
+                "body": "voice.ogg",
+                "url": "mxc://test/original-voice",
+                "info": {"mimetype": "audio/ogg", "duration": 28400, "size": len(audio_bytes)},
+                VOICE_FIELD: {},
+                AUDIO_FIELD: {"duration": 28400, "waveform": [10, 500, 2048]},
+            },
+            tok=self.author_token,
+        )["event_id"]
+        plain_audio = self.helper.send_event(
+            self.source,
+            EventTypes.Message,
+            {
+                "msgtype": "m.audio",
+                "body": "track.mp3",
+                "url": "mxc://test/original-track",
+                "info": {"mimetype": "audio/mpeg", "duration": 12000, "size": len(audio_bytes)},
+            },
+            tok=self.author_token,
+        )["event_id"]
+        operation_id = "2f4a7c8d-1b2e-4f9a-8c3d-5e6f7a8b9c01"
+        media_spec = {
+            "url": {
+                "sha256": digest,
+                "size": len(audio_bytes),
+                "content_type": "audio/ogg",
+            }
+        }
+        begin = self.make_request(
+            "POST",
+            f"{self.path}/operation",
+            {
+                "source_room_id": self.source,
+                "operation_id": operation_id,
+                "start_ts": None,
+                "end_ts": None,
+                "include_absent": True,
+                "audience": self.audience,
+                "mode": "timeline",
+                "items": [
+                    {"event_id": voice, "type": EventTypes.Message, "media": media_spec},
+                    {"event_id": plain_audio, "type": EventTypes.Message, "media": media_spec},
+                ],
+            },
+            access_token=self.importer_token,
+        )
+        self.assertEqual(begin.code, 200, begin.json_body)
+        upload = self.make_request(
+            "PUT",
+            f"{self.path}/operation/{operation_id}/media/{digest}",
+            audio_bytes,
+            access_token=self.importer_token,
+            content_type=b"application/octet-stream",
+        )
+        self.assertEqual(upload.code, 200, upload.json_body)
+        replay_voice = self.make_request(
+            "PUT",
+            f"{self.path}/operation/{operation_id}/events/0",
+            {"content": {}},
+            access_token=self.importer_token,
+        )
+        self.assertEqual(replay_voice.code, 200, replay_voice.json_body)
+        replay_audio = self.make_request(
+            "PUT",
+            f"{self.path}/operation/{operation_id}/events/1",
+            {"content": {}},
+            access_token=self.importer_token,
+        )
+        self.assertEqual(replay_audio.code, 200, replay_audio.json_body)
+
+        store = self.hs.get_datastores().main
+        copied_voice = self.get_success(
+            store.get_event(replay_voice.json_body["event_id"])
+        )
+        self.assertEqual(copied_voice.content.get(VOICE_FIELD), {})
+        self.assertEqual(
+            copied_voice.content.get(AUDIO_FIELD),
+            {"duration": 28400, "waveform": [10, 500, 1024]},
+        )
+        copied_audio = self.get_success(
+            store.get_event(replay_audio.json_body["event_id"])
+        )
+        self.assertNotIn(VOICE_FIELD, copied_audio.content)
+        self.assertNotIn(AUDIO_FIELD, copied_audio.content)
+
+    def test_assistant_in_local_room_keeps_local_copy_and_allows_memory_after_join(
+        self,
+    ) -> None:
+        # AC:RL-private-history-import/68
+        key = "test-key-" * 5
+        power = self.helper.get_state(
+            self.target, EventTypes.PowerLevels, tok=self.owner_token
+        )
+        power["users"][self.importer] = 100
+        self.helper.send_state(
+            self.target, EventTypes.PowerLevels, power, tok=self.owner_token
+        )
+        # Имя при импорте берётся из членства в исходной комнате.
+        self.helper.send_state(
+            self.source,
+            EventTypes.Member,
+            {"membership": Membership.JOIN, "displayname": "Александр Новокшонов"},
+            state_key=self.importer,
+            tok=self.importer_token,
+        )
+        sent = self.helper.send(
+            self.source, "Решение из старого чата", tok=self.importer_token
+        )["event_id"]
+        op = "7d2b4f0e-4d1c-4c3b-9a21-5f8e1a2b3c4d"
+        begin = self.make_request(
+            "POST",
+            f"{self.path}/operation",
+            {
+                "source_room_id": self.source,
+                "operation_id": op,
+                "start_ts": None,
+                "end_ts": None,
+                "include_absent": True,
+                "audience": self.audience,
+                "mode": "timeline",
+                "items": [{"event_id": sent, "type": EventTypes.Message, "media": {}}],
+            },
+            access_token=self.importer_token,
+        )
+        self.assertEqual(begin.code, 200, begin.json_body)
+        replay = self.make_request(
+            "PUT",
+            f"{self.path}/operation/{op}/events/0",
+            {"content": {}},
+            access_token=self.importer_token,
+        )
+        self.assertEqual(replay.code, 200, replay.json_body)
+        copied_id = replay.json_body["event_id"]
+        finish = self.make_request(
+            "POST",
+            f"{self.path}/operation/{op}/finish",
+            access_token=self.importer_token,
+        )
+        self.assertEqual(finish.code, 200, finish.json_body)
+
+        # Лиза вступила в локальную группу ПОСЛЕ импорта.
+        self.get_success(
+            inject_member_event(self.hs, self.target, ASSISTANT_USER_ID, Membership.JOIN)
+        )
+        # Проверка для переноса капсул и новых импортов не падает с REMOTE_AUDIENCE.
+        recheck = self.make_request(
+            "POST",
+            f"{self.path}/check",
+            {"source_room_id": self.source},
+            access_token=self.importer_token,
+        )
+        self.assertEqual(recheck.code, 200, recheck.json_body)
+        self.assertFalse(recheck.json_body["federated_copy"])
+        self.assertFalse(recheck.json_body["target_encrypted"])
+
+        with (
+            patch.dict(os.environ, LIZA_HISTORY_MEMORY_KEY=key),
+            patch.object(
+                self.hs.get_simple_http_client(), "put_json", new_callable=AsyncMock
+            ) as send,
+        ):
+            index = self.make_request(
+                "GET", f"{self.path}/memory", access_token=self.importer_token
+            )
+            self.assertEqual(index.code, 200, index.json_body)
+            self.assertEqual(index.json_body, {"operations": [op], "excluded": 0})
+
+            send.return_value = {"added": 1, "existing": 0}
+            submit = self.make_request(
+                "POST",
+                f"{self.path}/memory/{op}",
+                {
+                    "confirmed": True,
+                    "messages": [
+                        {
+                            "event_id": copied_id,
+                            "kind": "text",
+                            "text": "Решение из старого чата",
+                        }
+                    ],
+                },
+                access_token=self.importer_token,
+            )
+            self.assertEqual(submit.code, 200, submit.json_body)
+            sent_payload = send.await_args.args[1]
+            self.assertEqual(
+                sent_payload["messages"][0]["name"], "Александр Новокшонов"
+            )
+
+            # Новый живой участник по-прежнему исключает прошлую операцию из памяти.
+            self.helper.invite(self.target, targ=self.author, tok=self.owner_token)
+            self.helper.join(self.target, user=self.author, tok=self.author_token)
+            excluded = self.make_request(
+                "GET", f"{self.path}/memory", access_token=self.importer_token
+            )
+            self.assertEqual(excluded.code, 200, excluded.json_body)
+            self.assertEqual(excluded.json_body, {"operations": [], "excluded": 1})
+
+        # Новая локальная комната, где Лиза уже состоит до импорта, остаётся локальной копией.
+        fresh_target = self._group()
+        self.helper.invite(fresh_target, targ=self.importer, tok=self.owner_token)
+        self.helper.join(fresh_target, user=self.importer, tok=self.importer_token)
+        self.get_success(
+            inject_member_event(self.hs, fresh_target, ASSISTANT_USER_ID, Membership.JOIN)
+        )
+        fresh_check = self.make_request(
+            "POST",
+            f"/_matrix/client/unstable/ru.liza.history_import/v1/rooms/{fresh_target}/check",
+            {"source_room_id": self.source},
+            access_token=self.importer_token,
+        )
+        self.assertEqual(fresh_check.code, 200, fresh_check.json_body)
+        self.assertFalse(fresh_check.json_body["federated_copy"])
+        self.assertFalse(fresh_check.json_body["target_encrypted"])

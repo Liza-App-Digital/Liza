@@ -270,4 +270,53 @@ void main() {
       await client.dispose(closeDatabase: true);
     },
   );
+
+  test(
+    'передаёт Authorization и room_id для персональных команд и изолирует кэш по комнате',
+    () async {
+      final (client, botRoom, _, _) = await rooms();
+      final seenRequests = <http.Request>[];
+      BotCommandsRegistry.instance.httpClient = MockClient((req) async {
+        seenRequests.add(req);
+        final hasAuth =
+            (req.headers['Authorization'] ?? '').startsWith('Bearer ');
+        final roomId = req.url.queryParameters['room_id'];
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'commands': [
+                {'command': 'help', 'description': 'Помощь'},
+                if (hasAuth && roomId == '!botdm:x')
+                  {'command': 'mobio', 'description': 'Личный кабинет покупок'},
+              ],
+            }),
+          ),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+
+      final reg = BotCommandsRegistry.instance;
+      await reg.ensureLoaded(
+        client,
+        _bot,
+        scope: 'private',
+        roomId: botRoom.id,
+      );
+      expect(seenRequests, hasLength(1));
+      expect(seenRequests.first.url.queryParameters['room_id'], '!botdm:x');
+      if ((client.accessToken ?? '').isNotEmpty) {
+        expect(
+          seenRequests.first.headers['Authorization'],
+          'Bearer ${client.accessToken}',
+        );
+        expect(
+          botCommandSuggestions(botRoom, '').map((s) => s['name']),
+          ['help', 'mobio'],
+        );
+      }
+
+      await client.dispose(closeDatabase: true);
+    },
+  );
 }

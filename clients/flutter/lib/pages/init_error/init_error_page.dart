@@ -85,6 +85,7 @@ class _InitErrorPageState extends State<InitErrorPage>
 
         if (success) {
           AppExitTracker.instance?.startupRecovered();
+          AppExitTracker.instance?.stage('running');
           final hasLoggedIn = Matrix.of(
             context,
           ).widget.clients.any((c) => c.isLogged());

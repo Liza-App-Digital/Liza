@@ -11,6 +11,7 @@ import 'package:liza/pages/chat/widget_generating_card.dart';
 import 'package:liza/utils/widget_progress.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 class TypingIndicators extends StatelessWidget {
   final ChatController controller;
@@ -86,10 +87,9 @@ class TypingIndicators extends StatelessWidget {
                   child: Stack(
                     children: [
                       if (typingUsers.isNotEmpty)
-                        Avatar(
+                        UserAvatar(
                           size: avatarSize,
-                          mxContent: typingUsers.first.avatarUrl,
-                          name: typingUsers.first.calcDisplayname(),
+                          user: typingUsers.first,
                           isHexagonal: Matrix.of(
                             context,
                           ).isAiUser(typingUsers.first.id),
@@ -97,19 +97,12 @@ class TypingIndicators extends StatelessWidget {
                       if (typingUsers.length == 2)
                         Padding(
                           padding: const EdgeInsets.only(left: 16),
-                          child: Avatar(
+                          child: UserAvatar(
                             size: avatarSize,
-                            mxContent: typingUsers.length == 2
-                                ? typingUsers.last.avatarUrl
-                                : null,
-                            name: typingUsers.length == 2
-                                ? typingUsers.last.calcDisplayname()
-                                : '+${typingUsers.length - 1}',
-                            isHexagonal:
-                                typingUsers.length == 2 &&
-                                Matrix.of(
-                                  context,
-                                ).isAiUser(typingUsers.last.id),
+                            user: typingUsers.last,
+                            isHexagonal: Matrix.of(
+                              context,
+                            ).isAiUser(typingUsers.last.id),
                           ),
                         ),
                     ],

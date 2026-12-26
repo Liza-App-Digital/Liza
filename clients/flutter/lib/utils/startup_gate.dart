@@ -8,6 +8,8 @@ class StartupGate {
   StartupGate({
     required this.markFailed,
     required this.markRunning,
+    this.markRecovered,
+    this.markInitError,
     required this.showFailure,
     required this.showSlow,
     required this.report,
@@ -15,6 +17,8 @@ class StartupGate {
 
   final void Function() markFailed;
   final Future<void> Function() markRunning;
+  final void Function()? markRecovered;
+  final Future<void> Function()? markInitError;
   final void Function() showFailure;
   final void Function() showSlow;
   final void Function(Object error, StackTrace? stack, {required bool fatal})
@@ -26,10 +30,25 @@ class StartupGate {
   /// Повторить то, что упало: весь старт или только открытие интерфейса.
   Future<void> Function()? retry;
 
-  Future<void> guiShown() async {
+  /// Интерфейс показан. При [hasInitError] показана страница `InitErrorPage`:
+  /// клиенты ещё не готовы, отметку `failed` снимать рано — её снимет
+  /// успешное восстановление, а не сам факт показа экрана ошибки (P-14).
+  Future<void> guiShown({bool hasInitError = false}) async {
     guiStarted = true;
+    if (hasInitError) {
+      failed = true;
+      markFailed();
+      if (markInitError != null) {
+        await markInitError!();
+      } else {
+        await markRunning();
+      }
+      return;
+    }
+    final wasFailed = failed;
     failed = false;
     await markRunning();
+    if (wasFailed) markRecovered?.call();
   }
 
   void bootFailure(Object error, StackTrace? stack) {

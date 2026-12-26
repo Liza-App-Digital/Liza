@@ -160,6 +160,10 @@ class HistoryImportEncryptedFile {
 }
 
 const _messageFields = ['body', 'msgtype', 'filename', 'geo_uri'];
+const _voiceMarkerKey = 'org.matrix.msc3245.voice';
+const _audioMetaKey = 'org.matrix.msc1767.audio';
+const _maxWaveformSamples = 1024;
+const _maxWaveformValue = 1024;
 const _infoFields = [
   'size',
   'w',
@@ -182,6 +186,25 @@ _Json _fileInfo(_Json original) => {
   for (final key in _infoFields)
     if (original[key] is int || original[key] is String) key: original[key],
 };
+
+_Json _audioMeta(Map<Object?, Object?> original) {
+  final result = <String, Object?>{};
+  final duration = original['duration'];
+  if (duration is int && duration >= 0) {
+    result['duration'] = duration;
+  }
+  final waveform = original['waveform'];
+  if (waveform is List &&
+      waveform.isNotEmpty &&
+      waveform.length <= _maxWaveformSamples &&
+      waveform.every((sample) => sample is int && sample >= 0)) {
+    result['waveform'] = [
+      for (final sample in waveform)
+        (sample as int) > _maxWaveformValue ? _maxWaveformValue : sample,
+    ];
+  }
+  return result;
+}
 
 _Json _mappedRelation(_Json relation, Map<String, String> copies) {
   final inReplyTo = relation['m.in_reply_to'];
@@ -223,9 +246,17 @@ Map<String, Object?> buildEncryptedHistoryContent({
     final file = files['${prefix}url'];
     final formatted = original['formatted_body'];
     final relation = original['m.relates_to'];
+    final isAudio = original['msgtype'] == MessageTypes.Audio;
+    final hasVoiceMarker = isAudio && original[_voiceMarkerKey] is Map;
+    final rawAudioMeta = isAudio ? original[_audioMetaKey] : null;
+    final audioMeta = rawAudioMeta is Map
+        ? _audioMeta(rawAudioMeta)
+        : const <String, Object?>{};
     return {
       for (final key in _messageFields)
         if (original[key] is String) key: original[key],
+      if (hasVoiceMarker) _voiceMarkerKey: <String, Object?>{},
+      if (audioMeta.isNotEmpty) _audioMetaKey: audioMeta,
       if (original['format'] == 'org.matrix.custom.html' &&
           formatted is String &&
           !_htmlMedia.hasMatch(formatted)) ...{

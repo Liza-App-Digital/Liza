@@ -317,4 +317,26 @@ void main() {
     expect(text, isNot(contains(r'$s1')));
     expect(JourneyStories.due(prefs, client.userID), isFalse);
   });
+
+  test('P-13: скрытие ленты во время settle отменяет ложный presence_mismatch', () async {
+    online = true;
+    var calls = 0;
+    await JourneyStories.measure(
+      client,
+      prefs,
+      () => ++calls == 1 ? snapshot(dot: false) : null,
+      settle: Duration.zero,
+    );
+    expect(sink.finishes, isEmpty);
+  });
+
+  test('P-13: roomFail передаёт err_class и http_status', () {
+    JourneyStories.resetForTest();
+    JourneyStories.roomFail('join', roomId, TimeoutException('20s timeout'));
+    expect(sink.finishes, hasLength(1));
+    final ev = sink.finishes.single;
+    expect(ev['kind'], 'stories_room_fail');
+    expect(ev['outcome'], 'join');
+    expect(ev['err_class'], 'timeout');
+  });
 }

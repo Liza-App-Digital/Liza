@@ -28,7 +28,8 @@ LeaveActionKind leaveActionKindFor(BuildContext context, Room room) =>
           room.id == Matrix.of(context).singleSpaceService.mainRootSpaceId,
       isChannel: room.isChannel,
       isSpace: room.isSpace,
-      isAdmin: room.ownPowerLevel.level >= adminPowerLevel,
+      // Только Владелец (PL 100) своей компании может запросить её удаление.
+      isAdmin: isOwnerLevel(room.ownPowerLevel.level),
       isLizaAssistant: isLizaAssistantRoom(room, MatrixState.lizaMxid),
     );
 

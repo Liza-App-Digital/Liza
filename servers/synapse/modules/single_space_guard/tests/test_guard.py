@@ -422,3 +422,69 @@ class TestRootResponse:
     def test_company_is_strict_bool(self):
         assert guard.root_response(None, 1)["company"] is True
 
+
+class TestMainSpaceKickAndStoriesAutoAdd:
+    def test_local_self_leave_is_still_blocked(self):
+        assert guard.is_protected_membership_change(
+            event_type="m.room.member",
+            membership="leave",
+            room_id="!main:hs",
+            main_root_space_id="!main:hs",
+            sender="@alice:hs",
+            state_key="@alice:hs",
+            is_local_target=True,
+        ) is True
+
+    def test_admin_kick_from_main_space_is_allowed(self):
+        assert guard.is_protected_membership_change(
+            event_type="m.room.member",
+            membership="leave",
+            room_id="!main:hs",
+            main_root_space_id="!main:hs",
+            sender="@owner:hs",
+            state_key="@bob:hs",
+            is_local_target=True,
+        ) is False
+
+    def test_foreign_user_unsubscribe_is_allowed(self):
+        assert guard.is_protected_membership_change(
+            event_type="m.room.member",
+            membership="leave",
+            room_id="!main:hs",
+            main_root_space_id="!main:hs",
+            sender="@guest:other.hs",
+            state_key="@guest:other.hs",
+            is_local_target=False,
+        ) is False
+
+    def test_stories_and_discussion_rooms_not_auto_added_to_company(self):
+        assert guard.is_auto_add_candidate(
+            room_type=None,
+            is_direct=False,
+            has_space_parent=False,
+            is_local=True,
+            chat_type="stories",
+        ) is False
+        assert guard.is_auto_add_candidate(
+            room_type=None,
+            is_direct=False,
+            has_space_parent=False,
+            is_local=True,
+            legacy_stories=True,
+        ) is False
+        assert guard.is_auto_add_candidate(
+            room_type=None,
+            is_direct=False,
+            has_space_parent=False,
+            is_local=True,
+            chat_type="channel_discussion",
+        ) is False
+        assert guard.is_auto_add_candidate(
+            room_type=None,
+            is_direct=False,
+            has_space_parent=False,
+            is_local=True,
+            channel_stories_of={"channel_id": "!ch:hs"},
+        ) is False
+
+

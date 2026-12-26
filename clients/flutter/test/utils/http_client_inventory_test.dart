@@ -37,6 +37,10 @@ const _allowed = <String, (int, String)>{
     1,
     'loopback-прокси видео: свои headers 30/idle 60/progress 120 с поверх сокета',
   ),
+  'lib/utils/stream_cache_proxy.dart': (
+    1,
+    'loopback-прокси кэша видео-стриминга: connect 15 с / idle 60 с поверх сокета',
+  ),
   'lib/pages/image_viewer/video_player.dart': (
     1,
     'скачивание видео со своим idle-таймаутом 60 с и swap; клиент подменяем в тестах',

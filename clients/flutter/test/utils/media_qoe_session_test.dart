@@ -71,10 +71,17 @@ void main() {
     'повтор до кадра': ((s) => s.finishRetry(), 'user_retry'),
     'повтор после кадра': (
       (s) {
-        s.markFirstFrame(byDeadline: true);
+        s.markFirstFrame(byDeadline: false);
         s.finishRetry();
       },
       'success',
+    ),
+    'повтор после дедлайна 20 с (AC-01/AC-02 — не success)': (
+      (s) {
+        s.markFirstFrame(byDeadline: true);
+        s.finishRetry();
+      },
+      'startup_timeout',
     ),
   };
 
@@ -93,7 +100,11 @@ void main() {
         expect(sink.finishes, hasLength(1));
         final event = sink.finishes.single;
         expect(event['outcome'], outcome);
-        expect(event['attempt_id'], sink.opens.single['attempt_id']);
+        expect(event['attempt_id'], sink.opens.first['attempt_id']);
+        expect(
+          sink.opens.every((o) => o['attempt_id'] == event['attempt_id']),
+          isTrue,
+        );
         expect(event['attempt_id'], matches(RegExp(r'^[0-9a-f]{32}$')));
         expect(event['kind'], 'view');
         expect(s.finished, isTrue);
@@ -112,19 +123,30 @@ void main() {
   });
 
   group('AC:RL-media-qoe-beacon/2 — измерения', () {
-    test('ttff и frame_by_deadline — только первый кадр', () {
+    test('ttff — только первый подтверждённый кадр, дедлайн не даёт ttff', () {
       final s = session();
       clock.ms = 1200;
-      s.markFirstFrame(byDeadline: true);
+      s.markFirstFrame(byDeadline: false);
       clock.ms = 5000;
       s.markFirstFrame(byDeadline: false);
       clock.ms = 9000;
       s.finishExit();
       final e = sink.finishes.single;
       expect(e['ttff_ms'], 1200);
-      expect(e['frame_by_deadline'], isTrue);
+      expect(e['frame_by_deadline'], isFalse);
       expect(e['watch_ms'], 9000);
       expect(e.containsKey('exit_before_frame_ms'), isFalse);
+
+      // Дедлайн без кадра → startup_timeout и ttff_ms отсутствует (AC-01).
+      final timedOut = session();
+      clock.ms = 20000;
+      timedOut.markFirstFrame(byDeadline: true);
+      clock.ms = 25000;
+      timedOut.finishExit();
+      final e2 = sink.finishes.last;
+      expect(e2['outcome'], 'startup_timeout');
+      expect(e2['startup_sla_breached'], isTrue);
+      expect(e2.containsKey('ttff_ms'), isFalse);
     });
 
     test('EBVS несёт сырое exit_before_frame_ms', () {

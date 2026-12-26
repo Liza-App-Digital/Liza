@@ -4,6 +4,7 @@ import 'package:alchemist/alchemist.dart';
 import 'package:liza/pages/chat/events/audio_prefetch.dart';
 import 'package:liza/utils/http_stack.dart';
 import 'package:liza/utils/unseen_messages.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 // Конфиг Alchemist для golden-тестов (Ярус 0, см. tests/e2e.md §4а).
 // Применяется ко всем тестам в test/ автоматически (flutter_test_config.dart).
@@ -15,6 +16,7 @@ import 'package:liza/utils/unseen_messages.dart';
 Future<void> testExecutable(FutureOr<void> Function() testMain) {
   UnseenProjectionSubscription.initialHydration = false;
   AudioPrefetch.enabled = false;
+  UserAvatar.autoResolveProfiles = false;
   // Хост-тесты — на Dart-стеке: его сеть TestWidgetsFlutterBinding глушит,
   // а NSURLSession ушёл бы в настоящий DNS. Нативный — явным выбором теста.
   HttpStackState.testDefaultOverride = false;

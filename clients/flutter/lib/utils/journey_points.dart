@@ -10,9 +10,11 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/journey_bot_wait.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/net_error_class.dart';
+import 'package:liza/utils/session_key_request_coordinator.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 import 'package:liza/utils/push_acks.dart';
@@ -303,13 +305,10 @@ abstract final class JourneyClientPoints {
     if (_utdSeen.length > 2000) _utdSeen.clear();
     _e2eeUtdSeen++;
     final cause = utdCause(event.content['body']);
+    final ctx = utdContext(client, event);
     if (cause == 'other') {
-      // Закрытое перечисление сервера прячет текст ошибки — оставляем его в
-      // журнале устройства (там только текст исключения, не содержимое).
-      final text = event.content['body'];
-      Logs().w(
-        '[utd] причина other: ${text is String ? text.substring(0, text.length.clamp(0, 160)) : text.runtimeType}',
-      );
+      // Без сырого текста body в журнале (P-10): фиксируем только закрытый enum.
+      Logs().w('[utd] причина other: detail=${ctx['detail']}');
     }
     _utds.put(
       key,
@@ -322,7 +321,7 @@ abstract final class JourneyClientPoints {
         _beforeJoin(event),
         Journey.clock(),
         event.originServerTs.millisecondsSinceEpoch,
-        utdContext(client, event),
+        ctx,
       ),
     );
   }
@@ -356,7 +355,7 @@ abstract final class JourneyClientPoints {
 @visibleForTesting
 Map<String, Object> utdContext(Client client, Event event) {
   final body = event.content['body'];
-  final out = <String, Object>{'detail': utdDetail(body)};
+  final out = <String, Object>{'detail': utdDetailForEvent(event)};
   final index = RegExp(
     r'first known index (\d+), index of the message (\d+)',
     caseSensitive: false,
@@ -398,6 +397,37 @@ Map<String, Object> utdContext(Client client, Event event) {
   return out;
 }
 
+/// Подробная причина UTD по целому событию (P-10): отличает redacted,
+/// отсутствие ciphertext / session_id / body от ошибок формата и прочих
+/// исключений, чтобы `cause=other` перестал быть слепой зоной.
+@visibleForTesting
+String utdDetailForEvent(Event event) {
+  var isRedacted = false;
+  try {
+    isRedacted = event.redacted;
+  } catch (_) {
+    isRedacted = event.unsigned?['redacted_because'] != null;
+  }
+  if (isRedacted) return 'redacted';
+  final body = event.content['body'];
+  final fromBody = utdDetail(body);
+  if (fromBody != 'other') return fromBody;
+  final hasCiphertext =
+      event.content['ciphertext'] != null ||
+      event.originalSource?.content['ciphertext'] != null;
+  final session =
+      event.content['session_id'] ??
+      event.originalSource?.content['session_id'];
+  if (!hasCiphertext && (body == null || (body is String && body.trim().isEmpty))) {
+    return 'missing_ciphertext';
+  }
+  if (session is! String || session.isEmpty) return 'missing_session_id';
+  if (body == null || (body is String && body.trim().isEmpty)) {
+    return 'missing_body';
+  }
+  return fromBody;
+}
+
 /// Подробная причина: что именно сказал SDK или vodozemac.
 @visibleForTesting
 String utdDetail(Object? body) {
@@ -418,6 +448,14 @@ String utdDetail(Object? body) {
       lower.contains('decode') ||
       lower.contains('base64')) {
     return 'bad_ciphertext';
+  }
+  if (lower.contains('formatexception') ||
+      lower.contains('malformed') ||
+      lower.contains('json')) {
+    return 'format_error';
+  }
+  if (lower.contains('exception') || lower.contains('error')) {
+    return 'unclassified_exception';
   }
   return 'other';
 }
@@ -444,9 +482,7 @@ String? sendMediaKind(Event event) {
     case MessageTypes.Video:
       return 'video';
     case MessageTypes.Audio:
-      return event.content.containsKey('org.matrix.msc3245.voice')
-          ? 'voice'
-          : 'audio';
+      return event.isVoiceAudioEvent ? 'voice' : 'audio';
     case MessageTypes.File:
       return 'file';
   }
@@ -544,6 +580,7 @@ class _Send {
       if (reach != null) 'all_down': reach == 'all_down',
       ...?_diagnosis?.toFields(),
       if (_viaAlias) 'via_alias': true,
+      'route_mode': FailoverState.isOnMirror ? 'mirror' : 'primary',
     };
   }
 
@@ -607,13 +644,37 @@ class _Utd {
     }
   }
 
+  /// Проверяет, действительно ли ЭТО событие расшифровано в комнате, а не
+  /// просто появилась сессия в keyManager (P-10: наличие сессии без успешной
+  /// расшифровки события давало ложный `decrypted_late`).
+  Future<bool> _isEventActuallyDecrypted() async {
+    try {
+      final room = client.getRoomById(roomId);
+      if (room == null) return false;
+      final refreshed = await room.getEventById(eventId);
+      if (refreshed == null) return false;
+      return refreshed.type != EventTypes.Encrypted &&
+          refreshed.messageType != MessageTypes.BadEncrypted;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _report() async {
     final backup = await _backup();
     final session = sessionId;
-    final late =
+    final hasSessionNow =
         session != null &&
         client.encryption?.keyManager.getInboundGroupSession(roomId, session) !=
             null;
+    final late = await _isEventActuallyDecrypted();
+    if (late && session != null) {
+      SessionKeyRequestCoordinator.instance.markSessionRecovered(
+        client.clientName,
+        roomId,
+        session,
+      );
+    }
     final since = JourneyClientPoints._deviceSince[client.clientName];
     // Ключ из резервной копии должен был достаться — это настоящий сбой.
     final backupCouldHelp =
@@ -636,6 +697,7 @@ class _Utd {
             ? 'backup_missing'
             : cause,
         ...context,
+        if (session != null) 'has_session': hasSessionNow,
         ...backup,
         'wait_ms': (Journey.clock() - started).clamp(0, 86400000),
         ...MediaQoe.tags(roomId: roomId, eventId: eventId),

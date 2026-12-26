@@ -8,6 +8,7 @@ import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/message.dart';
 import 'package:liza/pages/chat/events/message_bubble_row.dart';
+import 'package:liza/pages/chat/events/reply_content.dart';
 import 'package:liza/utils/channel_peek.dart';
 import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -157,4 +158,111 @@ void main() {
     expect(incomingRow.mainAxisAlignment, MainAxisAlignment.start);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'AC:RL-private-history-import/70 Импортированные аудио целевого чата рендерятся как голосовые и без liza_history_import в цитате',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await AppSettings.init(loadWebConfigFile: false);
+      final client = (await tester.runAsync(
+        () => prepareTestClient(loggedIn: true),
+      ))!;
+      addTearDown(client.dispose);
+      final room = Room(
+        id: '!kOtmRlJufxfxAMFvoZ:synapse.liza.laba.prodamus.tech',
+        client: client,
+        membership: Membership.join,
+      );
+      const daniel = '@daniel:example.invalid';
+      room.setState(
+        User(
+          daniel,
+          room: room,
+          membership: 'join',
+          displayName: 'Даниэль Фурман',
+        ),
+      );
+      final voiceEvent = Event(
+        eventId: r'$imported-voice',
+        senderId: '@liza_history_import:example.invalid',
+        room: room,
+        originServerTs: DateTime(2026, 12, 24),
+        type: EventTypes.Message,
+        unsigned: const {
+          'ru.liza.history_import.author': {
+            'user_id': daniel,
+            'joined': true,
+          },
+        },
+        content: const {
+          'msgtype': MessageTypes.Audio,
+          'body': 'voice.ogg',
+          'url': 'mxc://example.invalid/voice-liza-history',
+          'info': {'mimetype': 'audio/ogg', 'duration': 28000},
+          historyImportEventKey: {
+            'operation_id': 'op-legacy',
+            'mode': 'timeline',
+            'kind': 'event',
+          },
+        },
+      );
+      final timeline = buildPeekTimeline(room, [voiceEvent])
+        ..cancelSubscriptions();
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('ru'),
+          localizationsDelegates: L10n.localizationsDelegates,
+          supportedLocales: L10n.supportedLocales,
+          builder: (context, child) => Provider<MatrixState>.value(
+            value: _MatrixWithClient(client),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: ListView(
+              controller: scroll,
+              children: [
+                Message(
+                  voiceEvent,
+                  onSelect: (_) {},
+                  onInfoTab: (_) {},
+                  scrollToEventId: (_) {},
+                  onSwipe: () {},
+                  onMention: () {},
+                  onEdit: () {},
+                  enterThread: null,
+                  timeline: timeline,
+                  scrollController: scroll,
+                  colors: const [Colors.white, Colors.white],
+                ),
+                ReplyContent(voiceEvent, timeline: timeline),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(voiceEvent.isVoiceAudioEvent, isTrue);
+      // Кнопка расшифровки голосового показывается только для voice messages.
+      expect(find.byIcon(Icons.mic_none_outlined), findsOneWidget);
+      expect(
+        find.textContaining('00:28 - Голосовое сообщение от Даниэль Фурман'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('liza_history_import'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.android,
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
 }

@@ -22,11 +22,33 @@ class LizaClient extends Client {
     super.syncFilter,
     super.defaultNetworkRequestTimeout,
     super.sendTimelineEventTimeout,
+    super.customImageResizer,
+    super.customVideoThumbnailGenerator,
     super.shareKeysWith,
     super.enableDehydratedDevices,
     super.onSoftLogout,
     super.convertLinebreaksInFormatting,
-  });
+  }) {
+    // Встроенная команда SDK `/myroomavatar` без аргумента перезаписывает
+    // `m.room.member` на `avatar_url: ""`, из-за чего аватарка пользователя в
+    // этой комнате пропадает для всех участников. Запрещаем пустой/не-mxc URI.
+    final sdkMyRoomAvatar = commands['myroomavatar'];
+    if (sdkMyRoomAvatar != null) {
+      addCommand('myroomavatar', (args, stdout) async {
+        final raw = args.msg.trim();
+        final uri = Uri.tryParse(raw);
+        if (raw.isEmpty ||
+            uri == null ||
+            uri.scheme != 'mxc' ||
+            uri.host.isEmpty) {
+          throw CommandException(
+            'Укажите корректный mxc:// URI для /myroomavatar',
+          );
+        }
+        return sdkMyRoomAvatar(args, stdout);
+      });
+    }
+  }
 
   // -- Архив ушедших комнат ---------------------------------------------------
   //

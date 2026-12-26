@@ -1341,11 +1341,28 @@ class ChatController extends State<ChatPageWithRoom>
         // Доводка — ДО снятия гейта: jumpTo не поднимает isAutoScrolling, и
         // дебаунс ScrollEnd иначе послал бы квитанцию по промежуточной
         // геометрии.
-        final alignment = await alignRowBottomToDivider(
+        var alignment = await alignRowBottomToDivider(
           scrollController,
           _rowIdOf(readMarkerEventId),
           isAlive: () => mounted && identical(timeline, positioned),
         );
+        // P-09 (UNREAD-DIVIDER row_absent): в длинной ленте (Web, тысячи
+        // непрочитанных) первый scrollToIndex мог промахнуться до завершения
+        // ленивой раскладки. Один ограниченный пересчёт индекса + повторная
+        // доводка; прерываем при смене timeline, размонтировании или любом
+        // пользовательском скролле (чтобы не дёрнуть экран обратно к отсечке).
+        if (alignment == null && positioned != null) {
+          alignment = await retryAlignRowBottomToDivider(
+            scrollController,
+            _rowIdOf(readMarkerEventId),
+            recomputeIndex: () => scrollTargetIndex(
+              positioned.events,
+              readMarkerEventId,
+              threadId: activeThreadId,
+            ),
+            isAlive: () => mounted && identical(timeline, positioned),
+          );
+        }
         if (!mounted) return;
         if (positioned == null || !identical(timeline, positioned)) {
           _leaveOpeningToUser();
@@ -1433,6 +1450,9 @@ class ChatController extends State<ChatPageWithRoom>
       // Backstop для исключения и ранних return: залипший флаг глушил бы
       // квитанции навсегда (рецидив LABA-1894 — бейдж не гаснет).
       _openPositioningPending = false;
+      // P-09 (UNREAD-DOT positioning): после снятия гейта позиционирования
+      // обновляем защёлку точки, если новейшие сообщения уже на экране.
+      if (mounted) _latchDotNewest();
     }
   }
 
@@ -2009,6 +2029,9 @@ class ChatController extends State<ChatPageWithRoom>
       final observed = observedTimeline;
       if (observed != null && dataVersion.update(observed)) {
         UnseenProjectionSubscription.timelineUpdated(timelineRoom);
+        if (identical(timelineRoom, room) && observed.allowNewEvent) {
+          _syncPreviewFallbackIfNeeded(observed);
+        }
         unawaited(decryptHistoryCopies(observed));
       }
       updateView();
@@ -2032,6 +2055,9 @@ class ChatController extends State<ChatPageWithRoom>
     if (!loaded.allowNewEvent) loaded.keepFragmentOnLimitedSync();
     observedTimeline = loaded;
     dataVersion.update(loaded);
+    if (identical(timelineRoom, room) && loaded.allowNewEvent) {
+      _syncPreviewFallbackIfNeeded(loaded);
+    }
     return (
       timeline: loaded,
       decryptHistoryCopies: () => decryptHistoryCopies(loaded),
@@ -2960,6 +2986,7 @@ class ChatController extends State<ChatPageWithRoom>
         room.client,
         dmPartner,
         scope: 'private',
+        roomId: room.id,
       );
       return;
     }
@@ -2968,6 +2995,7 @@ class ChatController extends State<ChatPageWithRoom>
         room.client,
         botMxid,
         scope: 'group',
+        roomId: room.id,
       );
     }
   }
@@ -3414,7 +3442,16 @@ class ChatController extends State<ChatPageWithRoom>
     final handled = await handleImagePaste();
     if (!handled) {
       // No file or image in clipboard — perform standard text paste
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      ClipboardData? data;
+      try {
+        data = await Clipboard.getData(Clipboard.kTextPlain);
+      } on PlatformException catch (e) {
+        Logs().d('[Clipboard] text paste failed: ${e.code}');
+        return;
+      } on MissingPluginException {
+        return;
+      }
+      if (!mounted) return;
       if (data?.text != null) {
         final text = data!.text!;
         final selection = sendController.selection;
@@ -3944,31 +3981,56 @@ class ChatController extends State<ChatPageWithRoom>
       coordinator.startLocalDelete(event.eventId, data: data);
     }
 
-    final lastId = room.lastEvent?.eventId;
-    if (lastId != null &&
-        targetIds.contains(lastId) &&
-        currentTimeline != null) {
+    final rawLast = room.lastEvent;
+    final lastId = rawLast?.eventId;
+    final lastTargetId = rawLast?.relationshipType == RelationshipTypes.edit
+        ? rawLast?.relationshipEventId
+        : null;
+    final affectsPreview =
+        lastId != null &&
+        currentTimeline != null &&
+        (targetIds.contains(lastId) ||
+            (lastTargetId != null && targetIds.contains(lastTargetId)));
+    if (affectsPreview) {
       final remaining = currentTimeline.events
           .where((e) => !targetIds.contains(e.eventId))
           .toList()
           .filterByVisibleInGui();
+      final picked = previewEventFrom(remaining);
       RoomPreviewFallback.record(
         room,
         redactedEventId: lastId,
-        fallback: previewEventFrom(remaining),
+        targetEventId: lastTargetId,
+        fallback: picked?.getDisplayEvent(currentTimeline),
+        optimistic: true,
       );
     }
 
+    final previewTargetId = affectsPreview
+        ? (lastTargetId != null && targetIds.contains(lastTargetId)
+              ? lastTargetId
+              : lastId)
+        : null;
+
     // Запускаем рассыпание сразу, без перекрытия ленты модальным спиннером.
     setState(() {});
-    unawaited(_sendRedactions(targets, coordinator));
+    unawaited(
+      _sendRedactions(
+        targets,
+        coordinator,
+        optimisticPreviewEventId: affectsPreview ? lastId : null,
+        optimisticPreviewTargetId: previewTargetId,
+      ),
+    );
     return true;
   }
 
   Future<void> _sendRedactions(
     List<Event> targets,
-    MessageDissolveCoordinator coordinator,
-  ) async {
+    MessageDissolveCoordinator coordinator, {
+    String? optimisticPreviewEventId,
+    String? optimisticPreviewTargetId,
+  }) async {
     final succeededIds = <String>{};
     for (final event in targets) {
       try {
@@ -4010,6 +4072,15 @@ class ChatController extends State<ChatPageWithRoom>
       }
     }
 
+    if (optimisticPreviewEventId != null &&
+        optimisticPreviewTargetId != null &&
+        !succeededIds.contains(optimisticPreviewTargetId)) {
+      RoomPreviewFallback.clear(
+        room,
+        redactedEventId: optimisticPreviewEventId,
+      );
+    }
+
     // Если удалённое сообщение было закреплено — снимаем закреп, чтобы в шапке
     // чата не оставался след удалённого сообщения.
     if (succeededIds.isNotEmpty &&
@@ -4041,6 +4112,18 @@ class ChatController extends State<ChatPageWithRoom>
     return null;
   }
 
+  void _syncPreviewFallbackIfNeeded(Timeline observed) {
+    final rawLast = room.lastEvent;
+    if (rawLast == null || previewEventFrom([rawLast]) != null) return;
+    final visible = observed.events.filterByVisibleInGui();
+    final picked = previewEventFrom(visible);
+    RoomPreviewFallback.record(
+      room,
+      redactedEventId: rawLast.eventId,
+      fallback: picked?.getDisplayEvent(observed),
+    );
+  }
+
   /// Перехватывает удаление сообщения до перерисовки кадра (`Timeline.onChange`
   /// вызывается синхронно после `setRedactionEvent`, пока `RepaintBoundary`
   /// ещё хранит пиксели пузыря) и запускает рассыпание и откат превью.
@@ -4054,10 +4137,11 @@ class ChatController extends State<ChatPageWithRoom>
 
     if (room.lastEvent?.eventId == event.eventId) {
       final visible = observed.events.filterByVisibleInGui();
+      final picked = previewEventFrom(visible);
       RoomPreviewFallback.record(
         room,
         redactedEventId: event.eventId,
-        fallback: previewEventFrom(visible),
+        fallback: picked?.getDisplayEvent(observed),
       );
     }
 

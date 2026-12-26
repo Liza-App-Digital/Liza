@@ -18,12 +18,14 @@ class DossierEntry {
   final String? name;
   final String? avatar;
   final AccessLevel level;
+  final int? powerLevel;
 
   const DossierEntry({
     required this.roomId,
     this.name,
     this.avatar,
     required this.level,
+    this.powerLevel,
   });
 
   factory DossierEntry.fromJson(Map<String, dynamic> json) => DossierEntry(
@@ -31,6 +33,19 @@ class DossierEntry {
         name: json['name'] as String?,
         avatar: json['avatar'] as String?,
         level: accessLevelFromCode(json['level'] as String?),
+        powerLevel: json['power_level'] as int?,
+      );
+
+  DossierEntry copyWith({
+    AccessLevel? level,
+    int? powerLevel,
+  }) =>
+      DossierEntry(
+        roomId: roomId,
+        name: name,
+        avatar: avatar,
+        level: level ?? this.level,
+        powerLevel: powerLevel ?? this.powerLevel,
       );
 }
 
@@ -130,6 +145,25 @@ class AccessDossier {
       bots: _entries(json['bots']),
     );
   }
+
+  AccessDossier copyWith({
+    bool? deactivated,
+    List<DossierEntry>? spaces,
+    List<DossierEntry>? channels,
+    List<DossierEntry>? chats,
+    List<DossierEntry>? bots,
+  }) =>
+      AccessDossier(
+        displayName: displayName,
+        deactivated: deactivated ?? this.deactivated,
+        isLocal: isLocal,
+        serverName: serverName,
+        roleLabel: roleLabel,
+        spaces: spaces ?? this.spaces,
+        channels: channels ?? this.channels,
+        chats: chats ?? this.chats,
+        bots: bots ?? this.bots,
+      );
 }
 
 /// Клиент привилегированных операций управления доступами.
@@ -146,13 +180,16 @@ class AccessAdminService {
   AccessAdminService(this.activeClient)
       : _httpClient = CustomHttpClient.createHTTPClient();
 
-  Uri _uri(String path) {
+  Uri _uri(String path, {Map<String, String>? queryParameters}) {
     final client = activeClient();
     final homeserver = client.homeserver;
     if (homeserver == null) {
       throw StateError('Нет активного homeserver');
     }
-    return homeserver.replace(path: '$_base$path');
+    return homeserver.replace(
+      path: '$_base$path',
+      queryParameters: queryParameters,
+    );
   }
 
   Map<String, String> _headers() {
@@ -179,9 +216,15 @@ class AccessAdminService {
     throw Exception(message);
   }
 
-  Future<AccessDossier> fetchDossier(String userId) async {
+  Future<AccessDossier> fetchDossier(
+    String userId, {
+    String? spaceId,
+  }) async {
+    final query = spaceId == null || spaceId.isEmpty
+        ? null
+        : <String, String>{'space_id': spaceId};
     final response = await _httpClient
-        .get(_uri('/dossier/$userId'), headers: _headers())
+        .get(_uri('/dossier/$userId', queryParameters: query), headers: _headers())
         .timeout(_timeout);
     if (response.statusCode != 200) {
       _throwFor(response);

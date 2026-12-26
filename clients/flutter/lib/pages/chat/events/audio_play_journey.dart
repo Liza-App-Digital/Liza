@@ -26,6 +26,9 @@ class AudioPrepareStats {
   /// Размер вложения по `info.size` события.
   int? fileBytes;
 
+  /// Заполнено true при попадании в in-memory кэш Web (`WebAudioCache`).
+  bool fromMemoryCache = false;
+
   final Stopwatch _clock = Stopwatch()..start();
 
   void startAttempt() {
@@ -176,6 +179,7 @@ class AudioPlayAttempt {
   int? _playCalledMs;
 
   void _applyStats(AudioPrepareStats stats) {
+    if (stats.fromMemoryCache) _fields['cached'] = true;
     if (stats.attempts > 0) _fields['dl_attempts'] = stats.attempts;
     final first = stats.firstByteMs;
     if (first != null) _fields['first_byte_ms'] = first;

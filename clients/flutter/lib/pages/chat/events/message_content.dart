@@ -17,12 +17,13 @@ import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/message_link.dart';
 import 'package:liza/utils/stories/story_model.dart';
-import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/mxc_image.dart';
+import 'package:liza/widgets/user_avatar.dart';
 import '../../../config/app_config.dart';
 import '../../../utils/event_checkbox_extension.dart';
 import '../../../utils/platform_infos.dart';
+import '../../../utils/session_key_request_coordinator.dart';
 import '../../../utils/url_launcher.dart';
 import 'audio_player.dart';
 import 'bot_interactive_content.dart';
@@ -185,11 +186,9 @@ class MessageContent extends StatelessWidget {
             children: [
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: Avatar(
-                  mxContent: sender.avatarUrl,
-                  name: sender.calcDisplayname(),
+                leading: UserAvatar(
+                  user: sender,
                   presenceUserId: sender.stateKey,
-                  client: event.room.client,
                 ),
                 title: Text(sender.calcDisplayname()),
                 subtitle: Text(event.originServerTs.localizedTime(context)),
@@ -711,22 +710,10 @@ void _logEncryptedRenderOnce(Event event) {
   );
 }
 
-// Авто-запрос megolm-ключа для битого события — 1 раз за сессию приложения
-// на пару (room_id, session_id). FluffyChat upstream дёргает event.requestKey()
-// только по тапу пользователя; у нас сообщения копятся десятками, и без
-// фонового запроса они не оживают. После доставки ключа SDK эмиттит апдейт
-// timeline → bubble сам перерисуется в нормальный текст.
-final _requestedSessions = <String>{};
+// Авто-запрос megolm-ключа для битого события через координатор с изоляцией
+// по аккаунту, TTL, backoff при отказе и сбросом на logout (P-10).
 void _autoRequestKeyIfNeeded(Event event) {
-  if (event.content['can_request_session'] != true) return;
-  final sessionId = event.content.tryGet<String>('session_id');
-  if (sessionId == null) return;
-  final key = '${event.room.id}:$sessionId';
-  if (!_requestedSessions.add(key)) return;
-  Logs().d(
-    '[encrypted-placeholder] auto-requestKey session=$sessionId room=${event.room.id}',
-  );
-  event.requestKey();
+  SessionKeyRequestCoordinator.instance.requestIfNeeded(event);
 }
 
 /// to HTML <a> links so that HtmlMessage renders them as MatrixPill widgets.

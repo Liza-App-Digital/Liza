@@ -228,16 +228,24 @@ void main() {
     expect(run.took.inMilliseconds, inInclusiveRange(5000, 5200));
   });
 
-  test('AC-3: активное приложение, E2EE или нет pusher — без задержки', () {
+  test('AC-3: активное приложение или нет pusher — без задержки; E2EE у '
+      'неактивного Mac ждёт системный баннер', () {
     // AC:RL-macos-push-wait-system-banner/3
     for (final run in [
       _Run(_push(), active: true),
-      _Run(_push(), encrypted: true),
       _Run(BackgroundPush.forTest(const [])),
     ]) {
       expect(run.result, isFalse);
       expect(run.took, lessThan(const Duration(milliseconds: 200)));
     }
+    final encWait = _Run(
+      _push(),
+      encrypted: true,
+      apnsAfter: const Duration(milliseconds: 800),
+      eventId: r'$enc_apns',
+    );
+    expect(encWait.result, isTrue);
+    expect(encWait.push.waitSkipReason(r'$enc_apns'), isNull);
   });
 
   test('AC-4: Лизу активировали во время ожидания → баннер отдаёт натив', () {
@@ -306,9 +314,6 @@ void main() {
     'AC-24: причина пропуска ожидания — по каждой ветке; ждали → без причины',
     () {
       // AC:RL-macos-push-wait-system-banner/24
-      final enc = _Run(_push(), encrypted: true, eventId: r'$enc');
-      expect(enc.push.waitSkipReason(r'$enc'), 'encrypted');
-
       final noPusher = BackgroundPush.forTest(const []);
       _Run(noPusher, eventId: r'$np');
       expect(noPusher.waitSkipReason(r'$np'), 'no_pusher');
@@ -320,6 +325,10 @@ void main() {
       final waited = _Run(_push(), eventId: r'$w');
       expect(waited.push.waitSkipReason(r'$w'), isNull);
 
+      // E2EE тоже ждёт системный баннер; не дождались → без skip.
+      final encWaited = _Run(_push(), encrypted: true, eventId: r'$enc');
+      expect(encWaited.push.waitSkipReason(r'$enc'), isNull);
+
       // Нашли системный баннер сразу — уступили, пропуска нет даже у E2EE.
       final yielded = _Run(
         _push()..markNativelyReceived(r'$y'),
@@ -328,6 +337,50 @@ void main() {
       );
       expect(yielded.result, isTrue);
       expect(yielded.push.waitSkipReason(r'$y'), isNull);
+    },
+  );
+
+  test(
+    'P-08: промахи изолированы по аккаунту и после cooldown идёт проба',
+    () async {
+      final push = BackgroundPush.forTest(const [])
+        ..pusherRegisteredByClient[_client] = true
+        ..pusherRegisteredByClient['Second'] = true;
+
+      for (var i = 0; i < BackgroundPush.systemBannerMissLimit; i++) {
+        _Run(push, eventId: '\$m$i');
+      }
+      // Первый аккаунт в miss_limit-cooldown, второй — всё ещё ждёт.
+      final skipped = _Run(push, eventId: r'$m_skip');
+      expect(skipped.result, isFalse);
+      expect(skipped.took, lessThan(const Duration(milliseconds: 200)));
+      expect(push.waitSkipReason(r'$m_skip'), 'miss_limit');
+
+      var secondWaited = false;
+      final future = push.awaitSystemBanner(
+        r'$second_evt',
+        clientName: 'Second',
+        encrypted: true,
+        appActive: () async => false,
+        lookup: (_) async {
+          secondWaited = true;
+          return true;
+        },
+      );
+      expect(await future, isTrue);
+      expect(secondWaited, isTrue);
+
+      // После истечения cooldown (6 мин) первый аккаунт делает контрольную пробу.
+      final probed = await push.awaitSystemBanner(
+        r'$probe_evt',
+        clientName: _client,
+        encrypted: true,
+        now: DateTime.now().add(const Duration(minutes: 6)),
+        appActive: () async => false,
+        lookup: (_) async => true,
+      );
+      expect(probed, isTrue);
+      expect(push.waitSkipReason(r'$probe_evt'), isNull);
     },
   );
 

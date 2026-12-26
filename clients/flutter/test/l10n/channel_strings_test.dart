@@ -288,13 +288,16 @@ Text(
         final menu = _normalize(
           _read('lib/widgets/chat_settings_popup_menu.dart'),
         );
+        final companyMenu = _normalize(
+          _read('lib/widgets/company_actions_menu.dart'),
+        );
         final list = _normalize(_read('lib/pages/chat_list/chat_list.dart'));
         final space = _normalize(_read('lib/pages/chat_list/space_view.dart'));
 
         for (final (name, source) in [
           ('chat_settings_popup_menu.dart', menu),
+          ('company_actions_menu.dart', companyMenu),
           ('chat_list.dart', list),
-          ('space_view.dart', space),
         ]) {
           expect(
             source.contains('leaveActionKindFor(context,'),
@@ -314,6 +317,11 @@ Text(
             reason: '$name: иконка заявки — поддержка, не корзина',
           );
         }
+        expect(
+          space.contains('CompanyActionsPopupMenu('),
+          isTrue,
+          reason: 'space_view.dart: меню компании использует общий CompanyActionsPopupMenu',
+        );
         expect(
           space.contains(_normalize('if (!isOwnCompany)')),
           isFalse,

@@ -21,8 +21,11 @@ import 'package:liza/utils/adaptive_orientation.dart';
 import 'package:liza/utils/apns_push_service.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/custom_http_client.dart';
+import 'package:liza/utils/e2ee_streaming_fallback.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/file_logger.dart';
 import 'package:liza/utils/http_stack.dart';
+import 'package:liza/utils/mirror_manifest.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/notification_background_handler.dart';
@@ -57,13 +60,16 @@ Future<void> _optional(String name, FutureOr<void> Function() init) async {
 }
 
 /// Все `http.Client()` и `http.get` вне Matrix-клиента («Эталон»,
-/// version-gate, статус пушей…) идут тем же стеком, что и sync
-/// ([HttpStackState]): иначе при блокировке Dart-стека датчики молчат до
-/// возврата связи. Вне iOS/macOS — обычный клиент (фабрика вызывается во
-/// внешней зоне, рекурсии нет).
-http.Client _appHttpClient() => HttpStackState.nativeSupported
-    ? CustomHttpClient.appleOrDesktopTransport()
-    : http.Client();
+/// auth-proxy, version-gate, Bot API, статус пушей…) идут тем же стеком, что и
+/// sync ([HttpStackState]), и через контурный роутер белого режима
+/// ([FailoverRoutingHttpClient]). Вне iOS/macOS базовый клиент обычный
+/// (фабрика вызывается во внешней зоне, рекурсии нет).
+http.Client _appHttpClient() {
+  final inner = HttpStackState.nativeSupported
+      ? CustomHttpClient.appleOrDesktopTransport()
+      : http.Client();
+  return FailoverRoutingHttpClient(inner);
+}
 
 void main([List<String> args = const []]) async {
   // Движок отдельного окна mini App (desktop_multi_window): свой лёгкий
@@ -113,6 +119,10 @@ void main([List<String> args = const []]) async {
       // и регистрируем его же как backend для just_audio на Windows/Linux.
       await _optional('MediaKit', MediaKit.ensureInitialized);
       await _optional('JustAudioMediaKit', JustAudioMediaKit.ensureInitialized);
+      if (!kIsWeb) {
+        E2eeStreamingFallback.installNativeDiskSpaceProvider();
+        unawaited(E2eeStreamingFallback.cleanupStaleFiles());
+      }
       debugPrint('[BOOT] FileLogger initialized');
       // Журнал пути уведомлений (только главный изолят — единственный писатель
       // файла). Старт не ждёт чтения файла: записи до готовности держатся в
@@ -189,6 +199,14 @@ void main([List<String> args = const []]) async {
           if (!e.toString().contains('twice')) rethrow;
         }
         debugPrint('[BOOT] Vodozemac done');
+
+        // Белый контур (LABA-3210/3213/3214): загружаем кэш подписанного
+        // mirrors.json и debug-режим до первых сетевых запросов клиентов;
+        // обновление с version-gate / bootstrap S3 — фоном.
+        await _optional('mirrors load', MirrorManifestStore.instance.load);
+        await _optional('contour mode', FailoverState.loadModeOverride);
+        FailoverState.bootstrapWebOrigin();
+        unawaited(MirrorManifestStore.instance.refresh());
 
         // Временная диагностика «🔒 encrypted»: verbose-логи SDK,
         // чтобы видеть причины fail decrypt (no inbound session, ratchet, и т. п.).
@@ -269,7 +287,9 @@ void main([List<String> args = const []]) async {
         debugPrint('[BOOT] Starting GUI...');
         AppExitTracker.instance?.stage('gui');
         await startGui(clients, store);
-        await _startupGate.guiShown();
+        await _startupGate.guiShown(
+          hasInitError: ClientManager.initializationError != null,
+        );
         debugPrint('[BOOT] GUI started');
       });
       final bootZone = Zone.current;
@@ -318,6 +338,11 @@ final _startupGate = StartupGate(
     final late = AppExitTracker.instance == null;
     await beginAppExitTracking();
     AppExitTracker.instance?.stage('running', timed: !late);
+  },
+  markRecovered: () => AppExitTracker.instance?.startupRecovered(),
+  markInitError: () async {
+    await beginAppExitTracking();
+    AppExitTracker.instance?.stage('init_error', timed: false);
   },
   showFailure: _showStartupFailure,
   showSlow: () => runApp(const StartupFailureApp.waiting()),

@@ -13,6 +13,7 @@ import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/pages/chat_list/knock_request_badge.dart';
 import 'package:liza/pages/chat_list/unread_bubble.dart';
 import 'package:liza/utils/unread_dot.dart';
+import 'package:liza/utils/bot_callback.dart';
 import 'package:liza/utils/bot_miniapp_registry.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/widgets/mini_app_open_pill.dart';
@@ -53,13 +54,14 @@ Event? previewEventFrom(List<Event> events) {
   for (final event in events) {
     if (event.redacted) continue;
     if (event.type == EventTypes.Redaction ||
-        event.type == EventTypes.Reaction ||
-        event.relationshipType == RelationshipTypes.edit) {
+        event.type == EventTypes.Reaction) {
       continue;
     }
     if (event.isHiddenChannelStateEvent) continue;
     if (event.isRedactedChannelPost) continue;
     if (event.isRedactedBotDraft) continue;
+    if (event.isBotCallbackEvent) continue;
+    if (event.isXlCredentialsEvent) continue;
     // Пост Liza News для других платформ: его текст не должен утечь в превью.
     if (event.isHiddenByNewsAudience) continue;
     return event;
@@ -255,6 +257,7 @@ class ChatListItem extends StatelessWidget {
                                 AppConfig.borderRadius / 4,
                               ),
                               mxContent: space.avatar,
+                              client: space.client,
                               size: Avatar.defaultSize * 0.75,
                               name: space.getLocalizedDisplayname(),
                             ),
@@ -282,6 +285,7 @@ class ChatListItem extends StatelessWidget {
                                   )
                                 : null,
                             mxContent: room.avatar,
+                            client: room.client,
                             size: space != null && !room.isChannel
                                 ? Avatar.defaultSize * 0.75
                                 : Avatar.defaultSize,

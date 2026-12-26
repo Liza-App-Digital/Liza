@@ -155,6 +155,14 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
                 defaults?.set(args?["accessToken"], forKey: "accessToken")
             }
             result(true)
+        case "saveMirrorRouting":
+            let args = call.arguments as? [String: Any]
+            let defaults = UserDefaults(suiteName: lizaAppGroup())
+            defaults?.set((args?["active"] as? Bool) ?? false, forKey: "liza.mirror.active")
+            if let map = args?["mirrorMap"] as? [String: String] {
+                defaults?.set(map, forKey: "liza.mirror.map")
+            }
+            result(true)
         case "removeCredentials":
             // Выход из аккаунта: токен вышедшего не должен оставаться в App Group.
             let args = call.arguments as? [String: Any]

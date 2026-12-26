@@ -24,6 +24,7 @@ import 'package:liza/utils/stories/stories_seen_store.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
 import 'package:liza/widgets/compact_profile_header.dart';
+import 'package:liza/widgets/company_actions_menu.dart';
 import 'package:liza/widgets/layouts/max_width_body.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/url_launcher.dart';
@@ -145,7 +146,7 @@ class ChatDetailsView extends StatelessWidget {
       subtitle: TextButton.icon(
         // Число подписчиков видно всем, поимённый список — по правам.
         onPressed: canSeeMembers && !direct
-            ? () => context.push('/rooms/${controller.roomId}/details/members')
+            ? () => context.push(membersRouteForRoom(room))
             : null,
         icon: const Icon(Icons.group_outlined, size: 16),
         style: TextButton.styleFrom(
@@ -215,7 +216,9 @@ class ChatDetailsView extends StatelessWidget {
           rawMembersCount,
         );
         final canRequestMoreMembers = members.length < actualMembersCount;
-        final canSeeMembers = room.canSeeSpaceMembers;
+        final canSeeMembers = room.isSpace
+            ? canManageCompanyMembers(room)
+            : room.canSeeSpaceMembers;
         final iconColor = theme.textTheme.bodyLarge!.color;
         final powerLevelsContent = room
             .getState(EventTypes.RoomPowerLevels)
@@ -238,6 +241,18 @@ class ChatDetailsView extends StatelessWidget {
             !isAiDm && room.canChangeStateEvent(EventTypes.RoomTopic);
         final canEditChannelSettings =
             !room.isChannel || room.ownPowerLevel.level >= adminPowerLevel;
+        final canShowAccessSettings = room.isSpace
+            ? canEditCompanyAccess(room)
+            : canEditChannelSettings;
+        final canShowPermissionsSettings = room.isSpace
+            ? canEditCompanyPermissions(room)
+            : canEditChannelSettings;
+        final hasSettingsSection =
+            canShowAccessSettings ||
+            canShowPermissionsSettings ||
+            (canEditChannelSettings && canManageStoreBlocks) ||
+            (room.isChannel && room.hasComments) ||
+            (room.isChannel && room.ownPowerLevel.level >= adminPowerLevel);
         return Scaffold(
           appBar: AppBar(
             leading:
@@ -286,13 +301,27 @@ class ChatDetailsView extends StatelessWidget {
                     showQrCodeViewer(context, targetId, inviteLink: url);
                   },
                 ),
-              ChatSettingsPopupMenu(
-                room,
-                false,
-                onEditDescription: canEditTopic
-                    ? controller.setTopicAction
-                    : null,
-              ),
+              if (room.isSpace)
+                CompanyActionsPopupMenu(
+                  buttonKey: const ValueKey('company_details_menu'),
+                  space: room,
+                  hideDetails: detailsOnly,
+                  hideSettings: !detailsOnly,
+                  onAction: (action) => executeCompanyMenuAction(
+                    context,
+                    room,
+                    action,
+                    onEditDescription: controller.setTopicAction,
+                  ),
+                )
+              else
+                ChatSettingsPopupMenu(
+                  room,
+                  false,
+                  onEditDescription: canEditTopic
+                      ? controller.setTopicAction
+                      : null,
+                ),
             ],
             title: Text(
               room.isChannel
@@ -412,9 +441,11 @@ class ChatDetailsView extends StatelessWidget {
                             room: room,
                             loader: capsulesLoader,
                           ),
-                        if (!room.isDirectChat && !detailsOnly) ...[
+                        if (!room.isDirectChat &&
+                            !detailsOnly &&
+                            hasSettingsSection) ...[
                           Divider(color: theme.dividerColor),
-                          if (canEditChannelSettings) ...[
+                          if (canShowAccessSettings)
                             ListTile(
                               leading: CircleAvatar(
                                 backgroundColor:
@@ -445,6 +476,7 @@ class ChatDetailsView extends StatelessWidget {
                                 Icons.chevron_right_outlined,
                               ),
                             ),
+                          if (canShowPermissionsSettings)
                             ListTile(
                               title: Text(
                                 room.isChannel
@@ -469,7 +501,6 @@ class ChatDetailsView extends StatelessWidget {
                                 '/rooms/${room.id}/details/permissions',
                               ),
                             ),
-                          ],
                           if (canEditChannelSettings && canManageStoreBlocks)
                             ListTile(
                               leading: CircleAvatar(
@@ -578,13 +609,11 @@ class ChatDetailsView extends StatelessWidget {
                               trailing: IconButton(
                                 tooltip: L10n.of(context).searchByNameOrId,
                                 icon: const Icon(Icons.search_outlined),
-                                onPressed: () => context.push(
-                                  '/rooms/${room.id}/details/members',
-                                ),
+                                onPressed: () =>
+                                    context.push(membersRouteForRoom(room)),
                               ),
-                              onTap: () => context.push(
-                                '/rooms/${room.id}/details/members',
-                              ),
+                              onTap: () =>
+                                  context.push(membersRouteForRoom(room)),
                             ),
                           if (!room.isDirectChat &&
                               room.canInvite &&
@@ -662,9 +691,7 @@ class ChatDetailsView extends StatelessWidget {
                           color: Colors.grey,
                         ),
                       ),
-                      onTap: () => context.push(
-                        '/rooms/${controller.roomId!}/details/members',
-                      ),
+                      onTap: () => context.push(membersRouteForRoom(room)),
                       trailing: const Icon(Icons.chevron_right_outlined),
                     ),
             ),

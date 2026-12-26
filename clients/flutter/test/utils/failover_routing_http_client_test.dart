@@ -178,8 +178,8 @@ void main() {
     expect(FailoverState.onAlias(_primary), isFalse);
   });
 
-  test('AC:RL-host-failover-connect-only/8 — без записи в таблице, выключено, '
-      'медиа-GET: поведение прежнее', () async {
+  test('AC:RL-host-failover-connect-only/8 — без записи в таблице и выключено: '
+      'поведение прежнее; медиа-GET переводится на зеркало', () async {
     Future<http.StreamedResponse> fail(
       http.BaseRequest r,
       Stream<List<int>> b,
@@ -201,17 +201,22 @@ void main() {
     );
     expect(off.hosts, [_primary]);
 
-    final media = _Fake(fail);
-    await expectLater(
-      FailoverRoutingHttpClient(media, enabled: true).send(
-        http.Request(
-          'GET',
-          Uri.https(_primary, '/_matrix/client/v1/media/download/x/y'),
-        ),
-      ),
-      throwsA(isA<SocketException>()),
-    );
-    expect(media.hosts, [_primary]);
+    final media = _Fake((request, body) async {
+      if (request.url.host == _primary) {
+        throw const SocketException('Connection timed out');
+      }
+      await body.drain<void>();
+      return _ok('img-bytes');
+    });
+    final mediaResp = await FailoverRoutingHttpClient(media, enabled: true)
+        .send(
+          http.Request(
+            'GET',
+            Uri.https(_primary, '/_matrix/client/v1/media/download/x/y'),
+          ),
+        );
+    expect(mediaResp.statusCode, 200);
+    expect(media.hosts, [_primary, _alias]);
   });
 
   for (final stack in HttpStack.values) {
@@ -221,10 +226,20 @@ void main() {
         'запасной, путь и порт прежние', () async {
       HttpStackState.notifier.value = stack;
       addTearDown(HttpStackState.resetForTest);
+      // Метка из 64 ASCII-символов превышает предел DNS (63). Резолвер
+      // отклоняет её локально, даже если роутер подменяет адреса *.invalid.
+      final primaryHost = '${'x' * 64}.invalid';
+      await expectLater(
+        InternetAddress.lookup(primaryHost),
+        throwsA(isA<SocketException>()),
+      );
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
       final received = <int>[];
+      final methods = <String>[];
       String? path;
       server.listen((request) async {
+        methods.add(request.method);
         path = request.uri.path;
         await request.forEach(received.addAll);
         request.response
@@ -232,24 +247,21 @@ void main() {
           ..write('{}');
         await request.response.close();
       });
-      EndpointSource.override = {'liza-failover.invalid': '127.0.0.1'};
+      EndpointSource.override = {primaryHost: '127.0.0.1'};
       final client = CustomHttpClient.createHTTPClient();
+      addTearDown(client.close);
       final payload = List<int>.generate(1024 * 1024, (i) => i % 251);
       final response = await client.post(
-        Uri.http(
-          'liza-failover.invalid:${server.port}',
-          '/_matrix/media/v3/upload',
-        ),
+        Uri.http('$primaryHost:${server.port}', '/_matrix/media/v3/upload'),
         headers: {'Content-Type': 'audio/ogg'},
         body: payload,
       );
       expect(response.statusCode, 200);
+      expect(methods, ['POST']);
       expect(path, '/_matrix/media/v3/upload');
       expect(received.length, payload.length);
       expect(received, payload);
-      expect(FailoverState.onAlias('liza-failover.invalid'), isTrue);
-      client.close();
-      await server.close(force: true);
+      expect(FailoverState.onAlias(primaryHost), isTrue);
     });
   }
 

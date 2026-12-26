@@ -10,6 +10,8 @@ import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/channel_handle.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_membership.dart';
+import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/net_error_class.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
@@ -251,7 +253,19 @@ class ChatAccessSettingsController extends State<ChatAccessSettings> {
           visibility: Visibility.private,
         );
       }
+      Journey.record('company_action', 'ok', {
+        'action': 'set_channel_public',
+      });
     } catch (e, s) {
+      final isDenied =
+          e is MatrixException &&
+          (e.response?.statusCode == 403 || e.errcode == 'M_FORBIDDEN');
+      Journey.record('company_action', isDenied ? 'denied' : 'failed', {
+        'action': 'set_channel_public',
+        if (e is MatrixException)
+          if (e.response?.statusCode case final int code) 'http_status': code,
+        'err_class': netErrorClass(e),
+      });
       Logs().w('Не удалось сменить тип канала', e, s);
       if (mounted) {
         showAppToast(

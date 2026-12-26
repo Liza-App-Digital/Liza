@@ -11,6 +11,7 @@ from twisted.web.resource import Resource
 from synapse.api.constants import Membership
 from synapse.api.errors import AuthError
 from synapse.appservice import ApplicationService
+from synapse.handlers import liza_history_access
 from synapse.handlers.liza_history_access import (
     ASSISTANT_SERVER_NAME,
     ASSISTANT_USER_ID,
@@ -18,7 +19,11 @@ from synapse.handlers.liza_history_access import (
     is_federation_pdu_allowed_for_history_room,
 )
 from synapse.handlers.liza_history_import import LizaHistoryImport
-from synapse.handlers.liza_history_import_content import IMPORT_FIELD, IMPORT_SERVICE
+from synapse.handlers.liza_history_import_content import (
+    IMPORT_FIELD,
+    IMPORT_SERVICE,
+    VOICE_FIELD,
+)
 from synapse.rest import ClientRestResource, admin
 from synapse.rest.client import login, media, room, sync
 from synapse.server import HomeServer
@@ -30,8 +35,8 @@ from synapse.visibility import (
 )
 
 from tests.test_utils import SMALL_PNG
+from tests.test_utils.event_injection import inject_event, inject_member_event
 from tests.unittest import HomeserverTestCase, override_config
-from tests.utils import inject_member_event
 
 
 class LizaHistoryAccessTestCase(HomeserverTestCase):
@@ -207,6 +212,12 @@ class LizaHistoryAccessTestCase(HomeserverTestCase):
         )
 
         # Приглашение @liza:bots.liza.ru проходит проверку защищённой комнаты.
+        # При приглашении Synapse запрашивает профиль бота на удалённом сервере.
+        self.patch(
+            self.hs.get_federation_client(),
+            "make_query",
+            AsyncMock(return_value={"displayname": "Лиза"}),
+        )
         send_invite = AsyncMock(side_effect=lambda target_host, event: event)
         self.patch(self.hs.get_federation_handler(), "send_invite", send_invite)
         self.helper.invite(
@@ -589,3 +600,76 @@ class LizaHistoryAccessTestCase(HomeserverTestCase):
             shorthand=False,
         )
         self.assertEqual(response.code, 404, response.result)
+
+    def test_legacy_imported_audio_becomes_voice_for_client_without_mutating_cache(
+        self,
+    ) -> None:
+        # AC:RL-private-history-import/70
+        self._protect_room()
+        operation_id = self._create_job()
+        # Событие уже в истории. Обычный клиент не вправе задавать IMPORT_FIELD.
+        imported_audio_id = self.get_success(
+            inject_event(
+                self.hs,
+                room_id=self.room_id,
+                sender=self.alice,
+                type="m.room.message",
+                content={
+                    "msgtype": "m.audio",
+                    "body": "voice.ogg",
+                    "url": "mxc://test/imported-voice",
+                    "info": {"mimetype": "audio/ogg", "duration": 15000},
+                    IMPORT_FIELD: {
+                        "kind": "event",
+                        "mode": "timeline",
+                        "operation_id": operation_id,
+                        "ordinal": 0,
+                    },
+                },
+            )
+        ).event_id
+        self._register_imported_event(imported_audio_id, operation_id)
+        regular_audio_id = self.helper.send_event(
+            self.room_id,
+            "m.room.message",
+            {
+                "msgtype": "m.audio",
+                "body": "song.mp3",
+                "url": "mxc://test/regular-song",
+                "info": {"mimetype": "audio/mpeg", "duration": 180000},
+            },
+            tok=self.alice_token,
+        )["event_id"]
+
+        self.patch(
+            liza_history_access,
+            "LEGACY_IMPORTED_VOICE_ROOMS",
+            frozenset({self.room_id}),
+        )
+        cached_imported = self.get_success(self.store.get_event(imported_audio_id))
+        cached_regular = self.get_success(self.store.get_event(regular_audio_id))
+        self.assertNotIn(VOICE_FIELD, cached_imported.content)
+
+        delivered = self.get_success(
+            filter_and_transform_events_for_client(
+                self.hs.get_storage_controllers(),
+                self.alice,
+                [cached_imported, cached_regular],
+            )
+        )
+        by_id = {event.event_id: event for event in delivered}
+        self.assertIn(imported_audio_id, by_id)
+        self.assertEqual(by_id[imported_audio_id].content.get(VOICE_FIELD), {})
+        # Кэш исходного события не мутируется, а обычное аудио не становится голосовым.
+        self.assertNotIn(VOICE_FIELD, cached_imported.content)
+        self.assertNotIn(VOICE_FIELD, by_id[regular_audio_id].content)
+
+        # Клиентский HTTP-ответ сохраняет исходный event_id и отдаёт маркер голосового.
+        channel = self.make_request(
+            "GET",
+            f"/rooms/{self.room_id}/event/{imported_audio_id}",
+            access_token=self.alice_token,
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertEqual(channel.json_body["event_id"], imported_audio_id)
+        self.assertEqual(channel.json_body["content"].get(VOICE_FIELD), {})

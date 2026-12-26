@@ -30,17 +30,21 @@ class SettingsAboutView extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              ListTile(
-                leading: const Icon(Icons.info_outline_rounded),
-                title: Text(
-                  controller.version.isEmpty
-                      ? l10n.about
-                      : controller.buildNumber.isEmpty
-                      ? l10n.versionWithNumber(controller.version)
-                      : l10n.versionWithBuildNumber(
-                          controller.version,
-                          controller.buildNumber,
-                        ),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: controller.onVersionTap,
+                child: ListTile(
+                  leading: const Icon(Icons.info_outline_rounded),
+                  title: Text(
+                    controller.version.isEmpty
+                        ? l10n.about
+                        : controller.buildNumber.isEmpty
+                        ? l10n.versionWithNumber(controller.version)
+                        : l10n.versionWithBuildNumber(
+                            controller.version,
+                            controller.buildNumber,
+                          ),
+                  ),
                 ),
               ),
               Divider(color: theme.dividerColor),

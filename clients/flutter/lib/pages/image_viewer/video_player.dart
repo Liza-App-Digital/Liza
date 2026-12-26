@@ -17,6 +17,7 @@ import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/bandwidth_estimator.dart';
 import 'package:liza/utils/e2ee_media_proxy.dart';
+import 'package:liza/utils/e2ee_streaming_fallback.dart';
 import 'package:liza/utils/file_description.dart';
 import 'package:liza/utils/foreground_witness.dart';
 import 'package:liza/utils/idle_timeout_stream.dart';
@@ -24,7 +25,10 @@ import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/mp4_faststart.dart';
 import 'package:liza/utils/monitoring.dart';
+import 'package:liza/utils/playback_correlation.dart';
+import 'package:liza/utils/stream_cache_proxy.dart';
 import 'package:liza/utils/video_prefetch_cache.dart';
+import 'package:liza/utils/video_startup_budget.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/mpv_property.dart';
 import 'package:liza/utils/pending_send_echo.dart';
@@ -232,6 +236,14 @@ class _VideoAttempt {
   Future<void>? cleanup;
   http.Client? downloadClient;
   String? proxySessionId;
+  String? streamCacheSessionId;
+  E2eeFallbackCancelToken? e2eeFallbackCancel;
+  E2eeFallbackFile? e2eeFallbackFile;
+  File? tempLocalFile;
+  int sourceGeneration = 1;
+  bool decoderSnapshotTaken = false;
+  bool renderProbePending = false;
+  bool renderVerified = false;
 
   /// Держим ссылку: сессию прокси удаляют при retire, а контекст нужен и после.
   VideoFlightRecorder? proxyFlight;
@@ -530,7 +542,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   // Ждём кадр только ПОСЛЕ `await open` — события прошлого открытия до этого
   // игнорируются (см. [_openWatchingFirstFrame]).
   bool _frameShown = false;
-  final _flight = VideoFlightRecorder();
+  VideoFlightRecorder _flight = VideoFlightRecorder();
   bool _awaitingFirstFrame = false;
   bool _firstFrameDeadlinePassed = false;
   bool _pausedByViewer = false;
@@ -539,7 +551,16 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   // (тап play / автостарт сторис / повтор), а не на `_VideoAttempt` — свап и
   // повтор создают новые попытки внутри той же сессии. Только наблюдает.
   MediaQoeViewSession? _qoe;
-  Timer? _firstFrameDeadlineTimer;
+
+  // Единый монотонный бюджет старта 4/9/20/35/6 с на всю пользовательскую
+  // попытку (P0-2 / AC-01, AC-15, AC-21, AC-35). Не сбрасывается при fallback.
+  VideoStartupBudget? _startupBudget;
+  Timer? _startupBudgetTimer;
+
+  // Авто-fallback для E2EE (не более 1 раза на попытку, AC-05/AC-20).
+  bool _e2eeFallbackAttempted = false;
+  // Последний выбранный вариант качества для QoE.
+  String _selectedVariant = 'original';
 
   // --- Телеметрия видео-проблем (комната «Liza · Видео») ---
   // Сессионные защёлки: один сигнал на жизнь плеера, чтобы не спамить чат.
@@ -550,12 +571,6 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   int get rebufferEpisodes => _rebufferAggregator.pendingCount;
   @visibleForTesting
   bool get rebufferReported => _rebufferAggregator._reported;
-
-  // `Failed to open` (терминальный провал открытия, напр. HTTP 500 от MMR на пустом
-  // источнике 556МБ) фатален ТОЛЬКО со 2-го раза: mpv `reconnect_on_network_error`
-  // может переоткрыть транзиентную ошибку сам — рубить по первой = рецидив «резали
-  // живой стрим» (mediaContent §5).
-  int _failedToOpenCount = 0;
 
   // Сохраняем ScaffoldMessenger через didChangeDependencies, чтобы в dispose()
   // вызвать clearSnackBars() — context в dispose уже нельзя использовать для
@@ -571,10 +586,18 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   /// так…», и на экране висели два сообщения с двумя одинаковыми кнопками
   /// «Повторить» (регресс с 1dbabb74). Чистим очередь на входе, чтобы чужая
   /// плашка (например, от соседней страницы карусели) не дожила поверх оверлея.
-  void _enterErrorState([String? details]) {
-    if (!_current(_attempt)) return;
+  void _enterErrorState([String? details, bool force = false]) {
+    if (force) {
+      if (!mounted || _disposed) return;
+    } else if (!_current(_attempt)) {
+      return;
+    }
+    _flight.event(FlightEvent.failed);
+    _syncQoeBeforeFinish(_attempt);
     _qoe?.finishError(errorKind: _lastFailureReason);
     _lastErrorDetails = details ?? _lastErrorDetails;
+    _startupBudgetTimer?.cancel();
+    _startupBudgetTimer = null;
     _retire(_attempt);
     _scaffoldMessenger?.clearSnackBars();
     setState(() {
@@ -584,6 +607,92 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     });
   }
 
+  /// Переносит транспортные/прокси/flight-метрики в QoE перед финалом.
+  void _syncQoeBeforeFinish(_VideoAttempt a) {
+    final qoe = _qoe;
+    if (qoe == null || qoe.finished) return;
+    final sid = a.proxySessionId;
+    if (sid != null) {
+      final snap = (widget.snapshotReader ?? E2eeMediaProxy.instance.snapshot)(
+        sid,
+      );
+      if (snap != null) {
+        qoe.setTransportMetrics(
+          httpReqs: snap.httpReqs,
+          http206: snap.http206,
+          httpStatusLast: snap.lastStatus,
+          httpBytesRx: snap.receivedBytes,
+          upstreamTtfbP50Ms: snap.ttfbP50Ms,
+          upstreamTtfbMaxMs: snap.ttfbMaxMs,
+          decryptMs: snap.decryptMs,
+          proxyPhaseEnd: snap.phase.name,
+          proxyErr: snap.failureReason,
+        );
+      }
+    }
+    final cacheSid = a.streamCacheSessionId;
+    if (cacheSid != null) {
+      final m = StreamCacheProxy.instance.metrics(cacheSid);
+      if (m != null) {
+        qoe.setTransportMetrics(
+          httpReqs: m.httpReqs,
+          http206: m.http206,
+          httpStatusLast: m.lastStatus,
+          httpBytesRx: m.upstreamBytes,
+          upstreamTtfbP50Ms: m.ttfbP50Ms,
+          upstreamTtfbMaxMs: m.ttfbMaxMs,
+          reDownloadRatioPct: m.reDownloadRatioPct,
+        );
+      }
+    }
+    qoe.attachFlight(_flight.toBeaconContext(upstreamFrom: _lastProxyFlight));
+  }
+
+  /// Одноразовое чтение диагностических свойств декодера libmpv при дедлайне
+  /// или сбое (P1.3 — никогда не вызывается на горячем пути старта).
+  /// Уважает single-flight (`a.propertiesPending`), чтобы не множить native-батчи.
+  Future<void> _captureDecoderDiagnostics(_VideoAttempt a) async {
+    if (!_current(a) ||
+        a.decoderSnapshotTaken ||
+        a.propertiesPending ||
+        kIsWeb) {
+      return;
+    }
+    a.decoderSnapshotTaken = true;
+    a.propertiesPending = true;
+    try {
+      final values = await Future.wait([
+        _readProperty(a, 'video-codec'),
+        _readProperty(a, 'audio-codec'),
+        _readProperty(a, 'video-params/pixelformat'),
+        _readProperty(a, 'hwdec-current'),
+        _readProperty(a, 'vo-configured'),
+        _readProperty(a, 'frame-drop-count'),
+        _readProperty(a, 'decoder-frame-drop-count'),
+        _readProperty(a, 'estimated-frame-number'),
+      ]).timeout(const Duration(seconds: 2));
+      if (!_current(a)) return;
+      final drop = int.tryParse(values[5] ?? '');
+      final decDrop = int.tryParse(values[6] ?? '');
+      final estFrames = int.tryParse(values[7] ?? '');
+      final voConfigured = values[4] == 'yes';
+      if (estFrames != null && estFrames > 0 && !voConfigured) {
+        _qoe?.markFirstDecoded();
+      }
+      _qoe?.setDecoderMetrics(
+        videoCodec: values[0],
+        audioCodec: values[1],
+        pixFmt: values[2],
+        hwdec: values[3],
+        droppedFrames: drop,
+        decoderDroppedFrames: decDrop,
+      );
+    } catch (_) {
+    } finally {
+      a.propertiesPending = false;
+    }
+  }
+
   /// Инвалидизация синхронна; Future — барьер для следующей попытки.
   Future<void> _retire(_VideoAttempt a) {
     if (a.cleanup != null) return a.cleanup!;
@@ -591,35 +700,55 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     a.monitor?.cancel();
     a.recoveryProbe?.cancel();
     a.downloadClient?.close();
+    a.e2eeFallbackCancel?.cancel();
+    final fallbackFile = a.e2eeFallbackFile;
+    a.e2eeFallbackFile = null;
+    final tempLocal = a.tempLocalFile;
+    a.tempLocalFile = null;
     final sid = a.proxySessionId;
     final proxyCleanup = sid == null
         ? Future<void>.value()
         : E2eeMediaProxy.instance.cancelSession(sid);
+    final cacheSid = a.streamCacheSessionId;
+    final cacheCleanup = cacheSid == null
+        ? Future<void>.value()
+        : StreamCacheProxy.instance.cancelSession(cacheSid);
     if (identical(a, _attempt)) {
-      _firstFrameDeadlineTimer?.cancel();
       _awaitingFirstFrame = false;
     }
     final cancellations = a.subscriptions.map((s) => s.cancel()).toList();
     a.cleanup = () async {
-      // stop вызывается сразу, а повтор после late open закрывает его эффект.
+      // P1-8 / AC-20: ограничиваем ожидание native stop/open/play, чтобы
+      // зависший libmpv не блокировал очистку временного файла и завершение попытки.
       try {
-        await a.player.stop();
+        await a.player.stop().timeout(const Duration(seconds: 2));
       } catch (_) {}
       try {
-        await a.opening;
+        await a.opening?.timeout(const Duration(seconds: 2));
       } catch (_) {}
       try {
-        await a.playingCommand;
+        await a.playingCommand?.timeout(const Duration(seconds: 2));
       } catch (_) {}
       try {
-        await a.player.stop();
+        await a.player.stop().timeout(const Duration(seconds: 2));
       } catch (_) {}
       await Future.wait(cancellations);
       try {
         await proxyCleanup;
       } catch (_) {}
       try {
-        await a.player.dispose();
+        await cacheCleanup;
+      } catch (_) {}
+      try {
+        await fallbackFile?.dispose();
+      } catch (_) {}
+      try {
+        if (tempLocal != null && await tempLocal.exists()) {
+          await tempLocal.delete();
+        }
+      } catch (_) {}
+      try {
+        await a.player.dispose().timeout(const Duration(seconds: 2));
       } catch (_) {}
       if (a.blobUrl != null) html.Url.revokeObjectUrl(a.blobUrl!);
     }();
@@ -640,10 +769,23 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         if (_current(a)) _onPlayerError(e);
       }),
       a.player.stream.width.listen((_) {
-        if (_current(a)) _evaluateFirstFrameGate();
+        if (_current(a)) {
+          _evaluateFirstFrameGate();
+          if (a.opened && !a.renderVerified) {
+            unawaited(_verifyRenderSignal(a));
+          }
+        }
       }),
-      a.player.stream.position.listen((_) {
-        if (_current(a)) _evaluateFirstFrameGate();
+      a.player.stream.position.listen((pos) {
+        if (_current(a)) {
+          if (pos > Duration.zero) {
+            _startupBudget?.reportProgress(units: pos.inMilliseconds);
+          }
+          _evaluateFirstFrameGate();
+          if (a.opened && !a.renderVerified && pos > Duration.zero) {
+            unawaited(_verifyRenderSignal(a));
+          }
+        }
       }),
       a.player.stream.playing.listen((playing) {
         if (!_current(a) || !a.opened || a.requestingPlay) return;
@@ -710,6 +852,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   @override
   void initState() {
     super.initState();
+    // P2 / AC-12: фиксируем открытие поверхности независимо от запуска QoE-сессии.
+    MediaQoe.recordSurfaceOpen(widget.storyMode ? 'story' : 'viewer');
     _foreground = ForegroundWitness.attach();
     _wasSuspended = _foreground!.suspended;
     _attempt = _createAttempt();
@@ -904,6 +1048,9 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           speedKBs: ((speed ?? 0) / 1024).round(),
           proxyKb: ((_proxyReceived(a)) ~/ 1024),
         );
+        if ((speed ?? 0) > 0 || (cache ?? 0) > 0) {
+          _startupBudget?.reportProgress();
+        }
         _qoe
           ?..stallChanged(paused)
           ..addNetSample(speed?.round())
@@ -925,6 +1072,9 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       final snapshot = sid == null
           ? null
           : (widget.snapshotReader ?? E2eeMediaProxy.instance.snapshot)(sid);
+      if (snapshot != null && snapshot.receivedBytes > 0) {
+        _startupBudget?.reportProgress(units: snapshot.receivedBytes);
+      }
       final recovering =
           snapshot != null &&
           snapshot.phase != E2eeProxyPhase.completed &&
@@ -1148,17 +1298,134 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     try {
       final info = widget.event.content.tryGetMap<String, Object?>('info');
       final size = info?['size'];
+      final isMmr = isMmrBackedHost(_mediaOriginHost);
+      final encrypted = widget.event.isAttachmentEncrypted;
       _qoe = MediaQoeViewSession(
         surface: widget.storyMode ? 'story' : 'viewer',
         mime: info?['mimetype'] as String?,
         sizeBytes: size is int ? size : null,
-        e2ee: widget.event.isAttachmentEncrypted,
+        e2ee: encrypted,
         host: _mediaOriginHost,
+        homeserverHost: _videoHost,
+        isMmrHost: isMmr,
+        seekableMode: (!encrypted && !isMmr) ? 'sequential' : 'native_range',
         roomId: widget.event.roomId,
         eventId: widget.event.eventId,
       );
       if (_foreground?.suspended ?? false) _qoe!.backgroundChanged(true);
     } catch (_) {}
+    _startStartupBudgetTicker();
+  }
+
+  /// Единый монотонный автомат бюджета старта 4/9/20/35/6 с (P0-2 / AC-01, AC-15, AC-21, AC-35).
+  /// Создаётся один раз на пользовательскую попытку (до `open`/`registerSession`/`seek`)
+  /// и не сбрасывается при смене источника `source_generation++`.
+  void _startStartupBudgetTicker() {
+    _startupBudgetTimer?.cancel();
+    final budget = VideoStartupBudget();
+    _startupBudget = budget;
+    _startupBudgetTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_disposed || !mounted || !identical(_startupBudget, budget)) {
+        timer.cancel();
+        return;
+      }
+      if (budget.started || budget.terminated || _showErrorFallback) {
+        timer.cancel();
+        return;
+      }
+      // Считаем только активное foreground-время без ручной паузы и скрытия.
+      // Не завязываемся на `_attempt.active`, чтобы бюджет НЕ замирал во время
+      // асинхронного перехода `source_generation 1 → 2` (`_freshAfter`).
+      final foregroundUserActive =
+          _started &&
+          !(_foreground?.suspended ?? false) &&
+          !_pausedByViewer &&
+          !_attempt.manuallyPaused;
+      if (!foregroundUserActive) return;
+
+      // Если UI-постер уже снят и нет явного признака чёрного экрана, не свапаем.
+      final proxySnap = _attempt.proxySessionId == null
+          ? null
+          : (widget.snapshotReader ?? E2eeMediaProxy.instance.snapshot)(
+              _attempt.proxySessionId!,
+            );
+      final liveProxy =
+          proxySnap != null &&
+          proxySnap.phase == E2eeProxyPhase.streaming &&
+          proxySnap.receivedBytes > 0;
+      final liveProgress =
+          liveProxy ||
+          (budget.lastProgressAt > Duration.zero &&
+              budget.activeElapsed - budget.lastProgressAt <
+                  VideoStartupBudget.fallbackThreshold);
+      final canFallback =
+          !kIsWeb &&
+          !_useLocalFile &&
+          !_swappingToLocal &&
+          !_frameShown &&
+          !liveProgress &&
+          (widget.event.isAttachmentEncrypted
+              ? !_e2eeFallbackAttempted
+              : true);
+      final action = budget.tick(
+        const Duration(seconds: 1),
+        canFallback: canFallback,
+        // P0-2: `_frameShown` (UI снятия постера по width) НЕ считается живым
+        // прогрессом для бюджета старта — только реальный поток байт/буфера!
+        liveProgressActive: liveProgress,
+      );
+      if (action == StartupBudgetAction.none) return;
+
+      final state = _attempt.player.state;
+      final audioOnly =
+          state.position > Duration.zero &&
+          ((state.width ?? 0) <= 0 || !_attempt.renderVerified);
+
+      switch (action) {
+        case StartupBudgetAction.none:
+          break;
+        case StartupBudgetAction.diagnosticSnapshot:
+          unawaited(_captureDecoderDiagnostics(_attempt));
+        case StartupBudgetAction.triggerFallback:
+          if (widget.event.isAttachmentEncrypted && !kIsWeb) {
+            unawaited(_swapE2eeToFallback(trigger: 'startup-budget-9s'));
+          } else if (!kIsWeb) {
+            unawaited(
+              _handlePlaybackError(
+                'Video startup budget 9s',
+                StackTrace.current,
+                reason: 'startup-budget-9s',
+              ),
+            );
+          }
+        case StartupBudgetAction.slaTimeoutContinueFallback:
+          _firstFrameDeadlinePassed = true;
+          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
+          unawaited(_captureDecoderDiagnostics(_attempt));
+          _evaluateFirstFrameGate();
+        case StartupBudgetAction.slaTimeoutStop:
+          timer.cancel();
+          _firstFrameDeadlinePassed = true;
+          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
+          unawaited(_captureDecoderDiagnostics(_attempt));
+          _evaluateFirstFrameGate();
+          _reportVideoFailure('startup-timeout-20s');
+          _enterErrorState('Video startup timed out (20s)', true);
+        case StartupBudgetAction.fallbackStallStop:
+        case StartupBudgetAction.hardCeilingStop:
+          timer.cancel();
+          _firstFrameDeadlinePassed = true;
+          _attempt.e2eeFallbackCancel?.cancel();
+          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
+          _qoe?.markFallbackFailed();
+          unawaited(_captureDecoderDiagnostics(_attempt));
+          final reason = action == StartupBudgetAction.fallbackStallStop
+              ? 'fallback-stage-stall'
+              : 'startup-hard-ceiling-35s';
+          _reportVideoFailure(reason);
+          _enterErrorState('Video startup exceeded ceiling ($reason)', true);
+      }
+    });
   }
 
   @override
@@ -1198,10 +1465,11 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     if (oldWidget.isActive && !widget.isActive && _started) {
       _pausedByViewer = true;
       if (_current(a)) unawaited(a.player.pause());
+      // AC-02: фиксируем выход по свайпу ДО снятия UI-гейта, иначе свайп с
+      // зависшего видео ложно регистрировал бы `markFirstFrame` → `success`.
+      _syncQoeBeforeFinish(a);
+      _qoe?.finishExit(exitReason: 'swipe');
       _evaluateFirstFrameGate();
-      // Неактивная страница карусели не уничтожается: без итога watch_ms
-      // копился бы до dispose и искажал просмотр.
-      _qoe?.finishExit();
     }
     if (!oldWidget.isActive &&
         widget.isActive &&
@@ -1332,11 +1600,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     final forceSequential = !encrypted && !mediaOriginOnMmr;
     return [
       if (forceSequential) 'seekable=0',
-      // Где seekable=0 НЕ ставим (MMR-Range или E2EE-прокси) — явно помечаем поток
-      // seekable, чтобы ffmpeg при reconnect после mid-stream reset переоткрывал
-      // с Range от места разрыва, а не начинал с 0 (M-2 flutter-quality: без этого
-      // resume-точность reconnect_streamed зависит от версии libavformat).
-      if (!forceSequential) 'force-seekable=yes',
+      // Где seekable=0 НЕ ставим (MMR-Range или E2EE-прокси) — передаём валидную
+      // опцию libavformat `seekable=1` (ранее здесь стоял mpv-флаг
+      // `force-seekable=yes`, неизвестный AVDictionary HTTP-протокола).
+      if (!forceSequential) 'seekable=1',
       'reconnect=1',
       'reconnect_streamed=1',
       'reconnect_on_network_error=1',
@@ -1413,7 +1680,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
             final scheme = originalUrl.scheme;
             final host = originalUrl.host;
             final port = originalUrl.port;
-            final quality = v['quality'] ?? '?';
+            final quality = (v['quality'] ?? '?').toString();
+            _selectedVariant = quality;
             Logs().i(
               'Video variant selected: $quality '
               '(bw=${(bandwidth / 1e6).toStringAsFixed(1)} Mbps, '
@@ -1437,7 +1705,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           final mxcUri = Uri.parse(mxc);
           final server = mxcUri.host;
           final mediaId = mxcUri.pathSegments.last;
-          final quality = last['quality'] ?? '?';
+          final quality = (last['quality'] ?? '?').toString();
+          _selectedVariant = quality;
           Logs().i('Video variant fallback to lightest: $quality');
           return Uri(
             scheme: originalUrl.scheme,
@@ -1480,6 +1749,12 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           if (!_current(a)) return;
           if (exists) {
             _useLocalFile = true;
+            _qoe
+              ?..setPath('prefetch')
+              ..setVariant(
+                'prefetch',
+                bwEstBps: BandwidthEstimator.instance.estimatedBps.round(),
+              );
             await _writeProperty(a, 'cache', 'no');
             if (!_current(a)) return;
             await _openWatchingFirstFrame(a, Media(cached.path));
@@ -1492,7 +1767,15 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         final original = await event.getAttachmentUri();
         if (!_current(a)) return;
         if (original != null) {
-          final url = _resolveVideoVariant(event, original);
+          _qoe?.markUriResolved();
+          _selectedVariant = 'original';
+          final url = _resolveVideoVariant(event, original) ?? original;
+          _qoe
+            ?..setPath('stream')
+            ..setVariant(
+              _selectedVariant,
+              bwEstBps: BandwidthEstimator.instance.estimatedBps.round(),
+            );
           final token = event.room.client.accessToken;
           await _tuneMpvForStreaming(
             a,
@@ -1500,15 +1783,46 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
             mediaOriginOnMmr: isMmrBackedHost(_mediaOriginHost),
           );
           if (!_current(a)) return;
-          await _openWatchingFirstFrame(
-            a,
-            Media(
-              url.toString(),
-              httpHeaders: {
-                if (token != null) 'Authorization': 'Bearer $token',
-              },
-            ),
-          );
+          if (StreamCacheProxy.enabledByFlag &&
+              isMmrBackedHost(_mediaOriginHost)) {
+            final info = event.content.tryGetMap<String, dynamic>('info');
+            final cacheUrl = await StreamCacheProxy.instance.registerSession(
+              upstreamUri: url,
+              homeserverUri: event.room.client.homeserver,
+              accountScope:
+                  event.room.client.userID ??
+                  event.room.client.homeserver?.host ??
+                  'default',
+              accessToken: token,
+              mimetype: info?.tryGet<String>('mimetype') ?? 'video/mp4',
+              knownSize: info?.tryGet<int>('size'),
+              attemptId: _qoe?.attemptId,
+              sourceGeneration: a.sourceGeneration,
+            );
+            final cacheSid = Uri.parse(cacheUrl).pathSegments.first;
+            if (!_current(a)) {
+              await StreamCacheProxy.instance.cancelSession(cacheSid);
+              return;
+            }
+            a.streamCacheSessionId = cacheSid;
+            await _openWatchingFirstFrame(a, Media(cacheUrl));
+          } else {
+            // P1-6: единая политика доверенных origin для Authorization + X-Liza-Playback.
+            final headers = PlaybackCorrelation.buildHeaders(
+              targetUri: url,
+              homeserverUri: event.room.client.homeserver,
+              accessToken: token,
+              attemptId: _qoe?.attemptId,
+              sourceGeneration: a.sourceGeneration,
+            );
+            await _openWatchingFirstFrame(
+              a,
+              Media(
+                url.toString(),
+                httpHeaders: headers.isEmpty ? null : headers,
+              ),
+            );
+          }
           if (_current(a)) setState(() => _ready = true);
           return;
         }
@@ -1517,12 +1831,22 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         try {
           final url = await E2eeMediaProxy.instance.registerSession(
             event: event,
+            attemptId: _qoe?.attemptId,
+            sourceGeneration: a.sourceGeneration,
           );
           final sid = Uri.parse(url).pathSegments.first;
+          // P1-9: проверяем актуальность поколения ДО любой мутации _qoe.
           if (!_current(a)) {
             await E2eeMediaProxy.instance.cancelSession(sid);
             return;
           }
+          _qoe
+            ?..markUriResolved()
+            ..setPath('proxy')
+            ..setVariant(
+              'original',
+              bwEstBps: BandwidthEstimator.instance.estimatedBps.round(),
+            );
           a.proxySessionId = sid;
           a.proxyFlight = E2eeMediaProxy.instance.flight(sid);
           _lastProxyFlight = a.proxyFlight;
@@ -1537,10 +1861,33 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           return;
         } catch (e) {
           if (!_current(a)) return;
-          Logs().w('E2EE proxy initial open failed; local fallback');
-          // Начальный fallback сохраняется, но получает собственный engine:
-          // поздний stream.error старого open не завершит новый локальный файл.
-          await _replaceWithLocal(a);
+          // Собственное только что отправленное локальное видео ещё без mxc-url на сервере:
+          // его байты уже лежат в room.pendingSendFiles и не требуют сетевого скачивания.
+          final hasLocalPending =
+              event.room.pendingSendFiles.containsKey(event.eventId);
+          if (hasLocalPending) {
+            Logs().w('E2EE proxy unavailable for pending local send; playing local pending file');
+            final next = await _freshAfter(a);
+            if (next == null) return;
+            try {
+              await _tuneMpvCommon(next);
+              if (!_current(next)) return;
+              if (widget.storyMode) {
+                await next.player.setVolume(_muted ? 0 : 100);
+                if (!_current(next)) return;
+              }
+              await _downloadAndOpenLocal(next);
+              if (_current(next)) setState(() => _ready = true);
+            } catch (err, st) {
+              if (!_current(next)) return;
+              _reportVideoFailure('initial-fallback-failed', cause: err, stack: st);
+              _enterErrorState(err.toString());
+            }
+            return;
+          }
+          Logs().w('E2EE proxy initial open failed; starting streaming SHA-256 fallback');
+          // P0-3: ВСЕ сетевые E2EE-восстановления идут через единый проверяемый E2eeStreamingFallback.
+          await _swapE2eeToFallback(trigger: 'e2ee-initial-open-failed');
           return;
         }
       }
@@ -1593,12 +1940,19 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
             // не выдаётся за видео (LABA-3011).
             int? status;
             String? contentType;
+            // P1-6: проверяем доверенный origin перед отправкой Authorization.
+            final safeToken = PlaybackCorrelation.isTrustedOrigin(
+              url,
+              homeserverUri: event.room.client.homeserver,
+            )
+                ? token
+                : null;
             final bytes = await downloadWithRangeResume(
               client: client,
               url: url,
               // Человек смотрит на индикатор: терминал за минуты, не за семь.
               maxRetriesWithoutProgress: 2,
-              accessToken: token,
+              accessToken: safeToken,
               headerTimeout: _downloadIdleTimeout,
               watchBody: (body) => watchIdle(
                 body,
@@ -1612,6 +1966,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
               onProgress: (received) {
                 // Закрытый просмотрщик прерывает докачку, а не крутит повторы.
                 if (!_current(a)) throw StateError('Video attempt retired');
+                _startupBudget?.reportProgress(
+                  units: received,
+                  stage: FallbackStage.download,
+                );
                 _maybeUpdateDownloadProgress(a, received, fileSize);
               },
             );
@@ -1650,25 +2008,28 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         a.blobUrl = url;
         await _openWatchingFirstFrame(a, Media(url), seekTo: seekTo);
       } else {
+        // P1-8: приватный файл на попытку внутри единого каталога уборки
+        // `liza_e2ee_fallback` с гарантированным удалением при _retire(a).
         final directory = await getTemporaryDirectory();
         if (!_current(a)) return;
-        final segment =
-            event.attachmentOrThumbnailMxcUrl()?.pathSegments.last ??
-            'video_${event.eventId.hashCode.toUnsigned(32).toRadixString(16)}';
+        final fbDir = Directory('${directory.path}/liza_e2ee_fallback');
+        if (!await fbDir.exists()) await fbDir.create(recursive: true);
         final extension = _safeExtensionFor(videoFile.name);
-        final name = relocated != null
-            ? '${segment}_fs$extension'
-            : '$segment$extension';
-        final file = File('${directory.path}/$name');
-        // Размер, а не факт наличия: обрубок прежней записи иначе жил бы,
-        // пока ОС не очистит временный каталог.
-        final ready =
-            await file.exists() && await file.length() == bytes.length;
-        if (!_current(a)) return;
-        if (!ready) {
-          await writeFileAtomically(file, bytes);
-          if (!_current(a)) return;
+        final aidTag = (_qoe?.attemptId ?? 'local').replaceAll(
+          RegExp(r'[^a-f0-9]'),
+          '',
+        );
+        final file = File(
+          '${fbDir.path}/loc_${aidTag}_g${a.sourceGeneration}_${DateTime.now().microsecondsSinceEpoch}$extension',
+        );
+        await writeFileAtomically(file, bytes);
+        if (!_current(a)) {
+          try {
+            if (await file.exists()) await file.delete();
+          } catch (_) {}
+          return;
         }
+        a.tempLocalFile = file;
         await _openWatchingFirstFrame(a, Media(file.path), seekTo: seekTo);
       }
       if (_current(a)) setState(() => _downloadProgress = null);
@@ -1681,18 +2042,21 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
 
   /// Единственная точка `open` просмотрщика: перед открытием гейт первого
   /// кадра взводится заново (свап, «Повторить», каждая ветка `_start`), после —
-  /// начинаем ждать кадр и запускаем дедлайн.
+  /// начинаем ждать кадр; дедлайн 20/35 с ведёт единый [_startupBudget].
   Future<void> _openWatchingFirstFrame(
     _VideoAttempt a,
     Media media, {
     Duration? seekTo,
   }) async {
     if (!_current(a)) return;
-    _firstFrameDeadlineTimer?.cancel();
     _awaitingFirstFrame = false;
-    _firstFrameDeadlinePassed = false;
     setState(() => _frameShown = false);
     _startAdaptiveMonitor(a);
+    _flight.event(FlightEvent.opened);
+    _qoe?.markOpenIssued();
+    if (_startupBudget?.fallbackActive == true) {
+      _startupBudget?.reportProgress(stage: FallbackStage.open);
+    }
     // autoplay запрещён даже у незавершённого open: поздний успех не даёт звук.
     a.opening = a.player.open(media, play: false);
     await a.opening;
@@ -1706,18 +2070,26 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       if (!_current(a)) return;
     }
     _awaitingFirstFrame = true;
-    _firstFrameDeadlineTimer = Timer(firstFrameGateDeadline, () {
-      if (!_current(a) || !_awaitingFirstFrame) return;
-      _firstFrameDeadlinePassed = true;
-      _evaluateFirstFrameGate();
-    });
     _evaluateFirstFrameGate();
     await _playIfAllowed(a);
+    if (_current(a) && a.opened && !a.renderVerified) {
+      unawaited(_verifyRenderSignal(a));
+    }
   }
 
+  /// Разделяем снятие UX-постера (`_frameShown`) и доказательство вывода
+  /// первого видеокадра для QoE (P0-1 / AC-01, AC-14, AC-22, AC-29):
+  /// `state.width > 0` фиксирует только `markVideoParamsReady` и НИКОГДА не
+  /// ставит `frame_evidence = rendered`.
   void _evaluateFirstFrameGate() {
     if (!_awaitingFirstFrame || !_current(_attempt)) return;
     final state = _player.state;
+    if (state.duration > Duration.zero) {
+      _qoe?.markTracksReady();
+    }
+    if ((state.width ?? 0) > 0) {
+      _qoe?.markVideoParamsReady(width: state.width, height: state.height);
+    }
     if (!firstFrameGateOpen(
       width: state.width,
       position: state.position,
@@ -1727,10 +2099,85 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       return;
     }
     _awaitingFirstFrame = false;
-    _firstFrameDeadlineTimer?.cancel();
-    _qoe?.markFirstFrame(byDeadline: _firstFrameDeadlinePassed);
-    _flight.event(FlightEvent.firstFrame);
     setState(() => _frameShown = true);
+  }
+
+  /// Проверяет реальный сигнал вывода кадра от libmpv (`vo-configured` +
+  /// `estimated-frame-number`) — единственное основание для `frame_evidence=rendered`
+  /// и подтверждённого TTFF (P0-1 / AC-01, AC-14, AC-29).
+  Future<void> _verifyRenderSignal(_VideoAttempt a) async {
+    if (!_current(a) ||
+        a.renderVerified ||
+        a.renderProbePending ||
+        a.propertiesPending ||
+        !a.opened ||
+        !_canPlay(a) ||
+        _pausedByViewer) {
+      return;
+    }
+    final state = a.player.state;
+    final hasDims = (state.width ?? 0) > 0;
+    final hasPos = state.position > Duration.zero;
+    if (!hasPos && !(hasDims && state.playing)) return;
+
+    a.renderProbePending = true;
+    a.propertiesPending = true;
+    try {
+      String? voConfigured;
+      String? estFramesStr;
+      if (!kIsWeb) {
+        final vals = await Future.wait([
+          _readProperty(a, 'vo-configured'),
+          _readProperty(a, 'estimated-frame-number'),
+        ]).timeout(const Duration(seconds: 1));
+        voConfigured = vals[0];
+        estFramesStr = vals[1];
+      }
+      if (!_current(a) || !_canPlay(a) || _pausedByViewer) return;
+      final nowState = a.player.state;
+      final nowDims = (nowState.width ?? 0) > 0;
+      final nowPos = nowState.position > Duration.zero;
+      final estFrames = int.tryParse(estFramesStr ?? '');
+
+      // P0-1 / AC-01, AC-14, AC-29: `rendered` выставляется СТРОГО при
+      // подтверждённом выводе кадра (`vo-configured == 'yes'` И
+      // `estimated-frame-number > 0`). Нулевой `estimated-frame-number` при
+      // `vo-configured == 'yes'` НЕ является подтверждённым выводом кадра.
+      if (voConfigured == 'yes' && estFrames != null && estFrames > 0) {
+        a.renderVerified = true;
+        _qoe?.markFirstFrameRendered();
+        _startupBudget?.markStarted();
+        _flight.event(FlightEvent.firstFrame);
+      } else if (voConfigured == 'no' ||
+          (voConfigured == 'yes' && estFrames != null && estFrames <= 0)) {
+        // Видеовывод не сконфигурирован или не отрендерил ни одного кадра (чёрный экран).
+        if (estFrames != null && estFrames > 0) {
+          _qoe?.markFirstDecoded();
+        }
+        if (nowPos) {
+          _qoe?.markPlaybackProgress(
+            renderSignalAvailable: true,
+            hasVideoTrack: nowDims,
+          );
+          if (!nowDims) {
+            // Только аудиодорожка без видео: не ждём видеокадр.
+            _startupBudget?.markStarted();
+          }
+        }
+      } else if (nowPos) {
+        // Платформа/мок не даёт render-сигнала (`vo-configured == null`):
+        // честно фиксируем unverified_play (`frame_evidence = unknown`), НЕ rendered.
+        _qoe?.markPlaybackProgress(
+          renderSignalAvailable: false,
+          hasVideoTrack: nowDims,
+        );
+        _startupBudget?.markStarted();
+      }
+    } catch (_) {
+    } finally {
+      a.renderProbePending = false;
+      a.propertiesPending = false;
+    }
   }
 
   Future<void> _seekWhenReady(_VideoAttempt a, Duration target) async {
@@ -1756,31 +2203,11 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     return _current(next) ? next : null;
   }
 
-  Future<void> _replaceWithLocal(
-    _VideoAttempt previous, {
-    Duration? seekTo,
-  }) async {
-    final next = await _freshAfter(previous);
-    if (next == null) return;
-    try {
-      await _tuneMpvCommon(next);
-      if (!_current(next)) return;
-      if (widget.storyMode) {
-        await next.player.setVolume(_muted ? 0 : 100);
-        if (!_current(next)) return;
-      }
-      await _downloadAndOpenLocal(next, seekTo: seekTo);
-      if (_current(next)) setState(() => _ready = true);
-    } catch (e, stack) {
-      if (!_current(next)) return;
-      _reportVideoFailure('initial-fallback-failed', cause: e, stack: stack);
-      _enterErrorState(e.toString());
-    }
-  }
-
   /// Существующий non-E2EE swap сохраняется, старый engine завершается.
   Future<void> _swapToLocal({required String trigger, Duration? seekTo}) async {
     if (!_current(_attempt) || _swappingToLocal || _useLocalFile) return;
+    _startupBudget?.beginFallback(initialStage: FallbackStage.download);
+    _flight.event(FlightEvent.swapToLocal);
     _qoe?.markSwapped();
     _reportVideoSwap(trigger);
     setState(() {
@@ -1792,7 +2219,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     _VideoAttempt? local;
     try {
       local = await _freshAfter(previous);
-      if (local == null) return;
+      if (local == null || _showErrorFallback || _startupBudget?.terminated == true) {
+        return;
+      }
+      local.sourceGeneration = previous.sourceGeneration + 1;
       await _tuneMpvCommon(local);
       if (!_current(local)) return;
       if (widget.storyMode) {
@@ -1803,7 +2233,117 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       if (_current(local)) setState(() => _ready = true);
     } catch (e, stack) {
       if (local == null || !_current(local)) return;
+      _qoe?.markFallbackFailed();
       _reportVideoFailure('swap-failed', cause: e, stack: stack);
+      _enterErrorState(e.toString());
+    } finally {
+      if (local != null && _current(local)) {
+        setState(() {
+          _swappingToLocal = false;
+          _pausedForCache = false;
+        });
+      }
+    }
+  }
+
+  /// Безопасный потоковый E2EE fallback после сбоя `E2eeMediaProxy` (AC-05, AC-20, AC-21, AC-28).
+  /// Максимум 1 раз на попытку, с отменой старой proxy-сессии, streaming SHA-256,
+  /// жёстким потолком 35 с (от единого [_startupBudget]) и гарантированным удалением файла.
+  Future<void> _swapE2eeToFallback({
+    required String trigger,
+    Duration? seekTo,
+  }) async {
+    if (!_current(_attempt) ||
+        _swappingToLocal ||
+        _useLocalFile ||
+        _e2eeFallbackAttempted ||
+        kIsWeb) {
+      return;
+    }
+    _e2eeFallbackAttempted = true;
+    _startupBudget?.beginFallback(initialStage: FallbackStage.download);
+    _flight.event(FlightEvent.swapToLocal);
+    _qoe
+      ?..markSwapped()
+      ..setPath('download');
+    setState(() {
+      _swappingToLocal = true;
+      _downloadProgress = 0;
+    });
+    final previous = _attempt;
+    _VideoAttempt? local;
+    final cancelToken = E2eeFallbackCancelToken();
+    try {
+      local = await _freshAfter(previous);
+      if (local == null || _showErrorFallback || _startupBudget?.terminated == true) {
+        return;
+      }
+      local.sourceGeneration = previous.sourceGeneration + 1;
+      local.e2eeFallbackCancel = cancelToken;
+      // Абсолютный потолок 35 с от единого [_startupBudget] (P0-2 / AC-21).
+      final elapsedSinceAttempt =
+          _startupBudget?.activeElapsed ?? previous.clock.elapsed;
+      final remaining = VideoStartupBudget.hardCeiling - elapsedSinceAttempt;
+      final effectiveBudget = remaining > const Duration(seconds: 1)
+          ? remaining
+          : const Duration(seconds: 1);
+
+      final downloaded = await E2eeStreamingFallback.downloadAndDecryptEvent(
+        event: widget.event,
+        cancelToken: cancelToken,
+        attemptId: _qoe?.attemptId,
+        sourceGeneration: local.sourceGeneration,
+        stageStallTimeout: VideoStartupBudget.stageStallTimeout,
+        totalDeadline: effectiveBudget,
+        onProgress: (rx, total) {
+          if (local != null && _current(local)) {
+            _startupBudget?.reportProgress(
+              units: rx,
+              stage: FallbackStage.download,
+            );
+            _maybeUpdateDownloadProgress(local, rx, total);
+          }
+        },
+      );
+      if (!_current(local)) {
+        await downloaded.dispose();
+        return;
+      }
+      _startupBudget?.reportProgress(stage: FallbackStage.verifyAndDecrypt);
+      local.e2eeFallbackFile = downloaded;
+      _qoe?.setTransportMetrics(
+        httpReqs: downloaded.httpReqs,
+        http206: downloaded.http206,
+        httpStatusLast: downloaded.lastStatus,
+        httpBytesRx: downloaded.bytesWritten,
+        decryptMs: downloaded.decryptMs,
+      );
+      _useLocalFile = true;
+      await _tuneMpvCommon(local);
+      if (!_current(local)) return;
+      await _writeProperty(local, 'cache', 'no');
+      if (!_current(local)) return;
+      if (widget.storyMode) {
+        await local.player.setVolume(_muted ? 0 : 100);
+        if (!_current(local)) return;
+      }
+      await _openWatchingFirstFrame(
+        local,
+        Media(downloaded.file.path),
+        seekTo: seekTo,
+      );
+      if (_current(local)) {
+        setState(() {
+          _ready = true;
+          _downloadProgress = null;
+        });
+      }
+    } catch (e, stack) {
+      cancelToken.cancel();
+      if (local == null || !_current(local)) return;
+      _qoe?.markFallbackFailed();
+      final errCode = e is E2eeFallbackException ? e.code : 'e2ee-fallback-fail';
+      _reportVideoFailure(errCode, cause: e, stack: stack);
       _enterErrorState(e.toString());
     } finally {
       if (local != null && _current(local)) {
@@ -1830,25 +2370,11 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     if (!_current(_attempt)) return;
     Logs().e('media_kit player error: $message');
     _lastErrorDetails = message;
-    // `Failed to open …` — терминальный провал открытия (напр. HTTP 500 от MMR на
-    // пустом источнике 556МБ, инцидент 2026-09-01). Фатально ТОЛЬКО со 2-го раза:
-    // mpv `reconnect_on_network_error` мог бы переоткрыть транзиент сам; рубить по
-    // первой = рецидив «резали живой стрим». В `_fatalSwapTextPatterns` не кладём
-    // (там безусловный whitelist) — отдельный порог здесь.
+    // AC-04: `Failed to open` приходит ПОСЛЕ исчерпания reconnect внутри libavformat;
+    // второго идентичного события mpv не сгенерирует. Не ждём 65 с — сразу
+    // передаём в контролируемое восстановление или явную ошибку.
     if (message.contains('Failed to open')) {
-      _failedToOpenCount++;
-      if (_failedToOpenCount < 2) {
-        if (Monitoring.isActive) {
-          Sentry.addBreadcrumb(
-            Breadcrumb(
-              message: 'mpv transient open error (1st): $message',
-              category: 'media_kit',
-              level: SentryLevel.warning,
-            ),
-          );
-        }
-        return;
-      }
+      _qoe?.setDecoderMetrics(mpvErrClass: 'open_failed');
       _handlePlaybackError(message, StackTrace.current, reason: 'open-failed');
       return;
     }
@@ -1947,6 +2473,16 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     // мониторинг. Раньше тут был `return`, из-за которого пользователь
     // видел чёрный экран навсегда без какого-либо сообщения (Дыра 1).
     final msg = 'libmpv ${event.prefix}: $text';
+    _qoe?.setDecoderMetrics(mpvErrClass: fatalReason);
+    if (widget.event.isAttachmentEncrypted &&
+        !kIsWeb &&
+        !_useLocalFile &&
+        !_e2eeFallbackAttempted &&
+        (fatalReason == 'http-5xx' || fatalReason == 'http-4xx')) {
+      Logs().i('E2EE proxy HTTP error ($fatalReason), starting safe fallback');
+      unawaited(_swapE2eeToFallback(trigger: fatalReason));
+      return;
+    }
     if (widget.event.isAttachmentEncrypted || kIsWeb) {
       Logs().e('Fatal libmpv error on E2EE/Web video: $msg');
       _lastFailureReason = fatalReason;
@@ -2012,6 +2548,16 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         !_useLocalFile &&
         !_swappingToLocal;
 
+    final canE2eeFallback =
+        event.isAttachmentEncrypted &&
+        !kIsWeb &&
+        !_useLocalFile &&
+        !_swappingToLocal &&
+        !_e2eeFallbackAttempted &&
+        (reason == 'open-failed' ||
+            reason == 'http-5xx' ||
+            reason == 'http-4xx');
+
     if (canSwap) {
       // Стриминг сорвался, но восстановимо: свап на полное скачивание сам шлёт
       // `[video-swap]` (не терминальный провал — видео обычно проигрывается
@@ -2028,6 +2574,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       // исходный дефект LABA-2557.
       await _swapToLocal(trigger: reason, seekTo: pos);
       return;
+    } else if (canE2eeFallback) {
+      final pos = _ready ? _player.state.position : null;
+      await _swapE2eeToFallback(trigger: reason, seekTo: pos);
+      return;
     } else {
       // E2EE/Web: свапать некуда — это терминальный провал.
       _reportVideoFailure(reason, cause: e, stack: s);
@@ -2039,11 +2589,14 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   @override
   void dispose() {
     _disposed = true;
+    _startupBudgetTimer?.cancel();
+    _startupBudgetTimer = null;
     widget.mutedNotifier?.removeListener(_onMutedChanged);
     _lifecycle?.dispose();
     _foreground?.dispose();
     _scaffoldMessenger?.clearSnackBars();
-    _qoe?.finishExit();
+    _syncQoeBeforeFinish(_attempt);
+    _qoe?.finishExit(exitReason: 'disposed');
     unawaited(_retire(_attempt));
     super.dispose();
   }
@@ -2460,8 +3013,12 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         });
         if (autoStart) _beginQoe();
         _swapReported = false;
+        _e2eeFallbackAttempted = false;
+        _firstFrameDeadlinePassed = false;
+        // P1-9: свежие диагностические журналы на каждую пользовательскую попытку.
+        _flight = VideoFlightRecorder();
+        _lastProxyFlight = null;
         _rebufferAggregator.reset();
-        _failedToOpenCount = 0;
         // После error-overlay поверхность нового engine появляется только тут.
         await WidgetsBinding.instance.endOfFrame;
         if (autoStart && _current(next)) await _start(next);

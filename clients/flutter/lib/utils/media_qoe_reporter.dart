@@ -28,11 +28,17 @@ String mediaQoeNet(List<ConnectivityResult> results) {
   return results.isEmpty ? 'unknown' : 'other';
 }
 
-/// Модель устройства для журнала. Только модель железа: на Windows у
-/// `device_info_plus` модели нет, а `computerName` — имя компьютера, которое
-/// люди называют по себе (ПДн), поэтому туда не смотрим.
+/// Модель устройства для журнала. Только модель железа: на iOS предпочитаем
+/// `utsname.machine` (напр. `iPhone16,2` вместо общего `"iPhone"` для диагностики
+/// аппаратного декодера — хранится только в 30-дн таблице с ограниченным доступом);
+/// на Windows модели нет, а `computerName` — ПДн, туда не смотрим.
 @visibleForTesting
 String mediaQoeModel(Map<String, dynamic> data) {
+  final uts = data['utsname'];
+  if (uts is Map && uts['machine'] is String) {
+    final machine = (uts['machine'] as String).trim();
+    if (machine.isNotEmpty) return machine;
+  }
   final model = data['model'] ?? data['modelName'];
   return model is String ? model : '';
 }
@@ -195,7 +201,13 @@ class MediaQoeReporter {
     final url = Uri.parse(
       '${AppConfig.lizaBotApiBaseForHomeserver(hs.host)}$path',
     );
-    await outbox.drain(client, (info, events) async {
+    await outbox.drainDetailed(client, (info, events) async {
+      final dropped = identical(this, instance)
+          ? outbox.takeDroppedEventsCount()
+          : 0;
+      final opens = identical(this, instance)
+          ? MediaQoe.takeSurfaceOpens()
+          : const <String, int>{};
       final http.Response response;
       try {
         response = await http
@@ -210,13 +222,29 @@ class MediaQoeReporter {
                 'schema': schema,
                 'client': info,
                 'events': events,
+                if (dropped > 0) 'dropped_events_count': dropped,
+                if (opens.isNotEmpty) 'surface_opens': opens,
               }),
             )
             .timeout(const Duration(seconds: 15));
       } catch (_) {
-        return -1;
+        if (dropped > 0) outbox.restoreDroppedEventsCount(dropped);
+        for (final entry in opens.entries) {
+          for (var i = 0; i < entry.value; i++) {
+            MediaQoe.recordSurfaceOpen(entry.key);
+          }
+        }
+        return const MediaQoeSendResult(-1);
       }
-      return response.statusCode;
+      if (response.statusCode != 200) {
+        if (dropped > 0) outbox.restoreDroppedEventsCount(dropped);
+        for (final entry in opens.entries) {
+          for (var i = 0; i < entry.value; i++) {
+            MediaQoe.recordSurfaceOpen(entry.key);
+          }
+        }
+      }
+      return MediaQoeSendResult.fromHttp(response.statusCode, response.body);
     }, canSend: _foreground);
   }
 

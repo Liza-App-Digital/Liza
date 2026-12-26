@@ -94,7 +94,19 @@ class DossierResource(_JsonResource):
             self._error(request, "bad_request", "Missing user_id in path", 400)
             return
 
-        status, payload = await self._handler.dossier(caller_id, target_id)
+        space_id: str | None = None
+        raw_args = getattr(request, "args", None) or {}
+        raw_space = raw_args.get(b"space_id") or raw_args.get("space_id")
+        if raw_space:
+            val = raw_space[0]
+            decoded = val.decode() if isinstance(val, bytes) else str(val)
+            decoded = decoded.strip()
+            if decoded:
+                space_id = decoded
+
+        status, payload = await self._handler.dossier(
+            caller_id, target_id, space_id=space_id
+        )
         self._json_response(request, payload, status)
 
 
@@ -178,10 +190,15 @@ class AccessAdminHandler:
         self._store = store
         self._space_members = space_members
 
-    async def dossier(self, caller_id: str, target_id: str) -> tuple[int, dict]:
+    async def dossier(
+        self, caller_id: str, target_id: str, *, space_id: str | None = None
+    ) -> tuple[int, dict]:
         # Права — ПЕРЕД любым обращением к данным цели: неавторизованный не
         # должен узнать даже принадлежность аккаунта к чужому серверу.
-        if not await self._permissions.may_view(caller_id, target_id):
+        if space_id is not None:
+            if not await self._permissions.may_view_space(caller_id, space_id):
+                return 403, {"error": "forbidden", "message": "Недостаточно прав"}
+        elif not await self._permissions.may_view(caller_id, target_id):
             return 403, {"error": "forbidden", "message": "Недостаточно прав"}
 
         is_local = target_id.endswith(":" + self._server_name)
@@ -200,7 +217,15 @@ class AccessAdminHandler:
         # не из ModuleApi.get_profile_for_user, который пересобирает MXID с
         # ЛОКАЛЬНЫМ hostname — так профиль не подменится хостнеймом сервера.
         profile = await self._store.get_profileinfo(UserID.from_string(target_id))
-        groups = await self._dossier.collect(target_id)
+        if space_id is not None and self._space_members is not None:
+            allowed_room_ids = set(
+                await self._space_members.collect_room_ids(space_id)
+            )
+            groups = await self._dossier.collect(
+                target_id, allowed_room_ids=allowed_room_ids
+            )
+        else:
+            groups = await self._dossier.collect(target_id)
         role = await self._role_view(target_id) if is_local else None
 
         return 200, {

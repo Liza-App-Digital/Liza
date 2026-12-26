@@ -1,6 +1,8 @@
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/net_error_class.dart';
 
 /// Может ли пользователь создавать чаты и подпространства в [space]: право
 /// писать `m.space.child`. Тот же гейт держит кнопку «Создать чат» и пункт
@@ -68,32 +70,58 @@ Future<String> createGroupInSpace({
   final client = space.client;
   final via = [client.userID!.domain!];
 
-  final roomId = await client.createGroupChat(
-    enableEncryption: enableEncryption,
-    groupName: name,
-    preset: CreateRoomPreset.privateChat,
-    visibility: Visibility.private,
-    waitForSync: false,
-    powerLevelContentOverride: groupPowerLevelOverride(),
-    initialState: [
-      StateEvent(
-        type: EventTypes.SpaceParent,
-        stateKey: space.id,
-        content: {'via': via},
-      ),
-      if (avatarUrl != null)
+  final String roomId;
+  try {
+    roomId = await client.createGroupChat(
+      enableEncryption: enableEncryption,
+      groupName: name,
+      preset: CreateRoomPreset.privateChat,
+      visibility: Visibility.private,
+      waitForSync: false,
+      powerLevelContentOverride: groupPowerLevelOverride(),
+      initialState: [
         StateEvent(
-          type: EventTypes.RoomAvatar,
-          content: {'url': avatarUrl.toString()},
+          type: EventTypes.SpaceParent,
+          stateKey: space.id,
+          content: {'via': via},
         ),
-    ],
+        if (avatarUrl != null)
+          StateEvent(
+            type: EventTypes.RoomAvatar,
+            content: {'url': avatarUrl.toString()},
+          ),
+      ],
+    );
+  } catch (e) {
+    Journey.record('room_create', 'failed', {
+      'room_kind': 'group',
+      'e2ee': enableEncryption,
+      if (e is MatrixException)
+        if (e.response?.statusCode case final int code) 'http_status': code,
+      'err_class': netErrorClass(e),
+    });
+    rethrow;
+  }
+  await linkCreatedRoomToSpace(
+    space,
+    roomId,
+    kind: 'group',
+    e2ee: enableEncryption,
   );
-  await linkCreatedRoomToSpace(space, roomId);
+  Journey.record('room_create', 'created', {
+    'room_kind': 'group',
+    'e2ee': enableEncryption,
+  });
   return roomId;
 }
 
 /// Фиксируем вторую половину связи и для групп, и для каналов.
-Future<void> linkCreatedRoomToSpace(Room space, String roomId) async {
+Future<void> linkCreatedRoomToSpace(
+  Room space,
+  String roomId, {
+  String kind = 'group',
+  bool e2ee = false,
+}) async {
   final client = space.client;
   try {
     await client.setRoomStateWithKey(space.id, EventTypes.SpaceChild, roomId, {
@@ -101,16 +129,25 @@ Future<void> linkCreatedRoomToSpace(Room space, String roomId) async {
     });
   } catch (e, s) {
     Logs().w('createGroupInSpace: $roomId не привязана к ${space.id}', e, s);
+    var cleaned = false;
     try {
       await client.leaveRoom(roomId);
       await client.forgetRoom(roomId);
-    } catch (e, s) {
+      cleaned = true;
+    } catch (ce, cs) {
       Logs().w(
         'createGroupInSpace: orphan $roomId left behind after failed m.space.child',
-        e,
-        s,
+        ce,
+        cs,
       );
     }
+    Journey.record('room_create', cleaned ? 'orphan_cleaned' : 'failed', {
+      'room_kind': kind,
+      'e2ee': e2ee,
+      if (e is MatrixException)
+        if (e.response?.statusCode case final int code) 'http_status': code,
+      'err_class': netErrorClass(e),
+    });
     rethrow;
   }
 }

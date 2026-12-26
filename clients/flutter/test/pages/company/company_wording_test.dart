@@ -276,17 +276,21 @@ void main() {
       expectNoChatWords(tester, 'детали');
       expect(find.text('Детали компании'), findsOneWidget);
       expect(find.text('Описание компании'), findsOneWidget);
-      expect(find.text('Права в компании'), findsOneWidget);
+      // Гостю чужой компании (own: 0) недоступно управление компанией.
+      final adminControls = kind == _Kind.foreignCompany
+          ? findsNothing
+          : findsOneWidget;
+      expect(find.text('Права в компании'), adminControls);
+      expect(find.text('Доступность и видимость'), adminControls);
       expect(
         find.text(
           'Кому разрешено войти в эту компанию и как эта компания может '
           'быть обнаружена.',
         ),
-        findsOneWidget,
+        adminControls,
       );
-      if (kind == _Kind.foreignCompany) return;
-      expect(find.byTooltip('Установить описание компании'), findsOneWidget);
-      expect(find.byTooltip('Изменить аватар компании'), findsOneWidget);
+      expect(find.byTooltip('Установить описание компании'), adminControls);
+      expect(find.byTooltip('Изменить аватар компании'), adminControls);
     });
 
     testWidgets('доступ: $kind', (tester) async {

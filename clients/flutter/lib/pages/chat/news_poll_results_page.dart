@@ -6,7 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/news_poll.dart';
-import 'package:liza/widgets/avatar.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 enum _LoadState { loading, data, forbidden, error }
 
@@ -176,7 +176,7 @@ class _VoterTile extends StatelessWidget {
     final name = user.calcDisplayname();
     return ListTile(
       dense: true,
-      leading: Avatar(mxContent: user.avatarUrl, name: name, size: 32),
+      leading: UserAvatar(user: user, name: name, size: 32),
       title: Text(name),
       subtitle: Text(mxid),
     );

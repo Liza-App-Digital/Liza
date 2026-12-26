@@ -6308,6 +6308,18 @@
   "@capsuleNoticeExpandTooltip": {},
   "capsuleNoticeCollapseTooltip": "Collapse",
   "@capsuleNoticeCollapseTooltip": {},
+  "capsuleNoticeThesesHeader": "Key points",
+  "@capsuleNoticeThesesHeader": {},
+  "capsuleNoticeThesesButton": "All key points ({count})",
+  "@capsuleNoticeThesesButton": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeThesesExpandTooltip": "Show all key points",
+  "@capsuleNoticeThesesExpandTooltip": {},
   "archiveChatAction": "Archive",
   "@archiveChatAction": {},
   "unarchiveChatAction": "Unarchive",
@@ -6449,5 +6461,105 @@
   "sendAsFilesOption": "Send as files",
   "@sendAsFilesOption": {},
   "addMoreAction": "Add",
-  "@addMoreAction": {}
+  "@addMoreAction": {},
+  "manageMembers": "Manage members",
+  "@manageMembers": {},
+  "accessKickAction": "Remove",
+  "@accessKickAction": {},
+  "accessKickConfirmTitle": "Remove from chat?",
+  "@accessKickConfirmTitle": {},
+  "accessKickConfirmMessage": "Remove {userName} from «{roomName}»?",
+  "@accessKickConfirmMessage": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "roomName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessKickSuccess": "{userName} removed from «{roomName}»",
+  "@accessKickSuccess": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "roomName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRoleChanged": "Role updated",
+  "@accessRoleChanged": {},
+  "accessRemoveFromCompany": "Remove from company",
+  "@accessRemoveFromCompany": {},
+  "accessRemoveFromCompanyMessage": "Choose what to do with {userName}'s access in «{companyName}»:",
+  "@accessRemoveFromCompanyMessage": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "companyName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemoveFromCompanyFullTitle": "Remove completely",
+  "@accessRemoveFromCompanyFullTitle": {},
+  "accessRemoveFromCompanyFullSubtitle": "Remove from the company and all its chats",
+  "@accessRemoveFromCompanyFullSubtitle": {},
+  "accessRemoveFromCompanyOnlyTitle": "Remove from company only",
+  "@accessRemoveFromCompanyOnlyTitle": {},
+  "accessRemoveFromCompanyOnlySubtitle": "Keep in current chats; other company chats will no longer be visible",
+  "@accessRemoveFromCompanyOnlySubtitle": {},
+  "accessRemoveFromCompanyConfirm": "Remove",
+  "@accessRemoveFromCompanyConfirm": {},
+  "accessRemovedFromCompanyFull": "{userName} removed from the company and its chats",
+  "@accessRemovedFromCompanyFull": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemovedFromCompanyOnly": "{userName} removed from the company",
+  "@accessRemovedFromCompanyOnly": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemovedFromCompanyPartial": "{userName} removed from the company (could not remove from {count, plural, =1{1 chat} other{{count} chats}})",
+  "@accessRemovedFromCompanyPartial": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "debugContourTitle": "Connection contour (QA)",
+  "debugContourStatus": "Active: {mode} · Manifest v{version}",
+  "@debugContourStatus": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      },
+      "version": {
+        "type": "int"
+      }
+    }
+  },
+  "debugContourModeAuto": "Auto (default)",
+  "debugContourModePrimary": "Force normal (Selectel)",
+  "debugContourModeMirror": "Force white mirror",
+  "debugContourStatePrimary": "Normal",
+  "debugContourStateMirror": "White mirror",
+  "debugContourRefreshMirrors": "Refresh mirrors",
+  "debugContourMirrorsUpdated": "Mirror list updated",
+  "debugContourMirrorsNotUpdated": "Could not refresh mirror list"
 }

@@ -46,6 +46,35 @@ bool looksLikeCacheableImage(Uint8List d) {
   return false;
 }
 
+/// Некорректный или неразрешимый MXC/HTTP URI (P-02, GlitchTip #2316).
+///
+/// Отделяет постоянную ошибку входных данных ([isPermanent] == true,
+/// например пустой/не-mxc URI) от временно недоступного homeserver
+/// (логаут/инициализация) и от сетевых ошибок, чтобы не тратить 5 ретраев
+/// и никогда не вызывать `httpClient.get(Uri())`.
+class InvalidMxcUriException implements Exception {
+  const InvalidMxcUriException(this.reason, {required this.isPermanent});
+
+  /// Закрытый код причины без секретов и URL: `invalid_mxc`, `no_homeserver`,
+  /// `invalid_resolved_uri`.
+  final String reason;
+  final bool isPermanent;
+
+  @override
+  String toString() => 'InvalidMxcUriException($reason)';
+}
+
+/// Проверяет структуру `mxc://<server>/<mediaId>` до построения ключа кэша.
+bool isValidMxcUri(Uri mxc) {
+  if (!mxc.isScheme('mxc') || mxc.host.isEmpty) return false;
+  final nonEmptySegments = mxc.pathSegments.where((s) => s.isNotEmpty);
+  return nonEmptySegments.length == 1;
+}
+
+/// Проверяет, что конечный HTTP(S) URI имеет схему и хост перед `httpClient.get`.
+bool isValidHttpMediaUri(Uri uri) =>
+    (uri.isScheme('http') || uri.isScheme('https')) && uri.host.isNotEmpty;
+
 extension ClientDownloadContentExtension on Client {
   Future<Uint8List> downloadMxcCached(
     Uri mxc, {
@@ -56,6 +85,12 @@ extension ClientDownloadContentExtension on Client {
     ThumbnailMethod? thumbnailMethod,
     bool rounded = false,
   }) async {
+    if (!isValidMxcUri(mxc)) {
+      throw const InvalidMxcUriException('invalid_mxc', isPermanent: true);
+    }
+
+    final effectiveMethod = thumbnailMethod ?? ThumbnailMethod.crop;
+
     // To stay compatible with previous storeKeys:
     final legacyCacheKey = isThumbnail
         // ignore: deprecated_member_use
@@ -64,14 +99,14 @@ extension ClientDownloadContentExtension on Client {
             width: width,
             height: height,
             animated: animated,
-            method: thumbnailMethod!,
+            method: effectiveMethod,
           )
         : mxc;
 
     // Старые crop-записи могли содержать уменьшенный круг для уведомления.
     // Новый ЛОКАЛЬНЫЙ ключ хранит только серверные байты. HTTP URI не меняем;
     // fragment здесь не подходит — файловый кэш SDK его игнорирует.
-    final cacheKey = isThumbnail && thumbnailMethod == ThumbnailMethod.crop
+    final cacheKey = isThumbnail && effectiveMethod == ThumbnailMethod.crop
         ? legacyCacheKey.replace(
             queryParameters: {
               ...legacyCacheKey.queryParameters,
@@ -94,29 +129,57 @@ extension ClientDownloadContentExtension on Client {
           : cachedData;
     }
 
+    if (homeserver == null) {
+      throw const InvalidMxcUriException('no_homeserver', isPermanent: false);
+    }
+
     final httpUri = isThumbnail
         ? await mxc.getThumbnailUri(
             this,
             width: width,
             height: height,
             animated: animated,
-            method: thumbnailMethod,
+            method: effectiveMethod,
           )
         : await mxc.getDownloadUri(this);
 
-    final headers = accessToken == null
-        ? null
-        : {'authorization': 'Bearer $accessToken'};
+    if (!isValidHttpMediaUri(httpUri)) {
+      throw InvalidMxcUriException(
+        homeserver == null ? 'no_homeserver' : 'invalid_resolved_uri',
+        isPermanent: false,
+      );
+    }
+
+    Map<String, String>? headersFor(Uri target) {
+      if (accessToken == null || !isValidHttpMediaUri(target)) return null;
+      return {'authorization': 'Bearer $accessToken'};
+    }
+
     var requestUri = httpUri;
-    var response = await httpClient.get(requestUri, headers: headers);
+    var response = await httpClient.get(
+      requestUri,
+      headers: headersFor(requestUri),
+    );
     // 400 на /thumbnail — сервер не может отдать превью, хотя оригинал цел:
     // Synapse без dynamic_thumbnails генерирует превью один раз при загрузке, и
     // если процесс упал в этот момент, превью нет навсегда (GlitchTip #2111,
     // сегфолт d3n8it 14.10). Ретраи бьют в тот же 400 → вечный спиннер и
     // give-up, поэтому сразу берём оригинал.
     if (isThumbnail && response.statusCode == 400) {
+      if (homeserver == null) {
+        throw const InvalidMxcUriException('no_homeserver', isPermanent: false);
+      }
       requestUri = await mxc.getDownloadUri(this);
-      response = await httpClient.get(requestUri, headers: headers);
+      if (!isValidHttpMediaUri(requestUri)) {
+        throw InvalidMxcUriException(
+          homeserver == null ? 'no_homeserver' : 'invalid_resolved_uri',
+          isPermanent: false,
+        );
+      }
+      response = await httpClient.get(
+        requestUri,
+        headers: headersFor(requestUri),
+      );
     }
     if (response.statusCode != 200) {
       // Типизированная ошибка: по статусу виджет отличает «файла нет» от

@@ -459,6 +459,14 @@ public class MacApnsPushPlugin: NSObject, FlutterPlugin {
                 credDefaults?.set(credArgs?["accessToken"], forKey: "accessToken")
             }
             result(true)
+        case "saveMirrorRouting":
+            let args = call.arguments as? [String: Any]
+            let defaults = UserDefaults(suiteName: lizaAppGroup())
+            defaults?.set((args?["active"] as? Bool) ?? false, forKey: "liza.mirror.active")
+            if let map = args?["mirrorMap"] as? [String: String] {
+                defaults?.set(map, forKey: "liza.mirror.map")
+            }
+            result(true)
         case "setActiveRoom":
             // Открытый на экране чат (Dart шлёт null при уходе с чата или в фон).
             // Живёт только в памяти процесса: в App Group значение пережило бы

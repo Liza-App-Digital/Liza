@@ -20,6 +20,7 @@ import 'package:liza/utils/room_name_limit.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
+import 'package:liza/widgets/company_actions_menu.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/app_toast.dart';
@@ -668,40 +669,7 @@ class ChatDetailsController extends State<ChatDetails> {
 
   void setTopicAction() async {
     final room = Matrix.of(context).client.getRoomById(roomId!)!;
-    final input = await showTextInputDialog(
-      context: context,
-      title: room.isChannel
-          ? L10n.of(context).setChannelDescription
-          : room.isSpace
-          ? L10n.of(context).setCompanyDescription
-          : L10n.of(context).setChatDescription,
-      okLabel: L10n.of(context).ok,
-      cancelLabel: L10n.of(context).cancel,
-      hintText: room.isChannel
-          ? L10n.of(context).noChannelDescriptionYet
-          : room.isSpace
-          ? L10n.of(context).noCompanyDescriptionYet
-          : L10n.of(context).noChatDescriptionYet,
-      initialText: room.topic,
-      minLines: 4,
-      maxLines: 8,
-    );
-    if (input == null) return;
-    final success = await showFutureLoadingDialog(
-      context: context,
-      future: () => room.setDescription(input),
-    );
-    if (success.error == null) {
-      showAppToast(
-        context,
-        room.isChannel
-            ? L10n.of(context).channelDescriptionHasBeenChanged
-            : room.isSpace
-            ? L10n.of(context).companyDescriptionHasBeenChanged
-            : L10n.of(context).chatDescriptionHasBeenChanged,
-        tone: AppToastTone.success,
-      );
-    }
+    await editRoomTopicDialog(context, room);
   }
 
   void setAvatarAction() async {

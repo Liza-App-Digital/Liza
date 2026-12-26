@@ -8,13 +8,20 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/media_qoe_session.dart';
+import 'package:liza/utils/playback_correlation.dart';
 import 'package:liza/widgets/mxc_image.dart';
 import 'bot_interactive_content.dart';
 
 /// Backend заменяется в host-тестах, сам lifecycle и дерево — продовые.
 abstract class InlineVideoSession {
   Widget buildVideo();
-  Future<void> open(Event event, {required bool loop, required bool muted});
+  Future<void> open(
+    Event event, {
+    required bool loop,
+    required bool muted,
+    String? attemptId,
+  });
   Future<void> dispose();
 }
 
@@ -33,6 +40,7 @@ class _MediaKitSession implements InlineVideoSession {
     Event event, {
     required bool loop,
     required bool muted,
+    String? attemptId,
   }) async {
     final uri = await event.getAttachmentUri().timeout(
       const Duration(seconds: 10),
@@ -45,13 +53,17 @@ class _MediaKitSession implements InlineVideoSession {
       loop ? PlaylistMode.single : PlaylistMode.none,
     );
     if (_disposed) return;
+    final headers = PlaybackCorrelation.buildHeaders(
+      targetUri: uri,
+      homeserverUri: event.room.client.homeserver,
+      accessToken: event.room.client.accessToken,
+      attemptId: attemptId,
+      sourceGeneration: 1,
+    );
     await _player.open(
       Media(
         uri.toString(),
-        httpHeaders: {
-          if (event.room.client.accessToken case final token?)
-            'Authorization': 'Bearer $token',
-        },
+        httpHeaders: headers.isEmpty ? null : headers,
       ),
     );
   }
@@ -103,6 +115,7 @@ class _InlineBotVideoState extends State<InlineBotVideo>
   final _visibilityKey = GlobalKey();
   Timer? _timer;
   InlineVideoSession? _session;
+  MediaQoeViewSession? _qoe;
   bool _requested = false;
   bool _foreground = true;
   bool _enabled = true;
@@ -198,15 +211,39 @@ class _InlineBotVideoState extends State<InlineBotVideo>
     _owner = this;
     final generation = ++_generation;
     InlineVideoSession? session;
+    MediaQoe.recordSurfaceOpen('inline_bot');
+    final info = widget.event.content.tryGetMap<String, Object?>('info');
+    final qoe = MediaQoeViewSession(
+      surface: 'inline_bot',
+      mime: info?['mimetype'] as String?,
+      sizeBytes: info?['size'] is int ? info!['size'] as int : null,
+      e2ee: widget.event.isAttachmentEncrypted,
+      host: widget.event.attachmentMxcUrl?.host,
+      homeserverHost: widget.event.room.client.homeserver?.host,
+      roomId: widget.event.roomId,
+      eventId: widget.event.eventId,
+    )..setPath('stream');
+    _qoe = qoe;
     try {
       session = widget.sessionFactory?.call() ?? _MediaKitSession();
       setState(() => _session = session);
       // Контроллер монтируется до открытия Media (mpv texture lifecycle).
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted || _disposed || generation != _generation) return;
-      await session.open(widget.event, loop: widget.loop, muted: widget.muted);
+      if (!mounted || _disposed || generation != _generation) {
+        qoe.finishExit(exitReason: 'disposed');
+        return;
+      }
+      qoe.markOpenIssued();
+      await session.open(
+        widget.event,
+        loop: widget.loop,
+        muted: widget.muted,
+        attemptId: qoe.attemptId,
+      );
+      qoe.markPlaybackProgress(renderSignalAvailable: false);
       if (mounted && !_disposed && generation == _generation) setState(() {});
     } catch (_) {
+      qoe.finishError(errorKind: 'inline_open_failed');
       if (session == null && _owner == this) _owner = null;
       if (mounted && !_disposed && generation == _generation) {
         setState(() => _failed = true);
@@ -216,6 +253,8 @@ class _InlineBotVideoState extends State<InlineBotVideo>
   }
 
   Future<void> _stop() async {
+    _qoe?.finishExit(exitReason: _disposed ? 'disposed' : 'close');
+    _qoe = null;
     final session = _session;
     if (session == null) return;
     ++_generation;

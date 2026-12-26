@@ -9,6 +9,7 @@ import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/room_status_extension.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 /// Окно «кто и когда прочитал сообщение» — по тапу на кластер аватарок
 /// прочтения. На десктопе (column mode) это центрированный диалог, на
@@ -199,10 +200,14 @@ class _ReadReceiptTileState extends State<_ReadReceiptTile> {
             snapshot.data ??
             fallback;
         final name = user.calcDisplayname();
+        final cachedAvatar = validAvatarUri(
+          ReaderProfileResolver.of(user.room.client).peek(user.id)?.avatarUrl,
+        );
         return ListTile(
           leading: Avatar(
-            mxContent: user.avatarUrl,
+            mxContent: validAvatarUri(user.avatarUrl) ?? cachedAvatar,
             name: name,
+            client: user.room.client,
             isHexagonal: Matrix.of(context).isAiUser(user.id),
           ),
           title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),

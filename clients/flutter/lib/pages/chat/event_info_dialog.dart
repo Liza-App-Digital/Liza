@@ -8,8 +8,8 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
 import 'package:liza/utils/date_time_extension.dart';
-import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 extension EventInfoDialogExtension on Event {
   void showInfoDialog(BuildContext context) => showAdaptiveBottomSheet(
@@ -45,10 +45,8 @@ class EventInfoDialog extends StatelessWidget {
       body: ListView(
         children: [
           ListTile(
-            leading: Avatar(
-              mxContent: event.senderFromMemoryOrFallback.avatarUrl,
-              name: event.senderFromMemoryOrFallback.calcDisplayname(),
-              client: event.room.client,
+            leading: UserAvatar(
+              user: event.senderFromMemoryOrFallback,
               presenceUserId: event.senderId,
               isHexagonal: Matrix.of(context).isAiUser(event.senderId),
             ),

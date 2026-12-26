@@ -13,14 +13,20 @@
 // - AC-6: MessageDissolveTile проигрывает рассыпание, плавно схлопывает высоту,
 //         вызывает onCompleted и освобождает ui.Image на всех платформах;
 // - AC-7: ChatEventList переводит удаляемое сообщение в MessageDissolveTile,
-//         убирает без следа по завершении и восстанавливает при rollback.
+//         убирает без следа по завершении и восстанавливает при rollback;
+// - AC-8: отредактированное последнее сообщение (m.replace) отображается в
+//         превью списка чатов, а при удалённом/скрытом хвосте и пустой БД
+//         RoomPreviewFallback догружает живой фолбэк с сервера (с учётом его
+//         последней правки) и поддерживает оптимистичный откат.
 
 // ignore_for_file: depend_on_referenced_packages
 
+import 'dart:convert';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 import 'package:provider/provider.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
@@ -140,8 +146,28 @@ Future<ui.Image> _solidImage(int width, int height, Color color) async {
   return image;
 }
 
+class _MessagesFakeMatrixApi extends FakeMatrixApi {
+  Map<String, Object?>? Function(http.Request request)? onMessages;
+
+  @override
+  Future<http.Response> mockIntercept(http.Request request) async {
+    if (request.method == 'GET' && request.url.path.endsWith('/messages')) {
+      final payload = onMessages?.call(request);
+      if (payload != null) {
+        return http.Response(
+          jsonEncode(payload),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+    }
+    return super.mockIntercept(request);
+  }
+}
+
 void main() {
   late Client client;
+  late _MessagesFakeMatrixApi api;
 
   setUp(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -150,7 +176,8 @@ void main() {
     await AppSettings.init(loadWebConfigFile: false);
     // Даже при сохранённом false в старых настройках следов быть не должно.
     await AppSettings.hideRedactedEvents.setItem(false);
-    client = await prepareTestClient(loggedIn: true);
+    api = _MessagesFakeMatrixApi();
+    client = await prepareTestClient(loggedIn: true, httpClient: api);
     client.backgroundSync = false;
   });
 
@@ -311,6 +338,292 @@ void main() {
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(minutes: 1));
+      },
+    );
+
+    // AC:RL-silent-message-delete/8
+    testWidgets(
+      'отредактированное последнее сообщение (m.replace) показывает новый текст на всех платформах',
+      (tester) async {
+        for (final entry in <({String id, String? chatType, bool direct})>[
+          (id: '!edit-dm:example.invalid', chatType: null, direct: true),
+          (id: '!edit-group:example.invalid', chatType: null, direct: false),
+          (
+            id: '!edit-chan:example.invalid',
+            chatType: channelChatType,
+            direct: false,
+          ),
+        ]) {
+          final room = makeRoom(id: entry.id, chatType: entry.chatType);
+          const peer = '@nadya:example.invalid';
+          room.setState(
+            Event(
+              eventId: '\$m-peer-${entry.id}',
+              senderId: peer,
+              originServerTs: DateTime(2026, 12, 1),
+              type: EventTypes.RoomMember,
+              content: const {'membership': 'join', 'displayname': 'Надя'},
+              room: room,
+              stateKey: peer,
+            ),
+          );
+          if (entry.direct) {
+            client.accountData['m.direct'] = BasicEvent(
+              type: 'm.direct',
+              content: {
+                peer: [entry.id],
+              },
+            );
+          }
+          room.lastEvent = Event(
+            eventId: '\$edit-${entry.id}',
+            senderId: client.userID!,
+            originServerTs: DateTime.fromMillisecondsSinceEpoch(3000),
+            type: EventTypes.Message,
+            content: const {
+              'msgtype': MessageTypes.Text,
+              'body': '* проверяю в чем дело',
+              'm.new_content': {
+                'msgtype': MessageTypes.Text,
+                'body': 'проверяю в чем дело',
+              },
+              'm.relates_to': {
+                'rel_type': RelationshipTypes.edit,
+                'event_id': r'$orig',
+              },
+            },
+            room: room,
+            status: EventStatus.synced,
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              locale: const Locale('ru'),
+              localizationsDelegates: L10n.localizationsDelegates,
+              supportedLocales: L10n.supportedLocales,
+              home: liza_matrix.Matrix(
+                clients: [client],
+                store: AppSettings.store,
+                child: Scaffold(body: ChatListItem(room, onTap: () {})),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+
+          expect(
+            find.textContaining('проверяю в чем дело'),
+            findsOneWidget,
+            reason: 'чат ${entry.id} не должен показывать «Пока нет сообщений»',
+          );
+          expect(find.textContaining('Пока нет сообщений'), findsNothing);
+          expect(find.textContaining('* проверяю'), findsNothing);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(minutes: 1));
+        }
+      },
+      variant: _allPlatforms,
+    );
+
+    // AC:RL-silent-message-delete/8
+    testWidgets(
+      'холодная БД: при удалённом последнем сообщении фолбэк догружается с сервера с последней правкой и без сиротских правок',
+      (tester) async {
+        const roomId = '!cold-db:example.invalid';
+        api.onMessages = (_) => {
+          'start': 't1',
+          'end': 't0',
+          'chunk': [
+            // Сиротская правка удалённого сообщения — не должна воскрешать его.
+            {
+              'type': EventTypes.Message,
+              'event_id': r'$orphan-edit',
+              'room_id': roomId,
+              'sender': client.userID!,
+              'origin_server_ts': 4000,
+              'content': {
+                'msgtype': MessageTypes.Text,
+                'body': '* удалённый текст',
+                'm.new_content': {
+                  'msgtype': MessageTypes.Text,
+                  'body': 'удалённый текст',
+                },
+                'm.relates_to': {
+                  'rel_type': RelationshipTypes.edit,
+                  'event_id': r'$del',
+                },
+              },
+            },
+            // Удалённое последнее сообщение.
+            {
+              'type': EventTypes.Message,
+              'event_id': r'$del',
+              'room_id': roomId,
+              'sender': client.userID!,
+              'origin_server_ts': 3000,
+              'content': <String, Object?>{},
+              'unsigned': {
+                'redacted_because': {
+                  'type': EventTypes.Redaction,
+                  'event_id': r'$red',
+                  'sender': client.userID!,
+                  'origin_server_ts': 3500,
+                  'redacts': r'$del',
+                  'content': <String, Object?>{},
+                },
+              },
+            },
+            // Правка предыдущего живого сообщения.
+            {
+              'type': EventTypes.Message,
+              'event_id': r'$prev-edit',
+              'room_id': roomId,
+              'sender': client.userID!,
+              'origin_server_ts': 2500,
+              'content': {
+                'msgtype': MessageTypes.Text,
+                'body': '* исправленное предыдущее',
+                'm.new_content': {
+                  'msgtype': MessageTypes.Text,
+                  'body': 'исправленное предыдущее',
+                },
+                'm.relates_to': {
+                  'rel_type': RelationshipTypes.edit,
+                  'event_id': r'$prev',
+                },
+              },
+            },
+            // Оригинал предыдущего живого сообщения.
+            {
+              'type': EventTypes.Message,
+              'event_id': r'$prev',
+              'room_id': roomId,
+              'sender': client.userID!,
+              'origin_server_ts': 2000,
+              'content': {
+                'msgtype': MessageTypes.Text,
+                'body': 'старое до правки',
+              },
+            },
+          ],
+        };
+
+        final room = makeRoom(id: roomId);
+        room.lastEvent = makeMessage(room, r'$del', redacted: true, ts: 3000);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('ru'),
+            localizationsDelegates: L10n.localizationsDelegates,
+            supportedLocales: L10n.supportedLocales,
+            home: liza_matrix.Matrix(
+              clients: [client],
+              store: AppSettings.store,
+              child: Scaffold(body: ChatListItem(room, onTap: () {})),
+            ),
+          ),
+        );
+        await tester.runAsync(() async {
+          for (var i = 0; i < 40; i++) {
+            final res = RoomPreviewFallback.resolve(
+              room,
+              pickPreview: previewEventFrom,
+            );
+            if (!res.pending) break;
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.textContaining('исправленное предыдущее'), findsOneWidget);
+        expect(find.textContaining('удалённый текст'), findsNothing);
+        expect(find.textContaining('старое до правки'), findsNothing);
+        expect(find.textContaining('Пока нет сообщений'), findsNothing);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(minutes: 1));
+      },
+    );
+
+    // AC:RL-silent-message-delete/8
+    test(
+      'оптимистичный откат удаления отредактированного lastEvent держится до и после sync и сбрасывается через clear',
+      () {
+        final room = makeRoom(id: '!opt-edit-del:example.invalid');
+        final older = makeMessage(room, r'$older', body: 'Старое', ts: 1000);
+        final editLast = Event(
+          eventId: r'$edit-last',
+          senderId: client.userID!,
+          originServerTs: DateTime.fromMillisecondsSinceEpoch(2500),
+          type: EventTypes.Message,
+          content: const {
+            'msgtype': MessageTypes.Text,
+            'body': '* новое после правки',
+            'm.new_content': {
+              'msgtype': MessageTypes.Text,
+              'body': 'новое после правки',
+            },
+            'm.relates_to': {
+              'rel_type': RelationshipTypes.edit,
+              'event_id': r'$orig-last',
+            },
+          },
+          room: room,
+        );
+        room.lastEvent = editLast;
+
+        // До удаления — показывается само отредактированное событие.
+        expect(
+          RoomPreviewFallback.resolve(
+            room,
+            pickPreview: previewEventFrom,
+          ).event?.eventId,
+          r'$edit-last',
+        );
+
+        // Оптимистичное удаление: превью сразу откатывается на $older.
+        RoomPreviewFallback.record(
+          room,
+          redactedEventId: r'$edit-last',
+          targetEventId: r'$orig-last',
+          fallback: older,
+          optimistic: true,
+        );
+        expect(
+          RoomPreviewFallback.resolve(
+            room,
+            pickPreview: previewEventFrom,
+          ).event?.eventId,
+          r'$older',
+        );
+
+        // После /sync SDK заменяет room.lastEvent на redacted-оригинал $orig-last:
+        // кэш совпадает по targetEventId без повторного запроса.
+        room.lastEvent = makeMessage(
+          room,
+          r'$orig-last',
+          redacted: true,
+          ts: 2000,
+        );
+        final afterSync = RoomPreviewFallback.resolve(
+          room,
+          pickPreview: previewEventFrom,
+        );
+        expect(afterSync.pending, isFalse);
+        expect(afterSync.event?.eventId, r'$older');
+
+        // Rollback через clear восстанавливает живой lastEvent.
+        room.lastEvent = editLast;
+        RoomPreviewFallback.clear(room, redactedEventId: r'$edit-last');
+        expect(
+          RoomPreviewFallback.resolve(
+            room,
+            pickPreview: previewEventFrom,
+          ).event?.eventId,
+          r'$edit-last',
+        );
       },
     );
   });

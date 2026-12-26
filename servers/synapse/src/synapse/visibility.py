@@ -41,6 +41,7 @@ from synapse.events.snapshot import EventContext
 from synapse.events.utils import clone_event, prune_event
 from synapse.handlers.liza_history_access import (
     HISTORY_IMPORT_AUTHOR_FIELD,
+    clone_event_with_legacy_imported_voice,
     get_assistant_admitted_rooms,
     get_history_import_event_access,
     get_imported_event_ids,
@@ -260,7 +261,11 @@ async def filter_and_transform_events_for_client(
 
         # Copy the event before updating the unsigned data: this shouldn't be persisted
         # to the cache!
-        cloned = clone_event(filtered)
+        cloned = (
+            clone_event_with_legacy_imported_voice(filtered)
+            if filter_send_to_client
+            else clone_event(filtered)
+        )
         cloned.unsigned[EventUnsignedContentFields.MEMBERSHIP] = user_membership
         imported_author = imported_authors.get(cloned.event_id)
         if imported_author is not None and IMPORT_FIELD in cloned.content:

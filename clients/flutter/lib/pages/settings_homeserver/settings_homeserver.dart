@@ -19,7 +19,10 @@ class SettingsHomeserverController extends State<SettingsHomeserver> {
   Future<({String name, String version, Uri federationBaseUrl})>
   fetchServerInfo() async {
     final client = Matrix.of(context).client;
-    final domain = client.userID!.domain!;
+    final domain = client.userID?.domain?.trim() ?? '';
+    if (domain.isEmpty) {
+      throw StateError('Missing homeserver domain');
+    }
     final httpClient = client.httpClient;
     var federationBaseUrl = Uri(host: domain, port: 8448, scheme: 'https');
     try {
@@ -27,7 +30,13 @@ class SettingsHomeserverController extends State<SettingsHomeserver> {
         Uri.https(domain, '/.well-known/matrix/server'),
       ).timeout(const Duration(seconds: 15));
       final serverWellKnown = jsonDecode(serverWellKnownResult.body);
-      federationBaseUrl = Uri.https(serverWellKnown['m.server']);
+      final rawServer = serverWellKnown is Map
+          ? serverWellKnown['m.server']
+          : null;
+      if (rawServer is String && rawServer.trim().isNotEmpty) {
+        final parsed = Uri.https(rawServer.trim());
+        if (parsed.host.isNotEmpty) federationBaseUrl = parsed;
+      }
     } catch (e, s) {
       Logs().w(
         'Unable to fetch federation base uri. Use $federationBaseUrl',

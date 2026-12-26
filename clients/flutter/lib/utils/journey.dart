@@ -121,6 +121,24 @@ abstract final class Journey {
     'census': {'ok'},
     'sync_stall': {'recovered', 'unresolved', 'abandoned_unknown'},
     'keyboard_orphan': {'clean', 'restored', 'hidden', 'stuck'},
+    'call_link': {
+      'consistent',
+      'missing_local',
+      'stale_local',
+      'mismatch',
+      'probe_failed',
+    },
+    'ghost_rooms': {
+      'consistent',
+      'confirmed',
+      'removed',
+      'resynced',
+      'probe_failed',
+      'aborted_limit',
+    },
+    'room_create': {'created', 'failed', 'orphan_cleaned'},
+    'company_action': {'ok', 'denied', 'failed'},
+    'contour_switch': {'to_mirror', 'to_primary', 'mirror_failed'},
   };
 
   /// Типы без `abandoned_unknown`: открытая запись при смерти процесса стала
@@ -150,6 +168,11 @@ abstract final class Journey {
     'stories_feed_ux': 4,
     'sync_stall': 50,
     'keyboard_orphan': 100,
+    'call_link': 100,
+    'ghost_rooms': 20,
+    'room_create': 100,
+    'company_action': 100,
+    'contour_switch': 100,
   };
 
   static final _counts = <String, int>{};

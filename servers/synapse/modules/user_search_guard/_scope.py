@@ -1,6 +1,7 @@
 """Определение компании из состояния Matrix и правила приглашений первого этапа."""
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -8,6 +9,8 @@ from urllib.parse import quote
 from synapse.api.errors import SynapseError
 
 from ._company import domain_of
+
+logger = logging.getLogger(__name__)
 
 _SERVICE = frozenset({
     "botfather", "bot_father", "support", "reports", "capsules-admin", "tg-bot-adapter", "manage-admin-db",
@@ -24,7 +27,8 @@ def forbidden():
     return SynapseError(403, "Company access denied", errcode="M_FORBIDDEN")
 
 
-def unavailable():
+def unavailable(reason: str = "unspecified"):
+    logger.warning("user_search_guard: company scope unavailable reason=%s", reason)
     return SynapseError(503, "Company scope unavailable", errcode="M_UNAVAILABLE")
 
 
@@ -99,20 +103,20 @@ class Directory:
 
 def parse_registry(payload, room_id, domain, joined, denied):
     if not isinstance(payload, dict) or payload.get("space_id") != room_id:
-        raise unavailable()
+        raise unavailable("registry_invalid")
 
     def ids(name):
         values = payload.get(name)
         if not isinstance(values, list) or not all(
             isinstance(u, str) and _MXID.fullmatch(u) for u in values
         ):
-            raise unavailable()
+            raise unavailable("registry_invalid")
         return frozenset(values)
 
     registered = ids("registered")
     agents = ids("agents")
     if not agents <= registered:
-        raise unavailable()
+        raise unavailable("registry_invalid")
     agents |= frozenset(
         u for u in _NATIVE if u not in registered and u in joined and domain_of(u) == domain
     )
@@ -168,7 +172,7 @@ class CompanyScope:
         if domain == self.local:
             root = await self.module.company_root()
             if self.module._is_company and root is None:
-                raise unavailable()
+                raise unavailable("root_unconfigured")
             return root
         if domain not in self.module._federation_whitelist():
             raise forbidden()
@@ -184,7 +188,7 @@ class CompanyScope:
     async def _state(self, room_id):
         check_id(room_id)
         if await self.api._store.is_partial_state_room(room_id):
-            raise unavailable()
+            raise unavailable("partial_state")
         return await self.api.get_room_state(
             room_id, [("m.room.create", ""), ("m.space.parent", None)],
         )
@@ -205,7 +209,7 @@ class CompanyScope:
                 raise forbidden()
             state = await self._state(room_id)
         elif await self.api._store.is_partial_state_room(room_id):
-            raise unavailable()
+            raise unavailable("partial_state")
         roots = set()
         confirmed = None
         pending = [(room_id, state, frozenset())]
@@ -213,7 +217,7 @@ class CompanyScope:
         while pending:
             rid, events, trail = pending.pop()
             if rid in trail or len(seen) >= 64:
-                raise unavailable()
+                raise unavailable("cycle_or_depth")
             if rid in seen:
                 continue
             seen.add(rid)
@@ -225,20 +229,20 @@ class CompanyScope:
                 # Подтверждаем исходный чат и членство на его сервере, не
                 # запрашивая родительскую комнату от имени постороннего.
                 if rid == room_id or from_origin:
-                    raise unavailable()
+                    raise unavailable("missing_create")
                 origin = domain_of(state[("m.room.create", "")].sender)
                 if origin == self.local:
-                    raise unavailable()
+                    raise unavailable("missing_create")
                 if confirmed is None:
                     confirmed = await self._remote_scope(origin, room_id, requester)
                     if confirmed is None:
-                        raise unavailable()
+                        raise unavailable("remote_timeout")
                 roots.add(confirmed)
                 continue
             domain = domain_of(create.sender)
             is_space = create.content.get("type") == "m.space"
             if rid != room_id and not is_space:
-                raise unavailable()
+                raise unavailable("non_space_parent")
             company_root = await self.root(domain) if is_space else None
             if rid == company_root:
                 roots.add(rid)
@@ -266,7 +270,7 @@ class CompanyScope:
                     continue
                 # Несогласованный корень (например, сосед ещё не обновлён)
                 # не превращает рабочие чаты в личные.
-                raise unavailable()
+                raise unavailable("parent_unresolved")
             for parent in parents:
                 pending.append((parent, None, trail | {rid}))
         if len(roots) > 1:
@@ -275,14 +279,14 @@ class CompanyScope:
 
     async def _fetch_policy(self, room_id, domain, joined=frozenset(), pending=frozenset()):
         if not self.registry_url or not self.secret:
-            raise unavailable()
+            raise unavailable("registry_unavailable")
         try:
             payload = await self.module._http_get_json(
                 self.registry_url + "/registry/v1/company-policy?space_id=" + quote(room_id, safe=""),
                 {"X-Registry-Secret": self.secret},
             )
         except Exception as exc:
-            raise unavailable() from exc
+            raise unavailable("registry_unavailable") from exc
         directory = parse_registry(payload, room_id, domain, joined, self.module.deny_list)
         if not pending:
             return directory

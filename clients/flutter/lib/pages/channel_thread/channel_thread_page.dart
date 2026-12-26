@@ -16,6 +16,7 @@ import 'package:liza/utils/secure_screen.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 /// Потолок итераций подгрузки истории обсуждения.
 ///
@@ -577,13 +578,14 @@ class _CommentTile extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Avatar(
-              name: displayName,
-              size: 32,
-              mxContent: senderId is String
-                  ? room?.unsafeGetUserFromMemoryOrFallback(senderId).avatarUrl
-                  : null,
-            ),
+            if (room != null && senderId is String)
+              UserAvatar(
+                user: room!.unsafeGetUserFromMemoryOrFallback(senderId),
+                name: displayName,
+                size: 32,
+              )
+            else
+              Avatar(name: displayName, size: 32),
             const SizedBox(width: 10),
             Expanded(
               child: Column(

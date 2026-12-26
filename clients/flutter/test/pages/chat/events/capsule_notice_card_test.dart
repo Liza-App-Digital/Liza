@@ -436,4 +436,218 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final brightness in [Brightness.light, Brightness.dark]) {
+    testWidgets(
+      'Без решений и действий показывает блок «Тезисы» и раскрывает все тезисы ($brightness) [AC:RL-capsule-ready-card/8]',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1024, 720));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final shortEvent = _launchEvent(
+          room,
+          eventId: '\$ev_theses_short',
+          appName: 'Обзор памяти Лизы',
+          capsulePreview: {
+            'event': 'capsule.ready',
+            'started_at': '2026-12-24T16:50:00+00:00',
+            'duration_sec': 1800,
+            'participants_count': 3,
+            'annotation': 'Аннотация скрыта при наличии тезисов',
+            'theses': [
+              'Память группирует факты по общим папкам',
+              'Блок тезисов нужен для обзорных созвонов',
+            ],
+          },
+        );
+
+        await tester.pumpWidget(
+          _wrap(
+            MiniAppLaunchContent(
+              event: shortEvent,
+              textColor: Colors.black,
+              trailingTime: const Text('19:50'),
+            ),
+            brightness: brightness,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('capsule-notice-theses-section')),
+          findsOneWidget,
+        );
+        expect(find.text('ТЕЗИСЫ'), findsOneWidget);
+        expect(
+          find.text('Память группирует факты по общим папкам'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Блок тезисов нужен для обзорных созвонов'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Аннотация скрыта при наличии тезисов'),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('capsule-notice-theses-toggle')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('capsule-notice-expand-corner')),
+          findsNothing,
+        );
+
+        final longEvent = _launchEvent(
+          room,
+          eventId: '\$ev_theses_long',
+          appName: 'Архитектурный разбор',
+          capsulePreview: {
+            'event': 'capsule.ready',
+            'duration_sec': 2700,
+            'participants_count': 5,
+            'theses': [
+              'Первый ключевой тезис',
+              'Второй ключевой тезис',
+              'Третий ключевой тезис',
+              'Четвёртый ключевой тезис',
+              'Пятый ключевой тезис',
+            ],
+          },
+        );
+
+        await tester.pumpWidget(
+          _wrap(
+            MiniAppLaunchContent(
+              event: longEvent,
+              textColor: Colors.black,
+              trailingTime: const Text('19:55'),
+            ),
+            brightness: brightness,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Первый ключевой тезис'), findsOneWidget);
+        expect(find.text('Третий ключевой тезис'), findsOneWidget);
+        expect(find.text('Четвёртый ключевой тезис'), findsNothing);
+        expect(find.text('Все тезисы (5)'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('capsule-notice-expand-corner')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('capsule-notice-theses-toggle')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Четвёртый ключевой тезис'), findsOneWidget);
+        expect(find.text('Пятый ключевой тезис'), findsOneWidget);
+        expect(find.text('Свернуть'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('capsule-notice-expand-corner')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Четвёртый ключевой тезис'), findsNothing);
+        expect(find.text('Все тезисы (5)'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'Карточка с тезисами без overflow на 280 px на всех платформах [AC:RL-capsule-ready-card/8]',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(280, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final event = _launchEvent(
+        room,
+        eventId: '\$ev_theses_narrow',
+        appName: 'Обзорный созвон команды памяти Лизы без решений и действий',
+        capsulePreview: {
+          'event': 'capsule.ready',
+          'started_at': '2026-12-24T16:50:00+00:00',
+          'duration_sec': 2400,
+          'participants_count': 6,
+          'theses': [
+            'Первый развёрнутый тезис для проверки узкой ширины экрана',
+            'Второй тезис с контекстом встречи',
+            'Третий тезис о развитии продукта',
+            'Четвёртый тезис для раскрываемого списка',
+          ],
+        },
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          MiniAppLaunchContent(
+            event: event,
+            textColor: Colors.black,
+            trailingTime: const Text('19:50'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('capsule-notice-theses-toggle')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Четвёртый тезис для раскрываемого списка'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
+    'Карточка с тезисами корректна на Android, macOS и Windows [AC:RL-capsule-ready-card/8]',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(420, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final event = _launchEvent(
+        room,
+        eventId: '\$ev_theses_platforms',
+        appName: 'Синк без формальных решений',
+        capsulePreview: {
+          'event': 'capsule.ready',
+          'theses': [
+            'Тезис 1',
+            'Тезис 2',
+            'Тезис 3',
+            'Тезис 4',
+          ],
+        },
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          MiniAppLaunchContent(
+            event: event,
+            textColor: Colors.black,
+            trailingTime: const Text('19:50'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('ТЕЗИСЫ'), findsOneWidget);
+      expect(find.text('Все тезисы (4)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
 }

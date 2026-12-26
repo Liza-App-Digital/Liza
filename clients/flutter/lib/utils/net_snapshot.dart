@@ -138,7 +138,9 @@ abstract final class NetSnapshotProbe {
     var tlsAlias = 'skipped';
     if (homeIp != null) {
       tlsHome = await tlsProbe(homeIp, host);
-      final alias = EndpointSource.aliasFor(host);
+      // Проверяем SNI-алиас на том же edge Selectel (prod.hc.liza.ru),
+      // а не кросс-провайдерное зеркало VK Cloud (у того другой IP/серт).
+      final alias = EndpointSource.sameEdgeAliasFor(host);
       if (tlsHome != 'ok' && alias != null) {
         tlsAlias = await tlsProbe(homeIp, alias);
       }

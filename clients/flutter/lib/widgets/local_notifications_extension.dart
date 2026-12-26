@@ -16,6 +16,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/client_download_content_extension.dart';
 import 'package:liza/utils/forced_list_artifact.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/push_acks.dart';
@@ -30,6 +31,7 @@ import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/utils/strip_matrix_mentions.dart';
+import 'package:liza/utils/web_notification_adapter.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/utils/liza_body_with_sender.dart';
@@ -61,7 +63,7 @@ extension LocalNotificationsExtension on MatrixState {
       accountName: event.room.client.clientName,
       mediaKind: pushMediaKind(
         event.messageType,
-        isVoice: event.content.containsKey('org.matrix.msc3245.voice'),
+        isVoice: event.isVoiceAudioEvent,
       ),
       relationKind: relation.kind,
       relationTargetId: relation.targetId,
@@ -89,7 +91,7 @@ extension LocalNotificationsExtension on MatrixState {
       accountName: event.room.client.clientName,
       mediaKind: pushMediaKind(
         event.messageType,
-        isVoice: event.content.containsKey('org.matrix.msc3245.voice'),
+        isVoice: event.isVoiceAudioEvent,
       ),
       relationKind: relation.kind,
       relationTargetId: relation.targetId,
@@ -192,7 +194,7 @@ extension LocalNotificationsExtension on MatrixState {
       originServerTs: event.originServerTs,
       clientName: event.room.client.clientName,
       msgtype: event.messageType,
-      isVoice: event.content.containsKey('org.matrix.msc3245.voice'),
+      isVoice: event.isVoiceAudioEvent,
       relationKind: relation.kind,
       relationTargetId: relation.targetId,
     );
@@ -247,14 +249,12 @@ extension LocalNotificationsExtension on MatrixState {
       // жеста пользователя; звук — необязательная часть уведомления.
       unawaited(_audioPlayer.play().catchError((_) {}));
 
-      if (html.Notification.supported) {
-        html.Notification(
-          title,
-          body: body,
-          icon: thumbnailUri?.toString(),
-          tag: event.room.id,
-        );
-      }
+      WebNotificationAdapter.show(
+        title,
+        body: body,
+        icon: thumbnailUri?.toString(),
+        tag: event.room.id,
+      );
     } else if (Platform.isLinux) {
       final avatarUrl = event.room.avatar;
       final hints = [NotificationHint.soundName('message-new-instant')];
@@ -262,28 +262,33 @@ extension LocalNotificationsExtension on MatrixState {
       if (avatarUrl != null) {
         const size = notificationAvatarDimension;
         const thumbnailMethod = ThumbnailMethod.crop;
-        // Pre-cache so that we can later just set the thumbnail uri as icon:
-        final data = await client.downloadMxcCached(
-          avatarUrl,
-          width: size,
-          height: size,
-          thumbnailMethod: thumbnailMethod,
-          isThumbnail: true,
-          rounded: true,
-        );
-
-        final image = decodeImage(data);
-        if (image != null) {
-          final realData = image.getBytes(order: ChannelOrder.rgba);
-          hints.add(
-            NotificationHint.imageData(
-              image.width,
-              image.height,
-              realData,
-              hasAlpha: true,
-              channels: 4,
-            ),
+        try {
+          // Pre-cache so that we can later just set the thumbnail uri as icon:
+          final data = await client.downloadMxcCached(
+            avatarUrl,
+            width: size,
+            height: size,
+            thumbnailMethod: thumbnailMethod,
+            isThumbnail: true,
+            rounded: true,
           );
+
+          final image = decodeImage(data);
+          if (image != null) {
+            final realData = image.getBytes(order: ChannelOrder.rgba);
+            hints.add(
+              NotificationHint.imageData(
+                image.width,
+                image.height,
+                realData,
+                hasAlpha: true,
+                channels: 4,
+              ),
+            );
+          }
+        } catch (e, s) {
+          // Отказ загрузки аватара не должен срывать показ самого уведомления.
+          Logs().d('Unable to load avatar for Linux notification', e, s);
         }
       }
       final notification = await linuxNotifications!.notify(
@@ -398,7 +403,7 @@ extension LocalNotificationsExtension on MatrixState {
         }
       }
       final localRequestId = pushNotificationId(roomClient.clientName, roomId);
-      final voice = event.content.containsKey('org.matrix.msc3245.voice');
+      final voice = event.isVoiceAudioEvent;
       void diagnostic(String stage, [String? outcome]) {
         unawaited(
           NativePushDiagnostics.recordLocal(

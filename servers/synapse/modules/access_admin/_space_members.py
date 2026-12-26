@@ -12,6 +12,7 @@ import json
 import logging
 
 from ._logic import (
+    CHANNEL_STORIES_OF_KEY,
     CHAT_TYPE_KEY,
     LEGACY_STORIES_KEY,
     MODERATOR_POWER_LEVEL,
@@ -276,11 +277,18 @@ class SpaceMembersBuilder:
         # `or "chat"` превращал сигнал "скрыть" в валидную группу
         # (Important, ревью round 1).
         groups: dict[str, str] = {}
-        for room_id, _name, room_type in meta_rows:
+        for room_id, name, room_type in meta_rows:
             create_content = create_content_by_room.get(room_id, {})
             chat_type = create_content.get(CHAT_TYPE_KEY)
             legacy_stories = create_content.get(LEGACY_STORIES_KEY) is True
-            group = classify_room(room_type, chat_type, legacy_stories=legacy_stories)
+            channel_stories_of = create_content.get(CHANNEL_STORIES_OF_KEY)
+            group = classify_room(
+                room_type,
+                chat_type,
+                legacy_stories=legacy_stories,
+                channel_stories_of=channel_stories_of,
+                room_name=name,
+            )
             if group is not None:
                 groups[room_id] = group
 
@@ -296,7 +304,8 @@ class SpaceMembersBuilder:
         names = {room_id: name for room_id, name in names.items() if room_id in groups}
         return rows, names, groups
 
-    async def collect(self, root_id: str) -> list[dict]:
+    async def collect_room_ids(self, root_id: str) -> list[str]:
+        """Все room_id активного поддерева пространства (включая корень)."""
         # Иерархию раскрываем послойно: дети следующего уровня известны
         # только после запроса по текущему. known — множество: дедуп ВНУТРИ
         # построения фронта, а не после — иначе комната, достижимая двумя
@@ -332,7 +341,10 @@ class SpaceMembersBuilder:
                 MAX_SPACE_ROOMS,
             )
 
-        room_ids = collect_space_room_ids(edges, root_id)[:MAX_SPACE_ROOMS]
+        return collect_space_room_ids(edges, root_id)[:MAX_SPACE_ROOMS]
+
+    async def collect(self, root_id: str) -> list[dict]:
+        room_ids = await self.collect_room_ids(root_id)
         rows, names, groups = await self._fetch_members(room_ids)
         return build_space_members(
             rows, root_id=root_id, room_names=names, room_groups=groups

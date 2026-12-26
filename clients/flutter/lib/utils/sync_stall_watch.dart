@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart' show AppLifecycleState;
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/http_stack.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/media_qoe_session.dart';
@@ -183,7 +184,11 @@ class SyncStallWatch {
       Logs().w(
         '[sync-stall] sync не проходит ${_stalledMs ~/ 1000} с (стек $stack)',
       );
-      _base = {'stack_start': stack, 'first_sync': !_firstSyncDone};
+      _base = {
+        'stack_start': stack,
+        'first_sync': !_firstSyncDone,
+        'route_mode': FailoverState.isOnMirror ? 'mirror' : 'primary',
+      };
       final attempt = _attempt = Journey.start(
         'sync_stall',
         stage: 'stalled',

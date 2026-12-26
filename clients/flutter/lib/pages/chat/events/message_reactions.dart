@@ -10,10 +10,10 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/emoji_history_store.dart';
 import 'package:liza/utils/read_marker_logic.dart';
 import 'package:liza/utils/update_policy.dart';
-import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/mxc_image.dart';
+import 'package:liza/widgets/user_avatar.dart';
 
 /// До скольких реагировавших одним эмодзи показываем аватарками, дальше число.
 const int kReactionAvatarsMax = 3;
@@ -74,7 +74,7 @@ List<Widget> _buildChips(
     RelationshipTypes.reaction,
   );
   final reactionMap = <String, _ReactionEntry>{};
-  final client = Matrix.of(context).client;
+  final roomClient = event.room.client;
 
   for (final e in allReactionEvents) {
     final key = e.content
@@ -113,7 +113,7 @@ List<Widget> _buildChips(
         count: r.count,
         reacted: r.reacted,
         reactors: r.reactors ?? const [],
-        client: client,
+        client: roomClient,
         onTap: !canInteract || (r.reacted && !canRedactOwnReaction)
             ? null
             : () {
@@ -152,10 +152,7 @@ List<Widget> _buildChips(
               },
         onLongPress: () async {
           HapticFeedback.heavyImpact();
-          await _AdaptableReactorsDialog(
-            client: client,
-            reactionEntry: r,
-          ).show(context);
+          await _AdaptableReactorsDialog(reactionEntry: r).show(context);
         },
       ),
     ),
@@ -212,11 +209,9 @@ class _Reaction extends StatelessWidget {
           for (var i = 0; i < reactors.length; i++)
             Positioned(
               left: i * kSeenAvatarStep.toDouble(),
-              child: Avatar(
-                mxContent: reactors[i].avatarUrl,
-                name: reactors[i].calcDisplayname(),
+              child: UserAvatar(
+                user: reactors[i],
                 size: kSeenAvatarSize,
-                client: client,
                 isHexagonal: Matrix.of(context).isAiUser(reactors[i].id),
               ),
             ),
@@ -235,6 +230,7 @@ class _Reaction extends StatelessWidget {
         mainAxisSize: .min,
         children: <Widget>[
           MxcImage(
+            client: client,
             uri: Uri.parse(reactionKey),
             width: 20,
             height: 20,
@@ -311,10 +307,9 @@ class _ReactionEntry {
 }
 
 class _AdaptableReactorsDialog extends StatelessWidget {
-  final Client? client;
   final _ReactionEntry? reactionEntry;
 
-  const _AdaptableReactorsDialog({this.client, this.reactionEntry});
+  const _AdaptableReactorsDialog({this.reactionEntry});
 
   Future<bool?> show(BuildContext context) => showAdaptiveDialog(
     context: context,
@@ -333,10 +328,9 @@ class _AdaptableReactorsDialog extends StatelessWidget {
         children: <Widget>[
           for (final reactor in reactionEntry!.reactors!)
             Chip(
-              avatar: Avatar(
-                mxContent: reactor.avatarUrl,
+              avatar: UserAvatar(
+                user: reactor,
                 name: reactor.displayName,
-                client: client,
                 presenceUserId: reactor.stateKey,
                 isHexagonal: Matrix.of(
                   context,

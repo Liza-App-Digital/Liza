@@ -12,6 +12,9 @@ CHAT_TYPE_STORIES = "stories"
 CHAT_TYPE_DISCUSSION = "channel_discussion"
 
 LEGACY_STORIES_KEY = "com.liza.stories"
+CHANNEL_STORIES_OF_KEY = "com.liza.channel.stories_of"
+LEGACY_STORIES_ROOM_NAME = "Stories"
+STORIES_ROOM_NAME_PREFIX = "Stories - "
 TOPOLOGY_STATE_TYPE = "com.liza.chat.topology"
 
 LEVEL_ADMIN = "admin"
@@ -52,11 +55,21 @@ def power_from_content(content: dict | None, user_id: str) -> int:
     return default if isinstance(default, int) else 0
 
 
+def is_stories_room_name(name: str | None) -> bool:
+    """Технические имена сторис-комнат (legacy 'Stories' и 'Stories - <user>')."""
+    return isinstance(name, str) and (
+        name == LEGACY_STORIES_ROOM_NAME
+        or name.startswith(STORIES_ROOM_NAME_PREFIX)
+    )
+
+
 def classify_room(
     room_type: str | None,
     chat_type: str | None,
     *,
     legacy_stories: bool = False,
+    channel_stories_of=None,
+    room_name: str | None = None,
 ) -> str | None:
     """Группа комнаты для досье, либо None если комнату не показываем.
 
@@ -69,6 +82,8 @@ def classify_room(
     """
     if chat_type in (CHAT_TYPE_STORIES, CHAT_TYPE_DISCUSSION):
         return None
+    if channel_stories_of is not None:
+        return None
     if room_type == ROOM_TYPE_SPACE:
         return "space"
     if room_type == ROOM_TYPE_CHANNEL:
@@ -76,7 +91,7 @@ def classify_room(
     # Легаси-ключ проверяем ПОСЛЕ room_type: сторисы — всегда комнаты с
     # room_type = NULL, а space/канал с этим ключом означал бы потерю
     # пространства из досье.
-    if legacy_stories:
+    if legacy_stories or is_stories_room_name(room_name):
         return None
     # Неизвестный room_type не теряем: тихое исчезновение комнаты из досье
     # хуже лишней строки — админ не узнает, что членство существует.

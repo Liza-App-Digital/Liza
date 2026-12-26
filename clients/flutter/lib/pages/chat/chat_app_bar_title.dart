@@ -53,6 +53,7 @@ class ChatAppBarTitle extends StatelessWidget {
             tag: 'content_banner',
             child: Avatar(
               mxContent: room.avatar,
+              client: room.client,
               name: displayname,
               size: 32,
               isDeleted: isDeletedBot,

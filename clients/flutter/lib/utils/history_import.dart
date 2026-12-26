@@ -12,6 +12,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/utils/history_import_encryption.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart'
     show downloadWithRangeResume;
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/secure_storage.dart';
 
 part 'history_import_memory.dart';

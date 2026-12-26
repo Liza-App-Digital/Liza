@@ -17,7 +17,10 @@ from synapse.api.errors import NotFoundError, SynapseError
 from synapse.appservice import ApplicationService
 from synapse.events import EventBase
 from synapse.events.utils import SerializeEventConfig
-from synapse.handlers.liza_history_access import is_protected_history_room
+from synapse.handlers.liza_history_access import (
+    is_assistant_user,
+    is_protected_history_room,
+)
 from synapse.handlers.liza_history_import_content import (
     IMPORT_FIELD,
     MEDIA_SLOTS,
@@ -215,7 +218,10 @@ class LizaHistoryImport:
     async def _is_federated_copy(
         self, target: RoomSnapshot, audience: set[str]
     ) -> bool:
-        has_remote_members = any(not self.hs.is_mine_id(member) for member in audience)
+        has_remote_members = any(
+            not self.hs.is_mine_id(member) and not is_assistant_user(member)
+            for member in audience
+        )
         if await is_protected_history_room(self.store, target.room_id):
             if has_remote_members:
                 raise _problem(

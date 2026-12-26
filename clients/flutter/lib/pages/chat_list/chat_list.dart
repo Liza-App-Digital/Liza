@@ -39,6 +39,7 @@ import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_text_input_dialog.dart';
 import 'package:liza/widgets/avatar.dart';
+import 'package:liza/widgets/company_actions_menu.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/share_scaffold_dialog.dart';
 import 'package:liza/widgets/update_read_only_bar.dart';
@@ -491,6 +492,10 @@ class ChatListController extends State<ChatList>
       case SpaceActions.details:
         await space.postLoad();
         if (mounted) context.push('/rooms/$spaceId/details/info');
+        return;
+      case SpaceActions.editDescription:
+        await space.postLoad();
+        if (mounted) await editRoomTopicDialog(context, space);
         return;
       case SpaceActions.newSubspace:
         final name = await showAddRoomNameDialog(context, AddRoomType.subspace);

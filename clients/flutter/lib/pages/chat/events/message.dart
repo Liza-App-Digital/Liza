@@ -32,6 +32,7 @@ import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/member_actions_popup_menu_button.dart';
 import 'package:liza/widgets/read_version_witness.dart';
+import 'package:liza/widgets/user_avatar.dart';
 import 'package:liza/widgets/user_role_badge.dart';
 import 'package:liza/widgets/member_room_role.dart';
 import '../../../config/app_config.dart';
@@ -899,6 +900,7 @@ class Message extends StatelessWidget {
                                     : isChannelPost(event)
                                     ? Avatar(
                                         mxContent: event.room.avatar,
+                                        client: event.room.client,
                                         name: event.room
                                             .getLocalizedDisplayname(
                                               MatrixLocals(L10n.of(context)),
@@ -924,9 +926,8 @@ class Message extends StatelessWidget {
                                           final user =
                                               snapshot.data ??
                                               event.displayAuthorFromMemory;
-                                          return Avatar(
-                                            mxContent: user.avatarUrl,
-                                            name: user.calcDisplayname(),
+                                          return UserAvatar(
+                                            user: user,
                                             onTap: readOnly
                                                 ? null
                                                 : () =>

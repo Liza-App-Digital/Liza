@@ -48,6 +48,7 @@ class CapsulePreviewData {
   final int? participantsCount;
   final String? annotation;
   final List<String> decisions;
+  final List<String> theses;
   final List<CapsulePreviewAction> actions;
 
   const CapsulePreviewData({
@@ -57,6 +58,7 @@ class CapsulePreviewData {
     this.participantsCount,
     this.annotation,
     this.decisions = const [],
+    this.theses = const [],
     this.actions = const [],
   });
 
@@ -90,6 +92,13 @@ class CapsulePreviewData {
           if (item is String && item.trim().isNotEmpty) item.trim(),
     ];
 
+    final rawTheses = raw['theses'];
+    final theses = <String>[
+      if (rawTheses is List)
+        for (final item in rawTheses)
+          if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+
     final rawActions = raw['actions'];
     final actions = <CapsulePreviewAction>[
       if (rawActions is List)
@@ -104,6 +113,7 @@ class CapsulePreviewData {
       participantsCount: optInt('participants_count'),
       annotation: optStr('annotation'),
       decisions: decisions,
+      theses: theses,
       actions: actions,
     );
   }
@@ -334,9 +344,21 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
         ? _buildMeta(l10n, preview, legacy.legacyDate)
         : '';
     final decisions = preview?.decisions ?? const <String>[];
+    final theses = preview?.theses ?? const <String>[];
     final annotation = preview?.annotation;
     final actions = preview?.actions ?? const <CapsulePreviewAction>[];
-    final fallbackSubtitle = decisions.isEmpty && (annotation?.isEmpty ?? true)
+    final showTheses = decisions.isEmpty && theses.isNotEmpty;
+    final hasExpandableActions = actions.isNotEmpty;
+    final hasExpandableTheses =
+        !hasExpandableActions &&
+        showTheses &&
+        theses.length > _maxVisibleDecisions;
+    final canExpand = hasExpandableActions || hasExpandableTheses;
+    final visibleTheses = _expanded && hasExpandableTheses
+        ? theses
+        : theses.take(_maxVisibleDecisions).toList();
+    final fallbackSubtitle =
+        decisions.isEmpty && !showTheses && (annotation?.isEmpty ?? true)
         ? cleanLaunchSubtitle(
             body: widget.event.body,
             title: widget.appName,
@@ -428,12 +450,14 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                         ],
                       ),
                     ),
-                    if (actions.isNotEmpty) ...[
+                    if (canExpand) ...[
                       const SizedBox(width: 6),
                       Tooltip(
                         message: _expanded
                             ? l10n.capsuleNoticeCollapseTooltip
-                            : l10n.capsuleNoticeExpandTooltip,
+                            : (hasExpandableActions
+                                  ? l10n.capsuleNoticeExpandTooltip
+                                  : l10n.capsuleNoticeThesesExpandTooltip),
                         child: InkWell(
                           key: const ValueKey('capsule-notice-expand-corner'),
                           borderRadius: BorderRadius.circular(999),
@@ -477,7 +501,7 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                   ),
                 ),
 
-                // Суть: до 3 решений, либо аннотация, либо очищенная подпись
+                // Суть: до 3 решений, либо тезисы, либо аннотация, либо очищенная подпись
                 if (decisions.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
@@ -507,6 +531,63 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                                   child: Text(
                                     item,
                                     maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      height: 1.4,
+                                      color: tokens.fg,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  )
+                else if (showTheses)
+                  Padding(
+                    key: const ValueKey('capsule-notice-theses-section'),
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          l10n.capsuleNoticeThesesHeader.toUpperCase(),
+                          key: const ValueKey('capsule-notice-theses-header'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.4,
+                            color: tokens.mut,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        for (final item in visibleTheses)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 7),
+                                  child: Container(
+                                    width: 5,
+                                    height: 5,
+                                    decoration: BoxDecoration(
+                                      color: tokens.primary,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: Text(
+                                    item,
+                                    maxLines: _expanded && hasExpandableTheses
+                                        ? 4
+                                        : 2,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 13.5,
@@ -590,7 +671,7 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                   decoration: BoxDecoration(
                     border: Border(top: BorderSide(color: tokens.bd)),
                   ),
-                  child: actions.isNotEmpty
+                  child: canExpand
                       ? Wrap(
                           alignment: WrapAlignment.spaceBetween,
                           crossAxisAlignment: WrapCrossAlignment.center,
@@ -598,8 +679,10 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                           runSpacing: 8,
                           children: [
                             OutlinedButton(
-                              key: const ValueKey(
-                                'capsule-notice-actions-toggle',
+                              key: ValueKey(
+                                hasExpandableActions
+                                    ? 'capsule-notice-actions-toggle'
+                                    : 'capsule-notice-theses-toggle',
                               ),
                               onPressed: () =>
                                   setState(() => _expanded = !_expanded),
@@ -617,11 +700,17 @@ class _CapsuleNoticeCardState extends State<CapsuleNoticeCard> {
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               ),
                               child: Text(
-                                _expanded
-                                    ? l10n.capsuleNoticeActionsHide
-                                    : l10n.capsuleNoticeActionsButton(
-                                        actions.length,
-                                      ),
+                                hasExpandableActions
+                                    ? (_expanded
+                                          ? l10n.capsuleNoticeActionsHide
+                                          : l10n.capsuleNoticeActionsButton(
+                                              actions.length,
+                                            ))
+                                    : (_expanded
+                                          ? l10n.capsuleNoticeCollapseTooltip
+                                          : l10n.capsuleNoticeThesesButton(
+                                              theses.length,
+                                            )),
                                 style: const TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w600,

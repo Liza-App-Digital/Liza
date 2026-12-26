@@ -26,6 +26,7 @@ import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/transcription_error_text.dart';
 import 'package:liza/utils/transcription_service.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import '../../../utils/matrix_sdk_extensions/event_extension.dart';
 import '../../../widgets/liza_app.dart';
 import '../../../widgets/matrix.dart';
@@ -103,8 +104,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
   String? _transcriptionText;
   bool _isTranscribing = false;
 
-  bool get _isVoiceMessage =>
-      widget.event.content.containsKey('org.matrix.msc3245.voice');
+  bool get _isVoiceMessage => widget.event.isVoiceAudioEvent;
 
   late final MatrixState matrix;
   ScaffoldMessengerState? _scaffoldMessenger;
@@ -157,7 +157,7 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
                     '/rooms/${widget.event.room.id}?event=${widget.event.eventId}',
                   ),
                   child: Text(
-                    '🎙️ ${audioPlayer.position.minuteSecondString} / ${audioPlayer.duration?.minuteSecondString} - ${widget.event.senderFromMemoryOrFallback.calcDisplayname()}',
+                    '🎙️ ${audioPlayer.position.minuteSecondString} / ${audioPlayer.duration?.minuteSecondString} - ${widget.event.historyAuthorLabel ?? widget.event.displayAuthorFromMemory.calcDisplayname()}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),

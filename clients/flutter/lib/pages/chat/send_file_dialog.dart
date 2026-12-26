@@ -28,7 +28,7 @@ import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/media_dimensions.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/monitoring.dart';
-import 'package:liza/utils/mp4_faststart.dart';
+import 'package:liza/utils/mp4_send_prep.dart';
 import 'package:liza/utils/mpv_property.dart';
 import 'package:liza/utils/other_party_can_receive.dart';
 import 'package:liza/utils/pending_send_echo.dart';
@@ -538,10 +538,13 @@ class SendFileDialogState extends State<SendFileDialog> {
                 }
               }
               if (_isDesktop && file is MatrixVideoFile) {
-                final fast = Mp4Faststart.process(file.bytes);
-                if (fast != null) {
+                final prep = Mp4SendPrep.prepareFast(
+                  file.bytes,
+                  sendAsFile: false,
+                );
+                if (!identical(prep.bytes, file.bytes)) {
                   file = MatrixVideoFile(
-                    bytes: fast,
+                    bytes: prep.bytes,
                     name: file.name,
                     mimeType: file.mimeType,
                     width: file.width,
@@ -1027,14 +1030,15 @@ Future<void> executeAttachmentSend({
       }
 
       if (isDesktop && file is MatrixVideoFile) {
-        final fast = Mp4Faststart.process(file.bytes);
-        if (fast != null) {
+        final prep = Mp4SendPrep.prepareFast(file.bytes, sendAsFile: false);
+        if (!identical(prep.bytes, file.bytes)) {
           Logs().i(
-            'Faststart: moov перенесён в начало для ${file.name} '
-            '(${file.bytes.length} байт)',
+            'Mp4SendPrep: faststart moov перенесён в начало для ${file.name} '
+            '(${file.bytes.length} байт, codec=${prep.inspection.videoCodecFourcc}, '
+            'hdr=${prep.inspection.isHighBitDepthOrHdr}, rot=${prep.inspection.rotationDegrees})',
           );
           file = MatrixVideoFile(
-            bytes: fast,
+            bytes: prep.bytes,
             name: file.name,
             mimeType: file.mimeType,
             width: file.width,

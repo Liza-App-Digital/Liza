@@ -73,18 +73,36 @@ class UserRoleBadge extends StatelessWidget {
         role.code != UserRoleService.developerRole &&
         !hideRoleCodes.contains(role.code);
     if (!showBadge && !developer) return const SizedBox.shrink();
+    final colorScheme = Theme.of(context).colorScheme;
     final mark = developer
-        ? Text(
-            L10n.of(context).developerMarkLetter,
-            semanticsLabel: L10n.of(context).developerRoleLabel,
-            style: TextStyle(
-              color: Theme.of(context).brightness == Brightness.dark
-                  ? Colors.red.shade300
-                  : Colors.red.shade800,
-              fontSize: fontSize + 2,
-              fontWeight: FontWeight.bold,
-            ),
-          )
+        ? () {
+            final l10n = L10n.of(context);
+            return Semantics(
+              label: l10n.developerRoleLabel,
+              excludeSemantics: true,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colorScheme.onSurface,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1,
+                  ),
+                  child: Text(
+                    l10n.developerMarkLetter,
+                    style: TextStyle(
+                      color: colorScheme.surface,
+                      fontSize: fontSize + 1,
+                      fontWeight: FontWeight.bold,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }()
         : null;
     if (!showBadge) {
       return Padding(padding: margin ?? EdgeInsets.zero, child: mark);

@@ -782,7 +782,20 @@ class _MxcImageState extends State<MxcImage> {
         _tryLoad(attempt);
         return;
       }
-      if (attempt >= _maxRetries) {
+      if (e is InvalidMxcUriException && e.isPermanent) {
+        Logs().w(
+          'MxcImage: permanent invalid MXC (${e.reason}), skipping retries',
+        );
+        setState(() => _failed = true);
+        widget.onFailed?.call();
+        return;
+      }
+      final permanentAvatarNotFound =
+          widget.isAvatar &&
+          e is MediaDownloadException &&
+          (e.statusCode == 404 || e.statusCode == 410);
+      final maxRetries = permanentAvatarNotFound ? 1 : _maxRetries;
+      if (attempt >= maxRetries) {
         Logs().w(
           'MxcImage: giving up after ${attempt + 1} attempts for '
           '${widget.uri ?? widget.cacheKey ?? widget.event?.eventId}',

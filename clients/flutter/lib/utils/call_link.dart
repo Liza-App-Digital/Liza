@@ -1,6 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/journey.dart';
+import 'package:liza/utils/net_error_class.dart';
+
 /// «Ссылка на созвон» чата — room state `io.element.call_link` (`{"url": …}`;
 /// `{}` — ссылку сняли). Пишет только клиент (`ChatDetailsController`).
 ///
@@ -22,9 +25,12 @@ class CallLink {
 
   static const eventType = 'io.element.call_link';
 
-  /// Не чаще раза в [_ttl] на комнату, если не `force`: один GET на открытие чата.
+  /// Не чаще раза в [_ttl] на `(аккаунт, комната)`, если не `force`: один GET
+  /// на открытие чата, с изоляцией по аккаунтам (globalBacklog CALL-LINK).
   static const _ttl = Duration(minutes: 5);
   static final Map<String, DateTime> _checkedAt = {};
+
+  static String _checkKey(Room room) => '${room.client.clientName}|${room.id}';
 
   @visibleForTesting
   static void resetChecksForTest() => _checkedAt.clear();
@@ -45,7 +51,8 @@ class CallLink {
   /// экрану нужна перерисовка. Сбой сети/таймаут — `false`, показанное не
   /// затирается.
   static Future<bool> sync(Room room, {bool force = false}) async {
-    final last = _checkedAt[room.id];
+    final key = _checkKey(room);
+    final last = _checkedAt[key];
     if (!force && last != null && DateTime.now().difference(last) < _ttl) {
       return false;
     }
@@ -57,28 +64,45 @@ class CallLink {
     } on MatrixException catch (e) {
       // Ответ сервера окончательный (напр. M_FORBIDDEN в превью/инвайте) —
       // до истечения TTL не переспрашиваем; сеть/таймаут ниже — повтор сразу.
-      _checkedAt[room.id] = DateTime.now();
+      _checkedAt[key] = DateTime.now();
       if (e.errcode != 'M_NOT_FOUND') {
         Logs().w('CallLink: не удалось прочитать состояние', e);
+        Journey.record('call_link', 'probe_failed', {
+          if (e.response?.statusCode case final int code) 'http_status': code,
+          'err_class': netErrorClass(e),
+        });
         return false;
       }
       return _apply(room, const {});
     } catch (e, s) {
       Logs().w('CallLink: сбой запроса состояния', e, s);
+      Journey.record('call_link', 'probe_failed', {
+        'err_class': netErrorClass(e),
+      });
       return false;
     }
-    _checkedAt[room.id] = DateTime.now();
+    _checkedAt[key] = DateTime.now();
     return _apply(room, content);
   }
 
   static bool _apply(Room room, Map<String, Object?> content) {
     // Сравниваем в одной нормализации с urlOf, иначе ссылка с пробелами или
     // не-http «расходилась» бы с сервером на каждой сверке.
+    final before = urlOf(room);
     final next = _normalize(content['url']);
-    if (next == urlOf(room)) return false;
+    final outcome = before == next
+        ? 'consistent'
+        : before == null
+        ? 'missing_local'
+        : next == null
+        ? 'stale_local'
+        : 'mismatch';
+    // Фиксируем исход сверки ДО самовосстановления (без URL и roomId).
+    Journey.record('call_link', outcome);
+    if (next == before) return false;
     Logs().w(
       'CallLink: локальное состояние расходилось с сервером '
-      '(было ${urlOf(room) == null ? "пусто" : "ссылка"}, '
+      '(было ${before == null ? "пусто" : "ссылка"}, '
       'на сервере ${next == null ? "пусто" : "ссылка"}) — исправлено',
     );
     room.setState(

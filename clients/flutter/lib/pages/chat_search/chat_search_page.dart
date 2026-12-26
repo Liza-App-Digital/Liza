@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/pages/chat_search/chat_search_view.dart';
+import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/widgets/matrix.dart';
 
 class ChatSearchPage extends StatefulWidget {
@@ -95,7 +96,7 @@ class ChatSearchController extends State<ChatSearchPage>
           searchFunc: (event) =>
               event.messageType == MessageTypes.File ||
               (event.messageType == MessageTypes.Audio &&
-                  !event.content.containsKey('org.matrix.msc3245.voice')),
+                  !event.isVoiceAudioEvent),
           nextBatch: filesNextBatch,
         );
         if (!mounted) return;

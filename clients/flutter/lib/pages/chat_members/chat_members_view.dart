@@ -93,7 +93,7 @@ class ChatMembersView extends StatelessWidget {
         title: Text(
           controller.companyRoster
               ? controller.companyMemberCount == null
-                    ? L10n.of(context).companyRosterTitle
+                    ? L10n.of(context).manageMembers
                     : L10n.of(
                         context,
                       ).countParticipants(controller.companyMemberCount!)
@@ -280,21 +280,6 @@ class ChatMembersView extends StatelessWidget {
                                 .toList(),
                           ),
                         ),
-                        if (!controller.companyRoster &&
-                            controller.membershipFiltersReady &&
-                            !controller.filterBaseEmpty)
-                          MemberFilterCheckboxes(
-                            serverName: controller.companyServerName,
-                            spaceName: controller.spaceLabel,
-                            isSpace: room.isSpace,
-                            isCompanyRoot: controller.isCompanyRoom,
-                            showServer: controller.serverFilterUseful,
-                            showCompany: controller.companyFilterUseful,
-                            onServerOnly: controller.onServerOnly,
-                            inCompanyOnly: controller.inCompanyOnly,
-                            onServerChanged: controller.setOnServerOnly,
-                            onCompanyChanged: controller.setInCompanyOnly,
-                          ),
                         // Тумблер «показать скрытых» — только тому, кто вправе
                         // скрывать (PL>=99), и только если скрытые вообще есть.
                         if (room.canHideMembers && hiddenIds.isNotEmpty)
@@ -404,7 +389,15 @@ class ChatMembersView extends StatelessWidget {
 
     return AccessAdminPanel(
       dossier: dossier,
+      userId: userId,
       onToggleActive: () => controller.toggleAccountActive(userId),
+      onChangeRole: (entry, level) =>
+          controller.changeDossierRole(userId, entry, level),
+      onKickFromRoom: (entry) => controller.kickFromDossierRoom(userId, entry),
+      onRemoveFromCompany: controller.canRemoveFromCompany(userId)
+          ? () => controller.removeFromCompany(userId)
+          : null,
+      busyRoomIds: controller.busyDossierRoomsFor(userId),
     );
   }
 }

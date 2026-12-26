@@ -16,7 +16,6 @@ import 'package:matrix/matrix.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:universal_html/html.dart' as html;
 import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:liza/utils/emoji_history_store.dart';
@@ -32,6 +31,7 @@ import 'package:liza/utils/push_contract.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
+import 'package:liza/utils/apns_push_service.dart';
 import 'package:liza/utils/app_badge.dart';
 import 'package:liza/utils/session_health_metrics.dart';
 import 'package:liza/utils/unseen_messages.dart';
@@ -52,7 +52,9 @@ import 'package:liza/utils/network_recovery_trigger.dart';
 import 'package:liza/utils/net_snapshot.dart';
 import 'package:liza/utils/reach_probe.dart';
 import 'package:liza/utils/sync_stall_watch.dart';
+import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/failed_send_retry_service.dart';
+import 'package:liza/utils/mirror_manifest.dart';
 import 'package:liza/utils/ghost_room_prune.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_client_resolver.dart';
@@ -66,6 +68,9 @@ import 'package:liza/pages/chat/events/audio_autoplay_service.dart';
 import 'package:liza/utils/transcription_service.dart';
 import 'package:liza/utils/user_handle_service.dart';
 import 'package:liza/utils/user_role_service.dart';
+import 'package:liza/utils/session_key_request_coordinator.dart';
+import 'package:liza/utils/web_audio_cache.dart';
+import 'package:liza/utils/web_notification_adapter.dart';
 import 'package:liza/utils/version_gate_service.dart';
 import 'package:liza/utils/update_policy.dart';
 import 'package:liza/utils/update_read_only_http_client.dart';
@@ -730,6 +735,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         // Хост miniApp глобален и держит Room вышедшего клиента — закрываем,
         // иначе после выхода висит приложение чужой сессии.
         MiniAppManager.instance.closeForClient(c);
+        WebAudioCache.instance.clearForClient(c.clientName);
+        SessionKeyRequestCoordinator.instance.clearForClient(c.clientName);
+        backgroundPush?.clearSystemBannerState(c.clientName);
         _cancelSubs(c.clientName);
         _pushContract?.detach(c, logout: true);
         _lastRemovedClient = c;
@@ -936,7 +944,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         PlatformInfos.isMacOS) {
       c.onSync.stream.first.then((s) {
         if (PlatformInfos.isWeb) {
-          html.Notification.requestPermission();
+          unawaited(WebNotificationAdapter.requestPermissionIfNeeded());
         }
         onNotification[name] ??= c.onNotification.stream.listen(
           showLocalNotification,
@@ -1211,13 +1219,36 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     createVoipPlugin();
 
     // Оживление после смены сети без сворачивания приложения (Wi-Fi <-> LTE):
-    // пересоздаём HTTP-клиенты, чтобы sync-loop не бился в мёртвые сокеты.
-    // Только mobile (внутри триггера) — на desktop/macOS refresh вреден.
+    // пересоздаём HTTP-клиенты, чтобы sync-loop не бился в мёртвые сокеты, и
+    // немедленно перепроверяем основной контур Selectel при выходе из белых списков.
     _networkRecoveryTrigger = NetworkRecoveryTrigger(
       stream: Connectivity().onConnectivityChanged,
-      onRefresh: _refreshHttpClients,
+      onRefresh: () {
+        _refreshHttpClients();
+        FailoverState.onNetworkChanged();
+      },
       isMobile: PlatformInfos.isMobile,
     )..start();
+
+    // Синхронизация состояния белого контура и карты зеркал в App Group
+    // (iOS/macOS NSE, LABA-3215) при старте, смене контура и обновлении mirrors.json.
+    void syncNativeMirrors() {
+      final hosts = [
+        for (final c in widget.clients)
+          if (c.homeserver != null && c.homeserver!.host.isNotEmpty)
+            c.homeserver!.host,
+      ];
+      unawaited(
+        ApnsPushService.saveMirrorRouting(
+          active: FailoverState.isOnMirror,
+          mirrorMap: EndpointSource.resolvedMirrorMap(hosts),
+        ),
+      );
+    }
+
+    FailoverState.onStateChanged = syncNativeMirrors;
+    MirrorManifestStore.instance.onUpdated = syncNativeMirrors;
+    syncNativeMirrors();
 
     // Sync стоит на экране дольше минуты — событие «Эталона» `sync_stall` с
     // причиной и переход на другой HTTP-стек, если тот проходит (инцидент

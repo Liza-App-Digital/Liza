@@ -5,8 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/chat_members/company_dossier_filter.dart';
+import 'package:liza/pages/chat_members/remove_from_company_dialog.dart';
 import 'package:liza/utils/access_admin_service.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -32,7 +35,10 @@ class ChatMembersPage extends StatefulWidget {
 
 class ChatMembersController extends State<ChatMembersPage> {
   int _loadVersion = 0;
-  bool get companyRoster => widget.companyRoster && _isSpaceRoom;
+  bool get companyRoster {
+    if (!mounted) return widget.companyRoster;
+    return _isSpaceRoom && (widget.companyRoster || isCompanyRoom);
+  }
   int? get companyMemberCount =>
       members?.where((m) => !_isHiddenForViewer(m.id)).length;
   List<User>? members;
@@ -220,6 +226,7 @@ class ChatMembersController extends State<ChatMembersPage> {
   AccessAdminService? _accessService;
   final Map<String, AccessDossier> _dossiers = {};
   final Set<String> _loadingDossiers = {};
+  final Map<String, Set<String>> _busyDossierRooms = {};
   String? expandedAccessUserId;
   final Map<String, Object?> accessErrors = {};
 
@@ -235,6 +242,17 @@ class ChatMembersController extends State<ChatMembersPage> {
   AccessDossier? dossierFor(String userId) => _dossiers[userId];
 
   bool isDossierLoading(String userId) => _loadingDossiers.contains(userId);
+
+  Set<String> busyDossierRoomsFor(String userId) =>
+      _busyDossierRooms[userId] ?? const {};
+
+  bool canRemoveFromCompany(String userId) {
+    final client = Matrix.of(context).client;
+    final room = client.getRoomById(widget.roomId);
+    if (room == null || !room.isSpace) return false;
+    if (userId == client.userID || !room.canKick) return false;
+    return room.getPowerLevelByUserId(userId).level < room.ownPowerLevel.level;
+  }
 
   AccessAdminService get _access =>
       _accessService ??= AccessAdminService(() => Matrix.of(context).client);
@@ -252,8 +270,24 @@ class ChatMembersController extends State<ChatMembersPage> {
   Future<void> _loadDossier(String userId) async {
     setState(() => _loadingDossiers.add(userId));
     try {
-      final dossier = await _access.fetchDossier(userId);
+      final client = Matrix.of(context).client;
+      final space = client.getRoomById(widget.roomId);
+      final isSpace = space != null && space.isSpace;
+      final rawDossier = await _access.fetchDossier(
+        userId,
+        spaceId: isSpace ? widget.roomId : null,
+      );
       if (!mounted) return;
+      final dossier = isSpace
+          ? filterDossierForCompany(
+              dossier: rawDossier,
+              space: space,
+              client: client,
+              extraSubtreeIds:
+                  spaceMembers[userId]?.elevatedRooms.map((r) => r.roomId) ??
+                  const [],
+            )
+          : rawDossier;
       setState(() => _dossiers[userId] = dossier);
     } catch (e, s) {
       Logs().w('Не удалось загрузить досье доступов', e, s);
@@ -262,6 +296,242 @@ class ChatMembersController extends State<ChatMembersPage> {
     } finally {
       if (mounted) setState(() => _loadingDossiers.remove(userId));
     }
+  }
+
+  void _setDossierRoomBusy(String userId, String roomId, bool busy) {
+    setState(() {
+      final set = _busyDossierRooms.putIfAbsent(userId, () => <String>{});
+      if (busy) {
+        set.add(roomId);
+      } else {
+        set.remove(roomId);
+        if (set.isEmpty) _busyDossierRooms.remove(userId);
+      }
+    });
+  }
+
+  void _updateDossierEntryRole(
+    String userId,
+    String roomId,
+    int newPowerLevel,
+  ) {
+    final current = _dossiers[userId];
+    if (current == null) return;
+    final newAccessLevel = accessLevelFromPower(newPowerLevel);
+    List<DossierEntry> mapList(List<DossierEntry> list) => list
+        .map(
+          (e) => e.roomId == roomId
+              ? e.copyWith(level: newAccessLevel, powerLevel: newPowerLevel)
+              : e,
+        )
+        .toList(growable: false);
+    setState(() {
+      _dossiers[userId] = current.copyWith(
+        spaces: mapList(current.spaces),
+        channels: mapList(current.channels),
+        bots: mapList(current.bots),
+        chats: mapList(current.chats),
+      );
+    });
+  }
+
+  void _removeDossierEntry(String userId, String roomId) {
+    final current = _dossiers[userId];
+    if (current == null) return;
+    List<DossierEntry> filterOut(List<DossierEntry> list) =>
+        list.where((e) => e.roomId != roomId).toList(growable: false);
+    setState(() {
+      _dossiers[userId] = current.copyWith(
+        spaces: filterOut(current.spaces),
+        channels: filterOut(current.channels),
+        bots: filterOut(current.bots),
+        chats: filterOut(current.chats),
+      );
+    });
+  }
+
+  Future<void> changeDossierRole(
+    String userId,
+    DossierEntry entry,
+    int newPowerLevel,
+  ) async {
+    final client = Matrix.of(context).client;
+    final room = client.getRoomById(entry.roomId);
+    if (room == null || room.membership != Membership.join) return;
+
+    final messenger = AppToastMessenger.of(context);
+    final successLabel = L10n.of(context).accessRoleChanged;
+    _setDossierRoomBusy(userId, entry.roomId, true);
+    try {
+      await room.postLoad();
+      if (newPowerLevel >= adminPowerLevel) {
+        await promoteMemberToAdmin(room, userId);
+      } else {
+        await room.setPower(userId, newPowerLevel);
+      }
+      if (!mounted) return;
+      _updateDossierEntryRole(userId, entry.roomId, newPowerLevel);
+      messenger.show(successLabel, tone: AppToastTone.success);
+      if (entry.roomId == widget.roomId) {
+        refreshMembers();
+      } else {
+        unawaited(_loadSpaceMembers());
+      }
+    } catch (e, s) {
+      Logs().w('Не удалось изменить роль $userId в ${entry.roomId}', e, s);
+      if (mounted) {
+        messenger.show(
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
+      }
+    } finally {
+      if (mounted) _setDossierRoomBusy(userId, entry.roomId, false);
+    }
+  }
+
+  Future<void> kickFromDossierRoom(String userId, DossierEntry entry) async {
+    final client = Matrix.of(context).client;
+    final room = client.getRoomById(entry.roomId);
+    if (room == null || room.membership != Membership.join) return;
+
+    final l10n = L10n.of(context);
+    final userName = _dossiers[userId]?.displayName ?? userId;
+    final roomName =
+        entry.name ?? room.getLocalizedDisplayname(MatrixLocals(l10n));
+
+    final confirmed = await showOkCancelAlertDialog(
+      context: context,
+      title: l10n.accessKickConfirmTitle,
+      message: l10n.accessKickConfirmMessage(userName, roomName),
+      okLabel: l10n.accessKickAction,
+      cancelLabel: l10n.cancel,
+      isDestructive: true,
+    );
+    if (confirmed != OkCancelResult.ok || !mounted) return;
+
+    final messenger = AppToastMessenger.of(context);
+    final successLabel = l10n.accessKickSuccess(userName, roomName);
+    _setDossierRoomBusy(userId, entry.roomId, true);
+    try {
+      await room.kick(userId);
+      if (!mounted) return;
+      _removeDossierEntry(userId, entry.roomId);
+      messenger.show(successLabel, tone: AppToastTone.success);
+      unawaited(_loadSpaceMembers());
+    } catch (e, s) {
+      Logs().w('Не удалось исключить $userId из ${entry.roomId}', e, s);
+      if (mounted) {
+        messenger.show(
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
+      }
+    } finally {
+      if (mounted) _setDossierRoomBusy(userId, entry.roomId, false);
+    }
+  }
+
+  Future<void> removeFromCompany(String userId) async {
+    final client = Matrix.of(context).client;
+    final space = client.getRoomById(widget.roomId);
+    if (space == null || !space.isSpace) return;
+
+    final l10n = L10n.of(context);
+    final userName = _dossiers[userId]?.displayName ?? userId;
+    final companyName = spaceLabel.isNotEmpty
+        ? spaceLabel
+        : space.getLocalizedDisplayname(MatrixLocals(l10n));
+
+    final mode = await showRemoveFromCompanyDialog(
+      context,
+      userName: userName,
+      companyName: companyName,
+    );
+    if (mode == null || !mounted) return;
+
+    final messenger = AppToastMessenger.of(context);
+    final dossier = _dossiers[userId];
+    var failedChildCount = 0;
+
+    final result = await showFutureLoadingDialog(
+      context: context,
+      future: () async {
+        if (mode == CompanyRemovalMode.full) {
+          final allowed = companyDossierAllowedRoomIds(
+            space,
+            client,
+            extraSubtreeIds:
+                spaceMembers[userId]?.elevatedRooms.map((r) => r.roomId) ??
+                const [],
+          );
+          final childIds = <String>{
+            if (dossier != null)
+              for (final entry in [
+                ...dossier.channels,
+                ...dossier.bots,
+                ...dossier.chats,
+                ...dossier.spaces,
+              ])
+                if (entry.roomId != space.id && allowed.contains(entry.roomId))
+                  entry.roomId,
+            for (final roomId in allowed)
+              if (roomId != space.id)
+                if (client.getRoomById(roomId) case final child?)
+                  if (child.membership == Membership.join &&
+                      child.getParticipants().any(
+                        (u) => u.id == userId && u.membership == Membership.join,
+                      ))
+                    roomId,
+          };
+
+          for (final childId in childIds) {
+            final child = client.getRoomById(childId);
+            if (child == null ||
+                child.membership != Membership.join ||
+                !child.canKick ||
+                child.getPowerLevelByUserId(userId).level >=
+                    child.ownPowerLevel.level) {
+              failedChildCount++;
+              continue;
+            }
+            try {
+              await child.kick(userId);
+            } catch (e, s) {
+              Logs().w(
+                'removeFromCompany: не удалось исключить $userId из $childId',
+                e,
+                s,
+              );
+              failedChildCount++;
+            }
+          }
+        }
+        await space.kick(userId);
+      },
+    );
+    if (result.error != null || !mounted) return;
+
+    setState(() {
+      if (expandedAccessUserId == userId) expandedAccessUserId = null;
+      _dossiers.remove(userId);
+    });
+    if (mode == CompanyRemovalMode.full) {
+      messenger.show(
+        failedChildCount == 0
+            ? l10n.accessRemovedFromCompanyFull(userName)
+            : l10n.accessRemovedFromCompanyPartial(userName, failedChildCount),
+        tone: failedChildCount == 0
+            ? AppToastTone.success
+            : AppToastTone.info,
+      );
+    } else {
+      messenger.show(
+        l10n.accessRemovedFromCompanyOnly(userName),
+        tone: AppToastTone.success,
+      );
+    }
+    refreshMembers();
   }
 
   Future<void> toggleAccountActive(String userId) async {

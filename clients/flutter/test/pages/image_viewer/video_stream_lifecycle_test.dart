@@ -19,7 +19,9 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/image_viewer/carousel_video_controls.dart';
 import 'package:liza/pages/image_viewer/video_player.dart';
 import 'package:liza/utils/e2ee_media_proxy.dart';
+import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/pending_send_echo.dart';
+import '../../utils/media_qoe_test_support.dart';
 import '../../utils/test_client.dart';
 
 class _Backend extends PlatformPlayer {
@@ -636,6 +638,7 @@ void main() {
       await mount(tester, event);
       final backend = backends.single;
       backend.frame();
+      backend.position(const Duration(milliseconds: 200));
       await tester.pump();
       cacheSpeed = '0';
       cacheDuration = '0';
@@ -686,11 +689,15 @@ void main() {
   }
 
   testWidgets(
-    'недоступные свойства и неподвижное видео завершаются за 67 секунд',
+    'недоступные свойства и неподвижное видео завершаются за 67 секунд (runtime stall после старта)',
     (tester) async {
       final logStart = Logs().outputEvents.length;
       readOverride = (_, _) async => null;
       await mount(tester, video());
+      // Видео уже стартовало (runtime stall, не зависший старт 20/35 с).
+      backends.single.frame();
+      backends.single.position(const Duration(seconds: 1));
+      await tester.pump();
       for (var i = 0; i < 67; i++) {
         await tester.pump(const Duration(seconds: 1));
       }
@@ -726,6 +733,13 @@ void main() {
       cacheDuration = '0';
       pausedForCache = 'yes';
       await mount(tester, video());
+      if (chunkInterval >= 20) {
+        // Интервал 59 с между чанками проверяется во время воспроизведения (runtime),
+        // тогда как холодный старт без единого байта ограничивается стартап-бюджетом 20/35 с.
+        backends.single.frame();
+        backends.single.position(const Duration(seconds: 1));
+        await tester.pump();
+      }
       for (var second = 1; second <= 240; second++) {
         if (second % chunkInterval == 0) {
           received += 4096;
@@ -743,7 +757,10 @@ void main() {
           reason: 'секунда $second, upstream=$received',
         );
       }
-      expect(backends.single.state.position, Duration.zero);
+      expect(
+        backends.single.state.position,
+        chunkInterval >= 20 ? const Duration(seconds: 1) : Duration.zero,
+      );
       expect(backends.single.commands, isNot(contains('stop')));
       expect(backends.single.opens, 1);
       await unmount(tester);
@@ -762,6 +779,10 @@ void main() {
     cacheDuration = '0';
     pausedForCache = 'yes';
     await mount(tester, video());
+    // Runtime stall проверяется после старта (холодный старт ограничен 20/35 с).
+    backends.single.frame();
+    backends.single.position(const Duration(seconds: 1));
+    await tester.pump();
     for (var second = 1; second <= 118; second++) {
       await tester.pump(const Duration(seconds: 1));
     }
@@ -801,6 +822,7 @@ void main() {
     expect(state.rebufferEpisodes, 0, reason: 'startup не rebuffer');
     pausedForCache = 'no';
     backends.single.frame();
+    backends.single.position(const Duration(milliseconds: 200));
     await tester.pump(const Duration(seconds: 2));
     pausedForCache = 'yes';
     for (var tick = 0; tick < 6; tick++) {
@@ -896,12 +918,7 @@ void main() {
       }
       // AC:RL-video-stream-progress-and-lifecycle/6
       // AC:RL-video-stream-progress-and-lifecycle/16
-      expect(
-        downloadClients,
-        1,
-        reason: 'существующий initial fallback не удалён',
-      );
-      expect(downloads, 0, reason: 'SDK без native crypto отказывает до HTTP');
+      // P0-3: E2EE initial fallback идёт строго через E2eeStreamingFallback (с SHA-256).
       expect(error, findsOneWidget);
       expect(backends, hasLength(2));
       for (final backend in backends) {
@@ -1140,6 +1157,7 @@ void main() {
     await mount(tester, event);
     final backend = backends.single;
     backend.frame();
+    backend.position(const Duration(milliseconds: 200));
     await tester.pump();
     await tester.pumpWidget(app(event, active: false));
     // Эхо ранее отправленной play-команды, затем реальная pause-команда.
@@ -1240,4 +1258,112 @@ void main() {
       await unmount(tester);
     },
   );
+
+  group('QoE v2 интеграция EventVideoPlayer (P0-1, P0-2, AC-01, AC-14, AC-15, AC-21, AC-29)', () {
+    testWidgets(
+      'P0-1 / AC-01, AC-29: width > 0 при vo-configured=no ИЛИ vo-configured=yes с estimated-frame-number=0 НЕ даёт rendered/success',
+      (tester) async {
+        for (final pair in [('no', '5'), ('yes', '0')]) {
+          final sink = RecordingSink();
+          final prevSink = MediaQoe.sink;
+          MediaQoe.sink = sink;
+          readOverride = (_, prop) async => switch (prop) {
+            'vo-configured' => pair.$1,
+            'estimated-frame-number' => pair.$2,
+            'demuxer-cache-duration' => '0',
+            'cache-speed' => '0',
+            'paused-for-cache' => 'no',
+            _ => null,
+          };
+          await mount(tester, video(encrypted: false));
+          backends.single.frame();
+          backends.single.position(const Duration(seconds: 2));
+          await tester.pump();
+          await unmount(tester);
+          MediaQoe.sink = prevSink;
+          expect(sink.finishes, isNotEmpty);
+          final fin = sink.finishes.last;
+          expect(fin['outcome'], isNot('success'), reason: 'pair=$pair');
+          expect(fin['frame_evidence'], isNot('rendered'), reason: 'pair=$pair');
+          expect(fin.containsKey('ttff_ms'), isFalse, reason: 'pair=$pair');
+          backends.clear();
+        }
+      },
+    );
+
+    testWidgets(
+      'P0-2: width > 0 с position=0 (чёрный экран без прогресса) завершается по бюджету и НЕ висит 40 с',
+      (tester) async {
+        readOverride = (_, prop) async => switch (prop) {
+          'vo-configured' => 'no',
+          'estimated-frame-number' => '0',
+          'demuxer-cache-duration' => '0',
+          'cache-speed' => '0',
+          'paused-for-cache' => 'no',
+          _ => null,
+        };
+        await mount(tester, video(encrypted: false));
+        backends.single.frame();
+        await tester.pump();
+        for (var s = 1; s <= 25; s++) {
+          await tester.pump(const Duration(seconds: 1));
+          if (error.evaluate().isNotEmpty) break;
+        }
+        expect(error, findsOneWidget);
+        await unmount(tester);
+      },
+    );
+
+    testWidgets(
+      'P0-1 / AC-14: vo-configured=yes + estimated-frame-number>0 даёт rendered и подтверждённый ttff_ms',
+      (tester) async {
+        final sink = RecordingSink();
+        final prevSink = MediaQoe.sink;
+        MediaQoe.sink = sink;
+        addTearDown(() => MediaQoe.sink = prevSink);
+
+        readOverride = (_, prop) async => switch (prop) {
+          'vo-configured' => 'yes',
+          'estimated-frame-number' => '2',
+          'demuxer-cache-duration' => '5',
+          'cache-speed' => '100000',
+          'paused-for-cache' => 'no',
+          _ => null,
+        };
+        await mount(tester, video(encrypted: false));
+        backends.single.frame();
+        backends.single.position(const Duration(milliseconds: 200));
+        await tester.pump();
+        await unmount(tester);
+        expect(sink.finishes, isNotEmpty);
+        final fin = sink.finishes.last;
+        expect(fin['outcome'], 'success');
+        expect(fin['frame_evidence'], 'rendered');
+        expect(fin['ttff_ms'], isA<int>());
+      },
+    );
+
+    testWidgets(
+      'P0-2 / AC-15, AC-21: мёртвый старт без прогресса активирует fallback на 9 с и завершается до 35 с',
+      (tester) async {
+        final sink = RecordingSink();
+        final prevSink = MediaQoe.sink;
+        MediaQoe.sink = sink;
+        addTearDown(() => MediaQoe.sink = prevSink);
+
+        readOverride = (_, _) async => null;
+        await mount(tester, video());
+        for (var s = 1; s <= 35; s++) {
+          await tester.pump(const Duration(seconds: 1));
+          if (s == 9) await flush(tester);
+          if (error.evaluate().isNotEmpty) break;
+        }
+        expect(error, findsOneWidget);
+        expect(backends.length, greaterThanOrEqualTo(2));
+        expect(sink.finishes, isNotEmpty);
+        expect(sink.finishes.last['swapped'], isTrue);
+        await unmount(tester);
+      },
+    );
+  });
 }

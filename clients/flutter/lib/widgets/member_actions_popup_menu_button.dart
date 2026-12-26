@@ -12,11 +12,11 @@ import 'package:liza/utils/invite_with_timeout.dart';
 import 'adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'adaptive_dialogs/show_text_input_dialog.dart';
 import 'adaptive_dialogs/user_dialog.dart';
-import 'avatar.dart';
 import 'future_loading_dialog.dart';
 import 'matrix.dart';
 import 'member_action_scope.dart';
 import 'member_power_level_actions.dart';
+import 'user_avatar.dart';
 import 'user_identifier.dart';
 import 'package:liza/widgets/app_toast.dart';
 
@@ -95,9 +95,9 @@ void showMemberActionsPopupMenu({
         child: Row(
           spacing: 12.0,
           children: [
-            Avatar(
+            UserAvatar(
+              user: user,
               name: displayname,
-              mxContent: user.avatarUrl,
               presenceUserId: user.id,
               presenceBackgroundColor: theme.colorScheme.surfaceContainer,
               storyRing: Matrix.of(context).isAiUser(user.id)

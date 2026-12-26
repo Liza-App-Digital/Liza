@@ -6265,6 +6265,18 @@
   "@capsuleNoticeExpandTooltip": {},
   "capsuleNoticeCollapseTooltip": "Свернуть",
   "@capsuleNoticeCollapseTooltip": {},
+  "capsuleNoticeThesesHeader": "Тезисы",
+  "@capsuleNoticeThesesHeader": {},
+  "capsuleNoticeThesesButton": "Все тезисы ({count})",
+  "@capsuleNoticeThesesButton": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "capsuleNoticeThesesExpandTooltip": "Показать все тезисы",
+  "@capsuleNoticeThesesExpandTooltip": {},
   "archiveChatAction": "В архив",
   "@archiveChatAction": {},
   "unarchiveChatAction": "Вернуть из архива",
@@ -6406,5 +6418,105 @@
   "sendAsFilesOption": "Отправить как файлы",
   "@sendAsFilesOption": {},
   "addMoreAction": "Добавить",
-  "@addMoreAction": {}
+  "@addMoreAction": {},
+  "manageMembers": "Управление участниками",
+  "@manageMembers": {},
+  "accessKickAction": "Исключить",
+  "@accessKickAction": {},
+  "accessKickConfirmTitle": "Исключить из чата?",
+  "@accessKickConfirmTitle": {},
+  "accessKickConfirmMessage": "Исключить {userName} из «{roomName}»?",
+  "@accessKickConfirmMessage": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "roomName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessKickSuccess": "{userName} исключён из «{roomName}»",
+  "@accessKickSuccess": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "roomName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRoleChanged": "Роль обновлена",
+  "@accessRoleChanged": {},
+  "accessRemoveFromCompany": "Удалить из компании",
+  "@accessRemoveFromCompany": {},
+  "accessRemoveFromCompanyMessage": "Выберите, что сделать с доступом {userName} в «{companyName}»:",
+  "@accessRemoveFromCompanyMessage": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "companyName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemoveFromCompanyFullTitle": "Удалить полностью",
+  "@accessRemoveFromCompanyFullTitle": {},
+  "accessRemoveFromCompanyFullSubtitle": "Исключить из компании и всех её чатов",
+  "@accessRemoveFromCompanyFullSubtitle": {},
+  "accessRemoveFromCompanyOnlyTitle": "Удалить только из компании",
+  "@accessRemoveFromCompanyOnlyTitle": {},
+  "accessRemoveFromCompanyOnlySubtitle": "Оставить в текущих чатах; остальные чаты компании станут недоступны",
+  "@accessRemoveFromCompanyOnlySubtitle": {},
+  "accessRemoveFromCompanyConfirm": "Удалить",
+  "@accessRemoveFromCompanyConfirm": {},
+  "accessRemovedFromCompanyFull": "{userName} удалён из компании и её чатов",
+  "@accessRemovedFromCompanyFull": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemovedFromCompanyOnly": "{userName} удалён из компании",
+  "@accessRemovedFromCompanyOnly": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      }
+    }
+  },
+  "accessRemovedFromCompanyPartial": "{userName} удалён из компании (не удалось исключить из {count, plural, one{{count} чата} few{{count} чатов} many{{count} чатов} other{{count} чатов}})",
+  "@accessRemovedFromCompanyPartial": {
+    "placeholders": {
+      "userName": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "debugContourTitle": "Контур подключения (QA)",
+  "debugContourStatus": "Активен: {mode} · Манифест v{version}",
+  "@debugContourStatus": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      },
+      "version": {
+        "type": "int"
+      }
+    }
+  },
+  "debugContourModeAuto": "Авто (по умолчанию)",
+  "debugContourModePrimary": "Только обычный (Selectel)",
+  "debugContourModeMirror": "Только белый контур",
+  "debugContourStatePrimary": "Обычный",
+  "debugContourStateMirror": "Белый контур",
+  "debugContourRefreshMirrors": "Обновить зеркала",
+  "debugContourMirrorsUpdated": "Список зеркал обновлён",
+  "debugContourMirrorsNotUpdated": "Не удалось обновить список зеркал"
 }
