@@ -314,6 +314,26 @@ void main() {
           botCommandSuggestions(botRoom, '').map((s) => s['name']),
           ['help', 'mobio'],
         );
+        expect(
+          reg.hasCommand(
+            client,
+            _bot,
+            'mobio',
+            scope: 'private',
+            roomId: botRoom.id,
+          ),
+          isTrue,
+        );
+        expect(
+          reg.hasCommand(
+            client,
+            _bot,
+            'mobio',
+            scope: 'private',
+            roomId: '!other:x',
+          ),
+          isFalse,
+        );
       }
 
       await client.dispose(closeDatabase: true);

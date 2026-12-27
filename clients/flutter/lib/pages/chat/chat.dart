@@ -3176,6 +3176,25 @@ class ChatController extends State<ChatPageWithRoom>
     }
     if (commandMatch != null && !addressedBotCommand) {
       final dmPartner = room.directChatMatrixID;
+      if (dmPartner != null &&
+          !BotCommandsRegistry.instance.hasCommand(
+            room.client,
+            dmPartner,
+            commandMatch[1]!,
+            scope: 'private',
+            roomId: room.id,
+          )) {
+        try {
+          await BotCommandsRegistry.instance
+              .ensureLoaded(
+                room.client,
+                dmPartner,
+                scope: 'private',
+                roomId: room.id,
+              )
+              .timeout(const Duration(seconds: 2));
+        } catch (_) {}
+      }
       final route = routeComposerCommand(
         commandMatch[1]!,
         matrixCommands: sendingClient.commands.keys,
@@ -3191,6 +3210,7 @@ class ChatController extends State<ChatPageWithRoom>
                     dmPartner,
                     commandMatch[1]!,
                     scope: 'private',
+                    roomId: room.id,
                   )
                 : roomHasBotCommand(context, room, commandMatch[1]!)),
       );
