@@ -333,6 +333,7 @@ Text(
         final en = jsonDecode(_read('lib/l10n/intl_en.arb')) as Map;
         final ru = jsonDecode(_read('lib/l10n/intl_ru.arb')) as Map;
         for (final key in [
+          'deleteCompanyMenuLabel',
           'deleteCompanyViaSupport',
           'deleteCompanyViaSupportDescription',
           'deleteCompanyViaSupportConfirm',

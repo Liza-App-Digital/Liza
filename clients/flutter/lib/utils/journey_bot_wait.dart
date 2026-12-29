@@ -1,5 +1,7 @@
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/result_screen.dart';
+
 import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/journey.dart';
@@ -30,6 +32,12 @@ abstract final class JourneyBotWait {
 
   /// Ожидание ответа: ключ `клиент|комната`, одно на комнату — пачка
   /// сообщений подряд ждёт ответа с первого.
+  static final _sending = JourneyPending<(int, AppClockMark)>(
+    ttl: silence,
+    onExpire: (_, _) {},
+    maxEntries: 50,
+  );
+
   static final _waits = JourneyPending<_Wait>(
     ttl: silence,
     onExpire: (_, w) => w.finishIfWatched('no_reply'),
@@ -59,13 +67,29 @@ abstract final class JourneyBotWait {
     final ts = event.originServerTs.millisecondsSinceEpoch;
     final key = '${client.clientName}|${room.id}';
     if (event.senderId == client.userID) {
+      final tx = '$key|${event.transactionId}';
+      if (event.status.isSending &&
+          event.transactionId != null &&
+          !_sending.containsKey(tx)) {
+        _sending.put(tx, (now, AppForegroundClock.mark()));
+      }
       if (!event.status.isSent ||
           event.transactionId == null ||
           _waits.containsKey(key) ||
           now - ts > _fresh.inMilliseconds) {
         return;
       }
-      _waits.put(key, _Wait(surface, now, ts));
+      final started = _sending.take(tx);
+      _waits.put(
+        key,
+        _Wait(
+          surface,
+          now,
+          ts,
+          started: started,
+          audio: event.messageType == MessageTypes.Audio,
+        ),
+      );
       return;
     }
     if (event.senderId != lizaMxid()) return;
@@ -86,6 +110,17 @@ abstract final class JourneyBotWait {
     if (wait == null || ts < wait.sentTs - 5000) return;
     _waits.take(key);
     final ms = now - wait.startMs;
+    ResultScreen.ready(
+      event,
+      wait.surface,
+      wait.started?.$1 ?? wait.startMs,
+      wait.started?.$2 ?? wait.mark,
+      sendMs: wait.started == null
+          ? null
+          : (wait.startMs - wait.started!.$1).clamp(0, 86400000),
+      serverMs: (ts - wait.sentTs).clamp(0, 86400000),
+      audio: wait.audio,
+    );
     Journey.record(
       'bot_wait',
       ms <= replyIn.inMilliseconds ? 'replied' : 'late',
@@ -103,12 +138,16 @@ abstract final class JourneyBotWait {
   }
 
   static void detach(String clientName) {
+    ResultScreen.detach(clientName);
+    _sending.removeWhere((k) => k.startsWith('$clientName|'));
     _waits.removeWhere((k) => k.startsWith('$clientName|'));
     _pages.removeWhere((k) => k.startsWith('$clientName|'));
   }
 
   // Без @visibleForTesting: зовётся из JourneyClientPoints.resetForTest.
   static void resetForTest() {
+    ResultScreen.resetForTest();
+    _sending.clear();
     _waits.clear();
     _pages.clear();
     lizaMxid = () => '@liza:bots.liza.ru';
@@ -116,15 +155,32 @@ abstract final class JourneyBotWait {
 }
 
 class _Wait {
-  _Wait(this.surface, this.startMs, this.sentTs)
-    : mark = AppForegroundClock.mark();
+  final (int, AppClockMark)? started;
+  final bool audio;
+  _Wait(
+    this.surface,
+    this.startMs,
+    this.sentTs, {
+    this.audio = false,
+    this.started,
+  }) : mark = AppForegroundClock.mark();
   final String surface;
   final int startMs;
   final int sentTs;
   final AppClockMark mark;
 
   void finishIfWatched(String outcome) {
-    if (mark.bgDuring) return;
+    if (mark.bgDuring) {
+      if (outcome == 'no_reply') {
+        Journey.record('result_screen', 'unknown', {
+          'surface': surface,
+          'bg_during': true,
+          'audio': audio,
+          'wait_ms': (Journey.clock() - startMs).clamp(0, 86400000),
+        });
+      }
+      return;
+    }
     Journey.record('bot_wait', outcome, {
       'wait_ms': Journey.clock() - startMs,
       'surface': surface,

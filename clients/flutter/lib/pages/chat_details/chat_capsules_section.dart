@@ -3,11 +3,13 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
-import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/chat/capsule_preview.dart';
+import 'package:liza/pages/chat/capsule_sections.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart' show capsuleUploadPath;
 import 'package:liza/pages/chat/mini_app_registry.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
@@ -61,7 +63,7 @@ class ChatCapsule {
   /// Капсула видна через публикацию, а не привязку к чату: только просмотр.
   final bool mirror;
 
-  /// Источник зеркала (`folder`/`room`) и его название — для подписи в списке.
+  /// Источник зеркала в ответе API. В списке его не показываем
   final String? originType;
   final String? originName;
 
@@ -98,6 +100,8 @@ class ChatCapsule {
     _ when status == 'error' => 'failed',
     _ => status,
   };
+
+  bool get hasIssue => !ready && (stage == 'failed' || stage == 'retry_wait');
 
   bool get active => !ready && stage != 'failed';
 }
@@ -229,29 +233,6 @@ typedef ChatCapsulesOpener =
       String startPath,
     );
 
-/// Адрес и заголовки запроса к `/liza/chat-capsules…` от имени человека;
-/// `null` — клиент не залогинен.
-({Uri url, Map<String, String> headers})? _capsulesRequest(
-  Room room,
-  String path,
-) {
-  final client = room.client;
-  final host = client.homeserver?.host;
-  final token = client.accessToken;
-  if (host == null || host.isEmpty || token == null) return null;
-  final base = AppConfig.lizaBotApiBaseForHomeserver(host);
-  return (
-    url: Uri.parse(
-      '$base/liza/chat-capsules$path',
-    ).replace(queryParameters: {'room_id': room.id}),
-    headers: {
-      'Authorization': 'Bearer $token',
-      if (client.homeserver != null)
-        'X-Liza-Homeserver': client.homeserver!.toString(),
-    },
-  );
-}
-
 enum CapsuleImportSide { source, target }
 
 Future<ChatCapsules?> loadChatCapsules(
@@ -259,7 +240,7 @@ Future<ChatCapsules?> loadChatCapsules(
   CapsuleImportSide? importSide,
   http.Client? httpClient,
 }) async {
-  final req = _capsulesRequest(room, '');
+  final req = capsulesRequest(room, '');
   if (req == null) return null;
   final client = httpClient ?? room.client.httpClient;
   try {
@@ -366,7 +347,7 @@ Future<void> linkChatCapsules(
   bool movePrimary = false,
   String? expectedPrimaryId,
 }) async {
-  final req = _capsulesRequest(target, '/import');
+  final req = capsulesRequest(target, '/import');
   if (req == null ||
       !identical(source.client, target.client) ||
       source.id == target.id ||
@@ -439,7 +420,7 @@ Future<ChatCapsuleActionResult> postChatCapsuleAction(
   ChatCapsuleAction action, {
   http.Client? httpClient,
 }) async {
-  final req = _capsulesRequest(
+  final req = capsulesRequest(
     room,
     '/${Uri.encodeComponent(capsuleId)}/${action.name}',
   );
@@ -513,7 +494,7 @@ class ChatCapsulesSection extends StatefulWidget {
     super.key,
   });
 
-  static const int maxShown = 5;
+  static const int maxShown = 3;
 
   @override
   State<ChatCapsulesSection> createState() => _ChatCapsulesSectionState();
@@ -522,12 +503,14 @@ class ChatCapsulesSection extends StatefulWidget {
 class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
   static const _pollInterval = Duration(seconds: 10);
   ChatCapsules? _data;
+  Map<String, CapsulePreviewData> _previews = {};
+  String? _openedId;
+  CapsuleSection? _selected;
   Timer? _poll;
   int _request = 0;
   late final AppLifecycleListener _lifecycle;
 
-  /// Капсулы, по которым идёт запрос: меню на них заменено индикатором,
-  /// повторное нажатие невозможно.
+  /// Во время запроса блокируем повторный вызов меню той же капсулы.
   final Set<String> _busy = {};
 
   @override
@@ -547,6 +530,9 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     if (oldWidget.room.id != widget.room.id ||
         oldWidget.room.client != widget.room.client) {
       _data = null;
+      _previews = {};
+      _openedId = null;
+      _selected = null;
       _busy.clear();
       unawaited(_refresh());
     }
@@ -565,7 +551,35 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     try {
       final data = await widget.loader(widget.room);
       if (!mounted || request != _request) return;
-      setState(() => _data = data);
+      final visible =
+          data?.items.take(ChatCapsulesSection.maxShown) ??
+          const <ChatCapsule>[];
+      final ids = [
+        for (final item in visible)
+          if (item.ready) item.id,
+      ];
+      // Не показываем промежуточный список без счётчиков. При обновлении
+      // сохраняем предыдущий результат до завершения обоих запросов.
+      final rows = ids.isEmpty
+          ? const <String, Map>{}
+          : await loadCapsulePreviews(widget.room, ids);
+      if (!mounted || request != _request) return;
+      final previews = {
+        for (final row in rows.entries)
+          row.key: CapsulePreviewData.fromJson(row.value),
+      };
+      setState(() {
+        _data = data;
+        _previews = previews;
+        // Открытая причина сбоя относится только к текущей попытке
+        final stillOpen = _selected != null
+            ? previews[_openedId]?.sections.containsKey(_selected) == true
+            : visible.any((c) => c.id == _openedId && c.hasIssue);
+        if (!stillOpen) {
+          _openedId = null;
+          _selected = null;
+        }
+      });
     } catch (_) {
       // Сохраняем последнее состояние при временном сбое. Ответ об отказе
       // в доступе приходит как null и скрывает раздел.
@@ -586,7 +600,8 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
   };
 
   Future<void> _runAction(ChatCapsule c, ChatCapsuleAction action) async {
-    if (_busy.contains(c.id)) return;
+    final room = widget.room;
+    if (!_canAct(room, c.id, action)) return;
     final l10n = L10n.of(context);
     if (action == ChatCapsuleAction.archive) {
       final confirmed = await showOkCancelAlertDialog(
@@ -597,10 +612,11 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
         cancelLabel: l10n.cancel,
         isDestructive: true,
       );
-      if (confirmed != OkCancelResult.ok || !mounted) return;
+      if (confirmed != OkCancelResult.ok || !_canAct(room, c.id, action)) {
+        return;
+      }
     }
     setState(() => _busy.add(c.id));
-    final room = widget.room;
     final result = await widget.runAction(room, c.id, action);
     if (!mounted ||
         room.id != widget.room.id ||
@@ -674,43 +690,95 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     );
   }
 
-  Widget? _actionsMenu(
-    BuildContext context,
-    L10n l10n,
-    ChatCapsule c,
-    ChatCapsules data,
-  ) {
-    final actions = c.actions.where((a) => a != ChatCapsuleAction.retry);
-    if (actions.isEmpty) return null;
+  // Пока открыто меню или подтверждение, могли смениться чат и права.
+  bool _canAct(Room room, String id, ChatCapsuleAction action) =>
+      mounted &&
+      widget.room.id == room.id &&
+      widget.room.client == room.client &&
+      !_busy.contains(id) &&
+      _data?.items.any(
+            (item) => item.id == id && item.actions.contains(action),
+          ) ==
+          true;
+
+  Future<void> _showActions(ChatCapsule c, Offset point) async {
+    final room = widget.room;
+    final theme = Theme.of(context);
+    final l10n = L10n.of(context);
+    final overlay =
+        Navigator.of(context).overlay!.context.findRenderObject()! as RenderBox;
+    final local = overlay.globalToLocal(point);
+    Tooltip.dismissAllToolTips();
+    final action = await showMenu<ChatCapsuleAction>(
+      context: context,
+      position: RelativeRect.fromRect(
+        local & Size.zero,
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        for (final a in ChatCapsuleAction.values)
+          if (a != ChatCapsuleAction.retry && c.actions.contains(a))
+            _menuItem(theme, l10n, a),
+      ],
+    );
+    if (action == null || !_canAct(room, c.id, action)) return;
+    if (action == ChatCapsuleAction.publish ||
+        action == ChatCapsuleAction.unpublish) {
+      await _open(
+        _data!,
+        '?capsule=${Uri.encodeQueryComponent(c.id)}'
+        '&publish=1&room=${Uri.encodeQueryComponent(room.id)}',
+      );
+    } else {
+      await _runAction(c, action);
+    }
+  }
+
+  Widget _withActions(ChatCapsule c, Widget tile) {
     if (_busy.contains(c.id)) {
-      return const SizedBox.square(
-        dimension: 24,
-        child: Padding(
-          padding: EdgeInsets.all(2),
-          child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-        ),
+      return Stack(
+        children: [
+          tile,
+          const PositionedDirectional(
+            start: 16,
+            end: 16,
+            bottom: 0,
+            child: LinearProgressIndicator(minHeight: 2),
+          ),
+        ],
       );
     }
-    final theme = Theme.of(context);
-    return PopupMenuButton<ChatCapsuleAction>(
-      icon: const Icon(Icons.more_horiz),
-      tooltip: l10n.more,
-      onSelected: (a) {
-        if (a == ChatCapsuleAction.publish ||
-            a == ChatCapsuleAction.unpublish) {
-          _open(
-            data,
-            '?capsule=${Uri.encodeQueryComponent(c.id)}'
-            '&publish=1&room=${Uri.encodeQueryComponent(widget.room.id)}',
+    if (!c.actions.any((a) => a != ChatCapsuleAction.retry)) return tile;
+    // Подсказки остаются при наведении, но не перехватывают удержание.
+    return TooltipTheme(
+      data: TooltipTheme.of(
+        context,
+      ).copyWith(triggerMode: TooltipTriggerMode.manual),
+      child: Builder(
+        builder: (rowContext) {
+          void openFromKeyboard() {
+            final row = rowContext.findRenderObject()! as RenderBox;
+            _showActions(c, row.localToGlobal(row.size.center(Offset.zero)));
+          }
+
+          return CallbackShortcuts(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.contextMenu):
+                  openFromKeyboard,
+              const SingleActivator(LogicalKeyboardKey.f10, shift: true):
+                  openFromKeyboard,
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onLongPressStart: (details) =>
+                  _showActions(c, details.globalPosition),
+              onSecondaryTapUp: (details) =>
+                  _showActions(c, details.globalPosition),
+              child: tile,
+            ),
           );
-        } else {
-          _runAction(c, a);
-        }
-      },
-      itemBuilder: (_) => [
-        for (final a in ChatCapsuleAction.values)
-          if (actions.contains(a)) _menuItem(theme, l10n, a),
-      ],
+        },
+      ),
     );
   }
 
@@ -728,33 +796,170 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     return parts.join(' · ');
   }
 
-  /// Отметка публикации: слово есть в обоих состояниях, цвет только дублирует
-  /// его (правило дизайн-системы «статус всегда назван словом»).
-  Widget _statusChip(ThemeData theme, L10n l10n, ChatCapsule c) {
-    final published = c.published;
-    final mirrorName = c.mirror ? c.originName : null;
-    final label = mirrorName != null && mirrorName.isNotEmpty
-        ? mirrorName
-        : published
-        ? l10n.chatCapsulePublished
-        : l10n.chatCapsuleUnpublished;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: published
-            ? theme.colorScheme.primaryContainer
-            : theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        label,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: published
-              ? theme.colorScheme.onPrimaryContainer
-              : theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w500,
+  Widget _readyRow(BuildContext context, ChatCapsule c, ChatCapsules data) {
+    final colors = Theme.of(context).colorScheme;
+    final preview = _previews[c.id];
+    final selected = _openedId == c.id ? _selected : null;
+    final basePath =
+        '?capsule=${Uri.encodeQueryComponent(c.id)}&room=${Uri.encodeQueryComponent(widget.room.id)}';
+    void select(CapsuleSection? section) {
+      setState(() {
+        _openedId = section == null ? null : c.id;
+        _selected = section;
+      });
+    }
+
+    final subtitle = _readySubtitle(
+      context,
+      c,
+      preview != null && preview.sections.isNotEmpty
+          ? CapsuleCounters(
+              preview: preview,
+              selected: selected,
+              onSelect: select,
+              compact: true,
+            )
+          : null,
+    );
+    // Заголовок и метаданные центрируем в одинаковых строках независимо от прав.
+    Widget line(Widget content) => ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 34),
+      child: Align(alignment: AlignmentDirectional.centerStart, child: content),
+    );
+
+    return Column(
+      key: ValueKey(c.id),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _withActions(
+          c,
+          ListTile(
+            dense: true,
+            minVerticalPadding: 0,
+            onTap: () => _open(data, basePath),
+            title: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                line(
+                  Tooltip(
+                    message: c.title,
+                    child: Text(
+                      c.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: colors.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+                if (subtitle != null) line(subtitle),
+              ],
+            ),
+          ),
         ),
-      ),
+        if (selected != null &&
+            preview != null &&
+            preview.sections.containsKey(selected))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: CapsuleSectionList(
+              key: ValueKey(selected),
+              compact: true,
+              section: selected,
+              entries: preview.sections[selected]!,
+              onClose: () => select(null),
+              onSeek: (seconds) => _open(data, '$basePath&t=$seconds'),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget? _readySubtitle(
+    BuildContext context,
+    ChatCapsule c,
+    Widget? counters,
+  ) {
+    if (c.startedAt == null && (c.durationSec ?? 0) <= 0) {
+      return counters == null
+          ? null
+          : Align(alignment: AlignmentDirectional.centerEnd, child: counters);
+    }
+    final meta = _readyMeta(context, c);
+    if (counters == null) return meta;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Оставляем место дате и длительности при увеличенном шрифте
+        final reserved = MediaQuery.textScalerOf(context).scale(74) + 6;
+        return Row(
+          children: [
+            Expanded(child: meta),
+            const SizedBox(width: 6),
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: (constraints.maxWidth - reserved).clamp(
+                  constraints.maxWidth / 2,
+                  constraints.maxWidth,
+                ),
+              ),
+              child: counters,
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _readyMeta(BuildContext context, ChatCapsule c) {
+    final date = c.startedAt?.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    final day = date == null ? null : '${two(date.day)}.${two(date.month)}';
+    final duration = c.durationSec;
+    final minutes = duration != null && duration > 0
+        ? L10n.of(context).chatCapsuleMinutes((duration / 60).ceil())
+        : null;
+    final full = [
+      if (date != null) '$day, ${two(date.hour)}:${two(date.minute)}',
+      ?minutes,
+    ].join(' · ');
+    final style = Theme.of(context).textTheme.bodySmall!.copyWith(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+      fontSize: 12,
+      letterSpacing: 0,
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        );
+        var text = day ?? minutes ?? '';
+        for (final candidate in [
+          full,
+          [?day, ?minutes].join(' · '),
+        ]) {
+          painter.text = TextSpan(text: candidate, style: style);
+          painter.layout();
+          if (painter.width <= constraints.maxWidth) {
+            text = candidate;
+            break;
+          }
+        }
+        painter.dispose();
+        return Tooltip(
+          message: full,
+          child: Text(
+            text,
+            style: style,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        );
+      },
     );
   }
 
@@ -767,8 +972,7 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     _ => l10n.chatCapsuleBuildFailed,
   };
 
-  Widget _processingStatus(BuildContext context, L10n l10n, ChatCapsule c) {
-    final theme = Theme.of(context);
+  Widget _processingStatus(L10n l10n, ChatCapsule c) {
     final (label, icon) = switch (c.stage) {
       'queued' => (l10n.chatCapsuleQueued, Icons.schedule),
       'downloading' => (l10n.chatCapsuleDownloading, Icons.download_outlined),
@@ -778,8 +982,6 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
         Icons.record_voice_over_outlined,
       ),
       'assembling' => (l10n.chatCapsuleAssembling, Icons.inventory_2_outlined),
-      'retry_wait' => (l10n.chatCapsuleRetryWait, Icons.update),
-      'failed' => (l10n.chatCapsuleProcessingFailed, Icons.error_outline),
       'ready' => (l10n.chatCapsuleReady, Icons.check_circle_outline),
       _ => (l10n.chatCapsuleProcessing, Icons.autorenew),
     };
@@ -788,7 +990,6 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
     final totalBytes = progress?.totalBytes;
     final parts = progress?.partsDone;
     final totalParts = progress?.partsTotal;
-    final retryAt = progress?.retryAt;
     final count = switch (c.stage) {
       'downloading'
           when bytes != null &&
@@ -804,68 +1005,108 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
         l10n.chatCapsuleParts(parts, totalParts),
       _ => null,
     };
-    final reason = _processingError(l10n, progress?.errorCode);
-    final detail = switch (c.stage) {
-      'retry_wait' when retryAt != null => l10n.chatCapsuleRetryAt(
-        reason,
-        MaterialLocalizations.of(context).formatTimeOfDay(
-          TimeOfDay.fromDateTime(retryAt.toLocal()),
-          alwaysUse24HourFormat: true,
-        ),
-      ),
-      'retry_wait' || 'failed' => reason,
-      _ => null,
-    };
     return Semantics(
       liveRegion: true,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         children: [
-          Row(
-            children: [
-              Icon(
-                icon,
-                size: 16,
-                color: c.stage == 'failed' ? theme.colorScheme.error : null,
-              ),
-              const SizedBox(width: 6),
-              Flexible(child: Text(count == null ? label : '$label · $count')),
-            ],
-          ),
-          if (detail != null) Text(detail),
-          if (c.stage == 'failed' &&
-              !c.actions.contains(ChatCapsuleAction.retry))
-            Text(l10n.chatCapsuleAskToRetry),
+          Icon(icon, size: 18),
+          const SizedBox(width: 6),
+          Flexible(child: Text(count == null ? label : '$label · $count')),
         ],
       ),
     );
   }
 
-  Widget _statusLine(BuildContext context, L10n l10n, ChatCapsule c) {
-    final theme = Theme.of(context);
+  Widget _processingRow(BuildContext context, L10n l10n, ChatCapsule c) {
     final meta = _subtitle(context, c);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            if (meta.isNotEmpty) Text(meta),
-            if (c.ready) _statusChip(theme, l10n, c),
-          ],
-        ),
-        _processingStatus(context, l10n, c),
-        if (c.actions.contains(ChatCapsuleAction.retry))
-          TextButton.icon(
-            onPressed: _busy.contains(c.id)
-                ? null
-                : () => _runAction(c, ChatCapsuleAction.retry),
-            icon: const Icon(Icons.refresh, size: 18),
-            label: Text(l10n.retry),
+    final colors = Theme.of(context).colorScheme;
+    final failed = c.stage == 'failed';
+    final expanded = c.hasIssue && _openedId == c.id;
+    final canRetry = c.actions.contains(ChatCapsuleAction.retry);
+    final retryAt = c.processing?.retryAt;
+    final retryLabel = retryAt == null
+        ? l10n.chatCapsuleRetryWait
+        : l10n.chatCapsuleRetryAt(
+            MaterialLocalizations.of(context).formatTimeOfDay(
+              TimeOfDay.fromDateTime(retryAt.toLocal()),
+              alwaysUse24HourFormat: true,
+            ),
+          );
+
+    return Semantics(
+      expanded: c.hasIssue ? expanded : null,
+      liveRegion: c.hasIssue,
+      child: _withActions(
+        c,
+        ListTile(
+          dense: true,
+          minVerticalPadding: 6,
+          onTap: c.hasIssue
+              ? () => setState(() {
+                  _openedId = expanded ? null : c.id;
+                  _selected = null;
+                })
+              : null,
+          title: Text(
+            c.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
           ),
-      ],
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (c.hasIssue)
+                Row(
+                  children: [
+                    if (meta.isNotEmpty) ...[
+                      Flexible(
+                        child: Text(
+                          meta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    if (failed)
+                      Tooltip(
+                        message: l10n.chatCapsuleProcessingFailed,
+                        child: Icon(
+                          Icons.error_outline_rounded,
+                          color: colors.error,
+                          size: 20,
+                        ),
+                      )
+                    else
+                      Flexible(child: Text(retryLabel)),
+                    Icon(
+                      expanded ? Icons.expand_less : Icons.expand_more,
+                      size: 20,
+                    ),
+                  ],
+                )
+              else ...[
+                if (meta.isNotEmpty) Text(meta),
+                _processingStatus(l10n, c),
+              ],
+              if (expanded) ...[
+                const SizedBox(height: 4),
+                Text(_processingError(l10n, c.processing?.errorCode)),
+                if (failed && !canRetry) Text(l10n.chatCapsuleAskToRetry),
+              ],
+              if (canRetry && (!c.hasIssue || expanded))
+                TextButton.icon(
+                  onPressed: _busy.contains(c.id)
+                      ? null
+                      : () => _runAction(c, ChatCapsuleAction.retry),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(l10n.retry),
+                ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -912,25 +1153,10 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
           ),
         ),
         for (final c in data.items.take(ChatCapsulesSection.maxShown))
-          ListTile(
-            leading: Icon(
-              c.mirror
-                  ? (c.originType == 'room'
-                        ? Icons.chat_bubble_outline
-                        : Icons.folder_outlined)
-                  : Icons.video_library_outlined,
-            ),
-            title: Text(c.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-            subtitle: _statusLine(context, l10n, c),
-            trailing: _actionsMenu(context, l10n, c, data),
-            onTap: c.ready
-                ? () => _open(
-                    data,
-                    '?capsule=${Uri.encodeQueryComponent(c.id)}'
-                    '&room=${Uri.encodeQueryComponent(widget.room.id)}',
-                  )
-                : null,
-          ),
+          if (c.ready)
+            _readyRow(context, c, data)
+          else
+            _processingRow(context, l10n, c),
         if (data.items.isNotEmpty)
           ListTile(
             leading: const Icon(Icons.list_outlined),

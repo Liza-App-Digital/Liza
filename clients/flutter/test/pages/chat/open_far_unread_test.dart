@@ -23,6 +23,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/chat.dart';
 import 'package:liza/pages/chat/chat_event_list.dart';
 import 'package:liza/utils/app_badge.dart';
+import 'package:liza/utils/call_link.dart';
 import 'package:liza/utils/chat_scroll_geometry.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/read_receipt_outbox.dart';
@@ -47,6 +48,9 @@ class _ServerApi extends FakeMatrixApi {
 
   /// Пока не завершён, ответ о более новых событиях не приходит.
   Completer<void>? futureGate;
+  // ledger:RL-call-link-server-source AC:RL-call-link-server-source/6
+  Completer<void>? callGate;
+  int callChecks = 0;
   int contextRequests = 0;
   int futureRequests = 0;
   final receipts = <String>[];
@@ -70,6 +74,12 @@ class _ServerApi extends FakeMatrixApi {
 
   FutureOr<http.Response> _answer(http.Request request) {
     final path = Uri.decodeFull(request.url.path);
+    if (path.endsWith('/state/io.element.call_link') ||
+        path.endsWith('/state/io.element.call_link/')) {
+      callChecks++;
+      final response = _json({'url': 'https://meet.example'});
+      return callGate?.future.then((_) => response) ?? response;
+    }
     if (path.endsWith('/read_markers')) {
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       receipts.add(body['m.fully_read'] as String);
@@ -395,7 +405,14 @@ void main() {
       tester,
     ) async {
       readAt(r'$r20');
+      final gate = api.callGate = Completer<void>();
       await open(tester, readThenUnread(n), unread: n);
+      expect(api.callChecks, 1);
+      expectDividerAbove(tester, r'$r20', r'$u1');
+      expect(CallLink.urlOf(controller().room), isNull);
+      gate.complete();
+      await settle(tester);
+      expect(CallLink.urlOf(controller().room), 'https://meet.example');
 
       expectDividerAbove(tester, r'$r20', r'$u1');
       // AC:RL-etalon-unread-dot/31
@@ -664,7 +681,14 @@ void main() {
     tester,
   ) async {
     readAt(r'$r20');
+    final gate = api.callGate = Completer<void>();
     await open(tester, readThenUnread(300), unread: 300, eventId: r'$u100');
+    expect(api.callChecks, 1);
+    expect(controller().timeline!.allowNewEvent, isFalse);
+    expect(CallLink.urlOf(controller().room), isNull);
+    gate.complete();
+    await settle(tester);
+    expect(CallLink.urlOf(controller().room), 'https://meet.example');
     expect(controller().timeline!.allowNewEvent, isFalse);
     await tester.drag(find.byType(ChatEventList), const Offset(0, -300));
     await settle(tester);

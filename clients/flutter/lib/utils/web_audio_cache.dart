@@ -15,6 +15,21 @@ class _CacheEntry {
   int get bytes => file.bytes.length;
 }
 
+class _InFlightLoad {
+  _InFlightLoad(this.prefetchAbort);
+
+  final Completer<void>? prefetchAbort;
+  final completer = Completer<MatrixFile>();
+  bool invalidated = false;
+
+  bool get isPrefetch => prefetchAbort != null;
+
+  void abortPrefetch() {
+    final abort = prefetchAbort;
+    if (abort != null && !abort.isCompleted) abort.complete();
+  }
+}
+
 /// Ограниченный in-memory LRU-кэш аудиофайлов для Web (P-11, AUDIO-PLAY).
 ///
 /// На Web `matrix` SDK не имеет дискового файлового кэша
@@ -27,9 +42,8 @@ class _CacheEntry {
 /// - Ключ включает идентичность клиента, комнаты, события и версии вложения.
 /// - Одновременные запросы одного файла объединяются ([WebAudioFetchSource.inflightJoin]).
 /// - Кэшируются только успешные загрузки; ошибки не оседают в кэше.
-/// - Очистка при logout/смене клиента/удалении сообщения защищена монотонным
-///   поколением `_generation`, чтобы запоздавшее завершение загрузки не вернуло
-///   устаревшие данные в очищенный кэш.
+/// - Очистка инвалидирует текущие загрузки. При выходе из аккаунта смена
+///   поколения также отменяет предзагрузки, ещё не начавшиеся в очереди.
 class WebAudioCache {
   WebAudioCache({
     this.maxBytes = 25 * 1024 * 1024,
@@ -49,9 +63,9 @@ class WebAudioCache {
 
   // LinkedHashMap: порядок итерации — от самых старых (LRU) к самым свежим.
   final Map<String, _CacheEntry> _entries = {};
-  final Map<String, Future<MatrixFile>> _inFlight = {};
+  final Map<String, _InFlightLoad> _inFlight = {};
+  final Map<String, Object> _clientGenerations = {};
   int _totalBytes = 0;
-  int _generation = 0;
 
   @visibleForTesting
   int get totalBytes => _totalBytes;
@@ -63,6 +77,9 @@ class WebAudioCache {
     final mxc = event.attachmentOrThumbnailMxcUrl()?.toString() ?? '';
     return '${event.room.client.clientName}|${event.room.id}|${event.eventId}|$mxc';
   }
+
+  Object generationForClient(String clientName) =>
+      _clientGenerations.putIfAbsent(clientName, Object.new);
 
   bool containsFresh(String key) {
     final entry = _entries[key];
@@ -79,7 +96,33 @@ class WebAudioCache {
   Future<({MatrixFile file, WebAudioFetchSource source})> getOrLoad(
     String key,
     Future<MatrixFile> Function() loader,
-  ) async {
+  ) => _getOrLoad(key, loader);
+
+  /// Предзагрузка использует ту же in-flight запись, что и обычный тап.
+  /// [loader] связывает отмену с HTTP, включая ожидание заголовков и тела.
+  Future<void> prefetch(
+    String key,
+    Future<MatrixFile> Function(Completer<void> abort) loader, {
+    required Duration timeout,
+    required int maxBytes,
+  }) async {
+    // Уже начатый тап сам положит файл в кэш. Очереди прогрева не нужно
+    // ждать его сетевого дедлайна, который продлевается с каждым чанком.
+    if (_inFlight.containsKey(key)) return;
+    final abort = Completer<void>();
+    await _getOrLoad(
+      key,
+      () => loader(abort),
+      prefetch: (timeout: timeout, bytes: maxBytes, abort: abort),
+    );
+  }
+
+  Future<({MatrixFile file, WebAudioFetchSource source})> _getOrLoad(
+    String key,
+    Future<MatrixFile> Function() loader, {
+    ({Duration timeout, int bytes, Completer<void> abort})? prefetch,
+    bool retryPrefetchFailure = true,
+  }) async {
     final now = _clock();
     final cached = _entries[key];
     if (cached != null) {
@@ -94,27 +137,55 @@ class WebAudioCache {
 
     final existing = _inFlight[key];
     if (existing != null) {
-      final file = await existing;
-      return (file: file, source: WebAudioFetchSource.inflightJoin);
+      try {
+        final file = await existing.completer.future;
+        return (file: file, source: WebAudioFetchSource.inflightJoin);
+      } catch (_) {
+        if (prefetch != null ||
+            !existing.isPrefetch ||
+            existing.invalidated ||
+            !retryPrefetchFailure) {
+          rethrow;
+        }
+        // Ошибка фонового прогрева не заменяет попытку пользователя.
+        return _getOrLoad(key, loader, retryPrefetchFailure: false);
+      }
     }
 
-    final gen = _generation;
-    final completer = Completer<MatrixFile>();
-    _inFlight[key] = completer.future;
+    final load = _InFlightLoad(prefetch?.abort);
+    final completer = load.completer;
+    _inFlight[key] = load;
+    // У фоновой загрузки может не быть ни одного присоединившегося запроса.
+    unawaited(completer.future.then<void>((_) {}, onError: (Object _) {}));
     try {
-      final file = await loader();
-      if (gen == _generation) {
+      final download = loader();
+      final file = await (prefetch == null
+          ? download
+          : download.timeout(
+              prefetch.timeout,
+              onTimeout: () {
+                load.abortPrefetch();
+                throw TimeoutException(
+                  'Истёк дедлайн прогрева аудио',
+                  prefetch.timeout,
+                );
+              },
+            ));
+      if (load.invalidated && load.isPrefetch) {
+        throw StateError('Сессия прогрева аудио завершена');
+      }
+      if (!load.invalidated &&
+          (prefetch == null || file.bytes.length <= prefetch.bytes)) {
         _put(key, file);
       }
       completer.complete(file);
       return (file: file, source: WebAudioFetchSource.network);
     } catch (e, s) {
+      load.abortPrefetch();
       completer.completeError(e, s);
-      // Предотвращаем unhandled error, если к completer никто не присоединялся.
-      unawaited(completer.future.then<void>((_) {}, onError: (Object _) {}));
       rethrow;
     } finally {
-      if (identical(_inFlight[key], completer.future)) {
+      if (identical(_inFlight[key], load)) {
         _inFlight.remove(key);
       }
     }
@@ -139,30 +210,38 @@ class WebAudioCache {
 
   /// Очистить все записи конкретного аккаунта (logout / смена клиента).
   void clearForClient(String clientName) {
-    _generation++;
+    _clientGenerations.remove(clientName);
     final prefix = '$clientName|';
     final keys = _entries.keys.where((k) => k.startsWith(prefix)).toList();
     for (final k in keys) {
       _removeEntry(k);
     }
-    _inFlight.removeWhere((k, _) => k.startsWith(prefix));
+    _invalidateLoads(prefix);
   }
 
   /// Инвалидировать конкретное сообщение (например, после удаления/редакции).
   void invalidateEvent(String clientName, String roomId, String eventId) {
-    _generation++;
     final prefix = '$clientName|$roomId|$eventId|';
     final keys = _entries.keys.where((k) => k.startsWith(prefix)).toList();
     for (final k in keys) {
       _removeEntry(k);
     }
-    _inFlight.removeWhere((k, _) => k.startsWith(prefix));
+    _invalidateLoads(prefix);
   }
 
   void clearAll() {
-    _generation++;
+    _clientGenerations.clear();
     _entries.clear();
-    _inFlight.clear();
+    _invalidateLoads('');
     _totalBytes = 0;
+  }
+
+  void _invalidateLoads(String prefix) {
+    _inFlight.removeWhere((key, load) {
+      if (!key.startsWith(prefix)) return false;
+      load.invalidated = true;
+      load.abortPrefetch();
+      return true;
+    });
   }
 }

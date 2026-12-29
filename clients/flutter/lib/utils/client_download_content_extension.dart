@@ -67,8 +67,13 @@ class InvalidMxcUriException implements Exception {
 /// Проверяет структуру `mxc://<server>/<mediaId>` до построения ключа кэша.
 bool isValidMxcUri(Uri mxc) {
   if (!mxc.isScheme('mxc') || mxc.host.isEmpty) return false;
-  final nonEmptySegments = mxc.pathSegments.where((s) => s.isNotEmpty);
-  return nonEmptySegments.length == 1;
+  try {
+    final nonEmptySegments = mxc.pathSegments.where((s) => s.isNotEmpty);
+    return nonEmptySegments.length == 1;
+  } on FormatException {
+    // Некорректный UTF-8 обнаруживается при декодировании сегментов пути.
+    return false;
+  }
 }
 
 /// Проверяет, что конечный HTTP(S) URI имеет схему и хост перед `httpClient.get`.

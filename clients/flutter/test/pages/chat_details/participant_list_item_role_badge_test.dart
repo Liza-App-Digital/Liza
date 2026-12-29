@@ -88,29 +88,30 @@ void main() {
     expect(find.text('Только в дочерних чатах'), findsNothing);
   });
 
-  testWidgets('членство в компании + PL 99 -> "Админ компании"', (
-    tester,
-  ) async {
-    final member = const SpaceMember(
-      userId: '@bob:srv',
-      membershipInSpace: 'join',
-      maxPowerLevel: 99,
-      elevatedRooms: [],
-    );
-    await tester.pumpWidget(
-      _wrap(
-        ParticipantListItem(
-          user(powerLevel: 99),
-          spaceMember: member,
-          isCompanyRoom: true,
+  testWidgets(
+    'членство в компании + PL 99 без повторной подписи администратора',
+    (tester) async {
+      final member = const SpaceMember(
+        userId: '@bob:srv',
+        membershipInSpace: 'join',
+        maxPowerLevel: 99,
+        elevatedRooms: [],
+      );
+      await tester.pumpWidget(
+        _wrap(
+          ParticipantListItem(
+            user(powerLevel: 99),
+            spaceMember: member,
+            isCompanyRoom: true,
+          ),
+          client,
+          store,
         ),
-        client,
-        store,
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Админ компании'), findsOneWidget);
-  });
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Админ компании'), findsNothing);
+    },
+  );
 
   testWidgets('членство в суб-пространстве + PL 99 -> "Админ пространства"', (
     tester,
@@ -136,7 +137,7 @@ void main() {
     expect(find.text('Админ пространства'), findsOneWidget);
   });
 
-  testWidgets('членство в компании + PL>=50 -> "Модератор компании"', (
+  testWidgets('членство в компании + PL>=50 без повторной подписи модератора', (
     tester,
   ) async {
     final member = const SpaceMember(
@@ -157,11 +158,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Модератор компании'), findsOneWidget);
+    expect(find.text('Модератор компании'), findsNothing);
   });
 
   testWidgets(
-    'нет членства в пространстве, есть admin в 2 дочерних сущностях -> plural few',
+    'оставляем признак членства только в дочерних чатах без сводки ролей',
     (tester) async {
       final member = const SpaceMember(
         userId: '@bob:srv',
@@ -190,14 +191,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Админ в 2 сущностях'), findsOneWidget);
+      expect(find.text('Админ в 2 сущностях'), findsNothing);
       expect(find.text('Только в дочерних чатах'), findsOneWidget);
     },
   );
 
-  testWidgets('одна дочерняя сущность с PL модератора -> plural one', (
-    tester,
-  ) async {
+  testWidgets('роль в дочернем чате не выводится под именем', (tester) async {
     final member = const SpaceMember(
       userId: '@bob:srv',
       membershipInSpace: null,
@@ -219,7 +218,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Модератор в 1 сущности'), findsOneWidget);
+    expect(find.text('Модератор в 1 сущности'), findsNothing);
   });
 
   testWidgets('обычный участник без elevated ролей -> подписи нет', (
@@ -269,6 +268,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Владелец'), findsOneWidget);
+        expect(find.text('Владелец компании'), findsNothing);
         expect(find.text('Админ компании'), findsNothing);
         expect(find.text('Админ пространства'), findsNothing);
       },

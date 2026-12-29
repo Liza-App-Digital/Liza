@@ -36,7 +36,7 @@ class ParticipantListItem extends StatelessWidget {
   final SpaceMember? spaceMember;
 
   /// Открыт ли список участников из корневого пространства-компании (а не
-  /// суб-пространства) — влияет на подпись «компании» vs «пространства».
+  /// суб-пространства). В компании достаточно плашки роли у имени.
   final bool isCompanyRoom;
 
   /// Скрыт ли участник из витрины списка (LABA-2381). Строка рисуется только
@@ -55,30 +55,23 @@ class ParticipantListItem extends StatelessWidget {
     super.key,
   });
 
-  /// Подпись роли под именем участника: сначала членство в самом
-  /// пространстве (компания/суб-пространство), затем — сводка по дочерним
-  /// сущностям, где у участника повышенный PL (см. Task 7 elevatedRooms,
-  /// уже отфильтрован по PL >= 50 на сервере).
+  /// В компании роль уже указана рядом с именем. У подпространств
+  /// сохраняем отдельную сводку по дочерним комнатам.
   String? _roleLabel(BuildContext context) {
     final member = spaceMember;
-    if (member == null) return null;
+    if (isCompanyRoom || member == null) return null;
     final l10n = L10n.of(context);
     final inSpace = member.membershipInSpace != null;
     final ownPl = user.powerLevel.level;
 
-    // Владелец (100) — отдельная роль механики ВК: «Админ компании» под ним
-    // путал бы, кто может снимать админов. Не голое «Владелец» — его уже
-    // рисует бейдж роли в заголовке строки.
     if (inSpace && isOwnerLevel(ownPl)) {
-      return isCompanyRoom ? l10n.roleOwnerOfCompany : l10n.roleOwnerOfSpace;
+      return l10n.roleOwnerOfSpace;
     }
     if (inSpace && ownPl >= adminPowerLevel) {
-      return isCompanyRoom ? l10n.roleAdminOfCompany : l10n.roleAdminOfSpace;
+      return l10n.roleAdminOfSpace;
     }
     if (inSpace && ownPl >= moderatorPowerLevel) {
-      return isCompanyRoom
-          ? l10n.roleModeratorOfCompany
-          : l10n.roleModeratorOfSpace;
+      return l10n.roleModeratorOfSpace;
     }
 
     final admin = member.elevatedRooms
@@ -170,7 +163,7 @@ class ParticipantListItem extends StatelessWidget {
               openStories: () => openUserStories(context, user.id),
             ),
             title: Wrap(
-              spacing: 6,
+              // Отступ задаёт видимая плашка. Скрытая не занимает место.
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
@@ -181,10 +174,12 @@ class ParticipantListItem extends StatelessWidget {
                 ),
                 UserRoleBadge(
                   userId: user.id,
+                  margin: const EdgeInsetsDirectional.only(start: 6),
                   hideRoleCodes: const {'admin', 'moderator'},
                 ),
                 if (permissionBatch.isNotEmpty)
                   Container(
+                    margin: const EdgeInsetsDirectional.only(start: 6),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 6,
                       vertical: 2,
@@ -207,6 +202,7 @@ class ParticipantListItem extends StatelessWidget {
                   ),
                 if (isHidden)
                   Container(
+                    margin: const EdgeInsetsDirectional.only(start: 6),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 6,
                       vertical: 2,
@@ -236,6 +232,7 @@ class ParticipantListItem extends StatelessWidget {
                   ),
                 if (membershipBatch != null)
                   Container(
+                    margin: const EdgeInsetsDirectional.only(start: 6),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 6,
                       vertical: 2,

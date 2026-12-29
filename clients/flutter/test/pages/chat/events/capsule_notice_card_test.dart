@@ -1,8 +1,13 @@
 // ledger:RL-capsule-ready-card
 // ignore_for_file: depend_on_referenced_packages
 
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart';
 import 'package:matrix/src/models/timeline_chunk.dart';
 import 'package:provider/provider.dart';
@@ -12,6 +17,7 @@ import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/events/capsule_notice_card.dart';
 import 'package:liza/pages/chat/events/message.dart';
+import 'package:liza/pages/chat/events/message_time.dart';
 import 'package:liza/pages/chat/events/mini_app_launch_content.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
@@ -74,6 +80,9 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await AppSettings.init(loadWebConfigFile: false);
     client = await prepareTestClient(loggedIn: true);
+    client.httpClient = MockClient(
+      (req) async => http.Response('{"previews":[]}', 200),
+    );
     client.backgroundSync = false;
     room = Room(id: '!room:example.invalid', client: client);
     client.rooms.add(room);
@@ -84,9 +93,224 @@ void main() {
     await client.dispose(closeDatabase: true);
   });
 
+  final fullSummary =
+      'Обсудили, как приглашать участников в рабочие чаты. ' * 14 +
+      'Последний пункт итогов виден целиком.';
+  final excerpt = '${fullSummary.substring(0, 299)}…';
+
+  Widget notice({String id = 'c42', String? text}) => _wrap(
+    MiniAppLaunchContent(
+      event: _launchEvent(
+        room,
+        eventId: '\$event-$id',
+        startPath: '?capsule=$id&room=1',
+        capsulePreview: {
+          'event': 'capsule.ready',
+          'annotation': text ?? excerpt,
+        },
+      ),
+      textColor: Colors.black,
+    ),
+  );
+
+  http.Response summaryResponse() => http.Response.bytes(
+    utf8.encode(
+      jsonEncode({
+        'previews': [
+          {
+            'id': 'c42',
+            'summary': {'annotation': fullSummary},
+          },
+        ],
+      }),
+    ),
+    200,
+  );
+
+  testWidgets(
+    'Ещё загружает весь абзац после сбоя, Свернуть возвращает две строки '
+    '[AC:RL-capsule-ready-card/11]',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(280, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var requests = 0;
+      client.httpClient = MockClient((req) async {
+        expect(req.url.queryParameters['room_id'], room.id);
+        expect(req.url.queryParametersAll['ids'], ['c42']);
+        return ++requests == 1 ? http.Response('', 503) : summaryResponse();
+      });
+      await tester.pumpWidget(notice());
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(find.text(excerpt)).maxLines, 2);
+      await tester.tap(find.text('Ещё'));
+      await tester.pumpAndSettle();
+      expect(find.text(excerpt), findsNothing);
+      final full = find.text(fullSummary);
+      expect(tester.widget<Text>(full).maxLines, isNull);
+      expect(tester.widget<Text>(full).overflow, TextOverflow.visible);
+      await tester.ensureVisible(find.text('Свернуть'));
+      await tester.tap(find.text('Свернуть'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(full).maxLines, 2);
+      await tester.tap(find.text('Ещё'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(full).maxLines, isNull);
+      expect(requests, 2);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
+
+  testWidgets('Ещё дожидается загрузки итогов без второго запроса', (
+    tester,
+  ) async {
+    final pending = Completer<http.Response>();
+    var requests = 0;
+    client.httpClient = MockClient((_) {
+      requests++;
+      return pending.future;
+    });
+    await tester.pumpWidget(notice());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ещё'));
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(tester.widget<Text>(find.text(excerpt)).maxLines, 2);
+    pending.complete(summaryResponse());
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.text(fullSummary)).maxLines, isNull);
+    expect(requests, 1);
+  });
+
+  testWidgets('Недоступная аннотация не раскрывается обрывком, можно повторить '
+      '[AC:RL-capsule-ready-card/12]', (tester) async {
+    var available = false;
+    client.httpClient = MockClient(
+      (_) async =>
+          available ? summaryResponse() : http.Response('{"previews":[]}', 200),
+    );
+    await tester.pumpWidget(notice());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ещё'));
+    await tester.pumpAndSettle();
+    expect(find.text('Свернуть'), findsNothing);
+    expect(tester.widget<Text>(find.text(excerpt)).maxLines, 2);
+    expect(find.text('Не удалось загрузить итоги полностью'), findsOneWidget);
+    available = true;
+    await tester.tap(find.text('Повторить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Повторить'), findsNothing);
+    expect(tester.widget<Text>(find.text(fullSummary)).maxLines, isNull);
+  });
+
+  testWidgets('Поздний ответ не заменяет текст другой встречи', (tester) async {
+    final pending = Completer<http.Response>();
+    var requests = 0;
+    client.httpClient = MockClient(
+      (_) async => ++requests == 2 ? pending.future : http.Response('', 503),
+    );
+    await tester.pumpWidget(notice());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ещё'));
+    await tester.pump();
+    await tester.pumpWidget(notice(id: 'c43', text: 'Другой созвон'));
+    pending.complete(summaryResponse());
+    await tester.pumpAndSettle();
+    expect(find.text(fullSummary), findsNothing);
+    expect(find.text('Другой созвон'), findsOneWidget);
+    expect(find.text('Повторить'), findsNothing);
+    expect(find.text('Свернуть'), findsNothing);
+  });
+
+  testWidgets('Итоги из чата дополняют старое сообщение без автопоказа '
+      '[AC:RL-capsule-ready-card/13]', (tester) async {
+    const path = '?capsule=c42&room=1&t=2';
+    const annotation =
+        'Аннотация встречи с подробным разбором задач, '
+        'списком ответственных и договорённостями о следующем этапе. '
+        'Команда проверит результат на следующей неделе.';
+    Uri? request;
+    client.httpClient = MockClient((req) async {
+      request = req.url;
+      return http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'previews': [
+              {
+                'id': 'c42',
+                'summary': {
+                  'annotation': annotation,
+                  'decisions': [
+                    {'text': 'Уточнить сроки', 'ts': 97},
+                  ],
+                },
+                'materials': [
+                  {'text': 'Доска Редактор — [Тест] План', 'ts': 467},
+                ],
+                'files': ['План.pdf'],
+              },
+            ],
+          }),
+        ),
+        200,
+      );
+    });
+    int? position;
+    var opens = 0;
+    await tester.pumpWidget(
+      _wrap(
+        CapsuleNoticeCard(
+          event: _launchEvent(room, startPath: path),
+          appName: 'Встреча',
+          buttonText: 'Открыть капсулу',
+          loading: false,
+          onOpen: () => opens++,
+          onSeek: (seconds) => position = seconds,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(request?.queryParameters['room_id'], room.id);
+    expect(request?.queryParametersAll['ids'], ['c42']);
+    expect(find.text('Уточнить сроки'), findsNothing);
+    expect(find.text('План.pdf'), findsNothing);
+    expect(tester.widget<Text>(find.text(annotation)).maxLines, 2);
+    await tester.tap(find.text('Ещё'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.text(annotation)).maxLines, isNull);
+    await tester.tap(find.byTooltip('Решения (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('00:01:37'));
+    await tester.pumpAndSettle();
+    expect(position, 97);
+    expect(Uri.parse(capsuleStartAt(path, position!)).queryParameters, {
+      'capsule': 'c42',
+      'room': '1',
+      't': '97',
+    });
+    await tester.tap(find.byTooltip('Артефакты (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Доска Редактор — [Тест] План'), findsOneWidget);
+    await tester.tap(find.text('00:07:47'));
+    await tester.pumpAndSettle();
+    expect(position, 467);
+    await tester.tap(find.byTooltip('Файлы (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('План.pdf'), findsOneWidget);
+    expect(find.text('Уточнить сроки'), findsNothing);
+    expect(opens, 0);
+    await tester.tap(find.text('Открыть'));
+    expect(opens, 1);
+  });
+
   for (final brightness in [Brightness.light, Brightness.dark]) {
     testWidgets(
-      'Эталон №10: бейдж, мета, до 3 решений, раскрытие задач с таймкодами и ≤400 px ($brightness) [AC:RL-capsule-ready-card/1]',
+      'Решения и задачи свёрнуты, переключаются и показывают таймкоды при ширине ≤400 px ($brightness) [AC:RL-capsule-ready-card/1]',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1024, 720));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -98,12 +322,12 @@ void main() {
             'started_at': '2026-12-17T18:28:00+00:00',
             'duration_sec': 2340,
             'participants_count': 4,
-            'annotation': 'Аннотация, которая скрыта при наличии решений',
+            'annotation': 'Краткое описание встречи',
             'decisions': [
               'Зафиксировать стандарты и форматы виджетов',
               'Убрать дубль заголовка в карточке',
               'Передать капсулы на поддержку',
-              'Четвёртое решение не должно перегружать карточку',
+              'Четвёртое решение',
             ],
             'actions': [
               {
@@ -135,58 +359,107 @@ void main() {
         final card = find.byKey(const ValueKey('capsule-notice-card'));
         expect(card, findsOneWidget);
         expect(tester.getSize(card).width, lessThanOrEqualTo(400));
-        expect(find.text('Капсула созвона'), findsOneWidget);
         expect(find.textContaining('39 мин'), findsOneWidget);
-        expect(find.textContaining('4 уч.'), findsOneWidget);
+        expect(find.byTooltip('4 уч.'), findsOneWidget);
         expect(find.text('Обсуждение виджетов и памяти'), findsOneWidget);
+        expect(find.text('Краткое описание встречи'), findsOneWidget);
+        expect(find.text('Открыть'), findsOneWidget);
+        expect(find.text('22:37'), findsNothing);
+        expect(find.byIcon(Icons.north_east), findsNothing);
+        expect(
+          find.text('Зафиксировать стандарты и форматы виджетов'),
+          findsNothing,
+        );
+        expect(find.text('Сделать карточку капсулы'), findsNothing);
+        await tester.tap(find.byTooltip('Решения (4)'));
+        await tester.pumpAndSettle();
         expect(
           find.text('Зафиксировать стандарты и форматы виджетов'),
           findsOneWidget,
         );
-        expect(find.text('Передать капсулы на поддержку'), findsOneWidget);
-        expect(
-          find.text('Четвёртое решение не должно перегружать карточку'),
-          findsNothing,
-        );
-        expect(find.text('Открыть капсулу'), findsOneWidget);
-        expect(find.text('22:37'), findsOneWidget);
-
-        // Задачи скрыты до раскрытия
-        expect(
-          find.byKey(const ValueKey('capsule-notice-actions-section')),
-          findsNothing,
-        );
-        expect(find.text('Задачи (2)'), findsOneWidget);
-
-        await tester.tap(
-          find.byKey(const ValueKey('capsule-notice-actions-toggle')),
-        );
+        expect(find.text('Четвёртое решение'), findsOneWidget);
+        await tester.tap(find.byTooltip('Задачи (2)'));
         await tester.pumpAndSettle();
-
-        expect(
-          find.byKey(const ValueKey('capsule-notice-actions-section')),
-          findsOneWidget,
-        );
+        expect(find.text('Четвёртое решение'), findsNothing);
         expect(find.text('Сделать карточку капсулы'), findsOneWidget);
         expect(find.text('Роман Б.'), findsOneWidget);
         expect(find.text('00:16:40'), findsOneWidget);
         expect(find.text('00:35:48'), findsOneWidget);
-
-        // Свернуть через уголок
-        await tester.tap(
-          find.byKey(const ValueKey('capsule-notice-expand-corner')),
-        );
+        await tester.tap(find.byTooltip('Свернуть'));
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('capsule-notice-actions-section')),
-          findsNothing,
-        );
+        expect(find.text('Сделать карточку капсулы'), findsNothing);
       },
     );
   }
 
   testWidgets(
-    'Без решений карточка показывает аннотацию и бейдж для capsule.bound [AC:RL-capsule-ready-card/2]',
+    'В карточке только время встречи, выровненные значки и одна кнопка открытия '
+    '[AC:RL-capsule-ready-card/9] [AC:RL-capsule-ready-card/10] [AC:RL-capsule-ready-card/14]',
+    (tester) async {
+      const title = 'Расшифровка от 24.12.2026 19:01';
+      final event = _launchEvent(
+        room,
+        appName: title,
+        capsulePreview: {
+          'event': 'capsule.ready',
+          'started_at': '2026-12-24T19:01:00',
+          'duration_sec': 240,
+          'participants_count': 2,
+        },
+      );
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      for (final width in [280.0, 400.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 720));
+        await tester.pumpWidget(
+          _wrap(
+            MiniAppLaunchContent(
+              event: event,
+              textColor: Colors.black,
+              trailingTime: const Text('01:14'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('01:14'), findsNothing);
+        expect(find.text('24.12, 19:01'), findsOneWidget);
+        expect(find.text('4 мин'), findsOneWidget);
+        final calendar = find.byIcon(Icons.calendar_today_outlined);
+        final center = tester.getCenter(calendar).dy;
+        // Поля Material Icons оставляют под рисунок 22, 20 и 16 единиц из 24.
+        for (final (glyph, ink, label) in [
+          (calendar, 22, '24.12, 19:01'),
+          (find.byIcon(Icons.access_time), 20, '4 мин'),
+          (find.byIcon(Icons.people_alt_outlined), 16, '2'),
+        ]) {
+          final y = tester.getCenter(glyph).dy;
+          expect(y, closeTo(tester.getCenter(find.text(label)).dy, 0.1));
+          if (width == 400) expect(y, closeTo(center, 0.1));
+          expect(tester.getSize(glyph).height * ink / 24, closeTo(12, 0.5));
+        }
+        expect(find.byIcon(Icons.north_east), findsNothing);
+        expect(find.byTooltip('Открыть капсулу'), findsNothing);
+        expect(find.text('Открыть'), findsOneWidget);
+        final card = tester.getRect(
+          find.byKey(const ValueKey('capsule-notice-card')),
+        );
+        final button = tester.getRect(
+          find.byKey(const ValueKey('capsule-notice-open-button')),
+        );
+        expect(tester.getRect(find.text(title)).right, card.right - 16);
+        expect(button.bottomRight, card.bottomRight - const Offset(16, 16));
+      }
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'Без решений карточка показывает аннотацию для capsule.bound [AC:RL-capsule-ready-card/2]',
     (tester) async {
       final event = _launchEvent(
         room,
@@ -206,7 +479,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Капсула в чате'), findsOneWidget);
+      expect(find.text('Обзорный синк'), findsOneWidget);
       expect(
         find.text('Обсудили планы недели и распределили задачи.'),
         findsOneWidget,
@@ -429,6 +702,9 @@ void main() {
 
       final cards = find.byKey(const ValueKey('capsule-notice-card'));
       expect(cards, findsNWidgets(2));
+      final time = find.byType(MessageTime);
+      expect(time, findsOneWidget);
+      expect(tester.widget<MessageTime>(time).time, '02:05');
       final rects = [tester.getRect(cards.at(0)), tester.getRect(cards.at(1))];
       rects.sort((a, b) => a.top.compareTo(b.top));
       final gap = rects[1].top - rects[0].bottom;
@@ -436,6 +712,30 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Задачи без решений скрывают тезисы, материалы и файлы остаются '
+      '[AC:RL-capsule-ready-card/8]', (tester) async {
+    final event = _launchEvent(
+      room,
+      capsulePreview: {
+        'event': 'capsule.ready',
+        'actions': [
+          {'text': 'Обновить план'},
+        ],
+        'theses': ['Старый тезис'],
+        'materials': ['Доска проекта'],
+        'files': ['Смета.pdf'],
+      },
+    );
+    await tester.pumpWidget(
+      _wrap(MiniAppLaunchContent(event: event, textColor: Colors.black)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Тезисы (1)'), findsNothing);
+    expect(find.byTooltip('Задачи (1)'), findsOneWidget);
+    expect(find.byTooltip('Артефакты (1)'), findsOneWidget);
+    expect(find.byTooltip('Файлы (1)'), findsOneWidget);
+  });
 
   for (final brightness in [Brightness.light, Brightness.dark]) {
     testWidgets(
@@ -453,7 +753,7 @@ void main() {
             'started_at': '2026-12-24T16:50:00+00:00',
             'duration_sec': 1800,
             'participants_count': 3,
-            'annotation': 'Аннотация скрыта при наличии тезисов',
+            'annotation': 'Аннотация встречи',
             'theses': [
               'Память группирует факты по общим папкам',
               'Блок тезисов нужен для обзорных созвонов',
@@ -473,11 +773,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        expect(find.text('Аннотация встречи'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('capsule-notice-theses-section')),
-          findsOneWidget,
+          find.text('Память группирует факты по общим папкам'),
+          findsNothing,
         );
-        expect(find.text('ТЕЗИСЫ'), findsOneWidget);
+        await tester.tap(find.byTooltip('Тезисы (2)'));
+        await tester.pumpAndSettle();
         expect(
           find.text('Память группирует факты по общим папкам'),
           findsOneWidget,
@@ -485,18 +787,6 @@ void main() {
         expect(
           find.text('Блок тезисов нужен для обзорных созвонов'),
           findsOneWidget,
-        );
-        expect(
-          find.text('Аннотация скрыта при наличии тезисов'),
-          findsNothing,
-        );
-        expect(
-          find.byKey(const ValueKey('capsule-notice-theses-toggle')),
-          findsNothing,
-        );
-        expect(
-          find.byKey(const ValueKey('capsule-notice-expand-corner')),
-          findsNothing,
         );
 
         final longEvent = _launchEvent(
@@ -529,31 +819,18 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        expect(find.text('Первый ключевой тезис'), findsNothing);
+        await tester.tap(find.byTooltip('Тезисы (5)'));
+        await tester.pumpAndSettle();
         expect(find.text('Первый ключевой тезис'), findsOneWidget);
-        expect(find.text('Третий ключевой тезис'), findsOneWidget);
-        expect(find.text('Четвёртый ключевой тезис'), findsNothing);
-        expect(find.text('Все тезисы (5)'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('capsule-notice-expand-corner')),
-          findsOneWidget,
-        );
-
-        await tester.tap(
-          find.byKey(const ValueKey('capsule-notice-theses-toggle')),
-        );
-        await tester.pumpAndSettle();
-
         expect(find.text('Четвёртый ключевой тезис'), findsOneWidget);
-        expect(find.text('Пятый ключевой тезис'), findsOneWidget);
-        expect(find.text('Свернуть'), findsOneWidget);
-
-        await tester.tap(
-          find.byKey(const ValueKey('capsule-notice-expand-corner')),
-        );
+        expect(find.text('Пятый ключевой тезис'), findsNothing);
+        await tester.tap(find.text('Показать ещё 1'));
         await tester.pumpAndSettle();
-
+        expect(find.text('Пятый ключевой тезис'), findsOneWidget);
+        await tester.tap(find.byTooltip('Тезисы (5)'));
+        await tester.pumpAndSettle();
         expect(find.text('Четвёртый ключевой тезис'), findsNothing);
-        expect(find.text('Все тезисы (5)'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -620,12 +897,7 @@ void main() {
         appName: 'Синк без формальных решений',
         capsulePreview: {
           'event': 'capsule.ready',
-          'theses': [
-            'Тезис 1',
-            'Тезис 2',
-            'Тезис 3',
-            'Тезис 4',
-          ],
+          'theses': ['Тезис 1', 'Тезис 2', 'Тезис 3', 'Тезис 4'],
         },
       );
 
@@ -640,8 +912,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('ТЕЗИСЫ'), findsOneWidget);
-      expect(find.text('Все тезисы (4)'), findsOneWidget);
+      expect(find.text('Тезис 1'), findsNothing);
+      expect(find.byTooltip('Тезисы (4)'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
     variant: const TargetPlatformVariant({

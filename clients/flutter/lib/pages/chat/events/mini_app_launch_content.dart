@@ -49,6 +49,13 @@ LaunchTarget? resolveLaunchTarget({
   return LaunchTarget(eventUrl, 'third_party');
 }
 
+String capsuleStartAt(String startPath, int seconds) {
+  final uri = Uri.parse(startPath);
+  return uri
+      .replace(queryParameters: {...uri.queryParameters, 't': '$seconds'})
+      .toString();
+}
+
 /// Карточка запуска Mini App в чате.
 ///
 /// Рендерит сообщение с `msgtype: "com.liza.miniapp.launch"` как карточку
@@ -129,7 +136,7 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
     return uri != null && uri.scheme == 'https';
   }
 
-  Future<void> _openMiniApp() async {
+  Future<void> _openMiniApp({int? seconds}) async {
     if (!_isValidUrl || _loading) return;
 
     setState(() => _loading = true);
@@ -164,7 +171,9 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
         appName: _appName,
         room: widget.event.room,
         appType: target.type,
-        appStartPath: _appStartPath,
+        appStartPath: seconds == null
+            ? _appStartPath
+            : capsuleStartAt(_appStartPath, seconds),
       );
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -201,6 +210,9 @@ class _MiniAppLaunchContentState extends State<MiniAppLaunchContent> {
         buttonText: _buttonText,
         loading: _loading,
         onOpen: _isValidUrl ? _openMiniApp : null,
+        onSeek: _isValidUrl && _appStartPath.isNotEmpty
+            ? (seconds) => _openMiniApp(seconds: seconds)
+            : null,
         trailingTime: widget.trailingTime,
       );
     }

@@ -215,10 +215,15 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Аккаунт принадлежит другому серверу'), findsOneWidget);
+    const message = 'Этот аккаунт нельзя деактивировать, так как он принадлежит другому серверу';
+    expect(find.text(message), findsNothing);
+    expect(find.text('Аккаунт принадлежит другому серверу'), findsNothing);
     await tester.tap(find.text('Деактивировать аккаунт'));
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(message), findsOneWidget);
     expect(called, 0);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('показывает группу ботов с уровнем', (tester) async {

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:matrix/matrix.dart' as matrix;
 
+import 'package:liza/utils/android_room_notification.dart';
 import 'package:liza/utils/push_helper.dart';
 
 /// Уведомление шторки, которое надо снять: [tag] нужен баннерам, нарисованным
@@ -29,13 +30,23 @@ List<BannerToCancel> androidBannersToCancel({
   required List<matrix.Notification> server,
   required String ownClientName,
   required int clientCount,
+  String? ownUserId,
   String? currentRoomId,
   Set<String>? foreignRoomIds,
 }) {
   final readEvents = <String>{};
+  // Android-плагин 19.5 не возвращает payload активной записи. Ключ
+  // локального баннера восстанавливаем из того же события и аккаунта.
+  final readKeys = <AndroidNotificationKey>{};
   final latestReadByRoom = <String, bool>{};
   for (final n in server) {
-    if (n.read) readEvents.add(n.event.eventId);
+    if (n.read) {
+      readEvents.add(n.event.eventId);
+      readKeys.add((
+        id: pushEventNotificationId(ownClientName, n.event.eventId),
+        tag: n.roomId,
+      ));
+    }
     latestReadByRoom.putIfAbsent(n.roomId, () => n.read);
   }
   if (readEvents.isEmpty) return const [];
@@ -51,7 +62,10 @@ List<BannerToCancel> androidBannersToCancel({
     if (owner != null && owner != ownClientName) continue;
     final roomId = payload?.roomId ?? a.tag;
     if (roomId == null || roomId == currentRoomId) continue;
+    final groupOwner = androidGroupOwner(a, ownClientName, ownUserId);
+    if (groupOwner == false) continue;
     if (owner == null &&
+        groupOwner == null &&
         clientCount > 1 &&
         (foreignRoomIds == null || foreignRoomIds.contains(roomId))) {
       continue;
@@ -59,7 +73,9 @@ List<BannerToCancel> androidBannersToCancel({
     final eventId = payload?.eventId;
     final read = eventId != null
         ? readEvents.contains(eventId)
-        : latestReadByRoom[roomId] == true;
+        : id == 0
+        ? latestReadByRoom[roomId] == true
+        : readKeys.contains((id: id, tag: roomId));
     if (read) result.add((id: id, tag: a.tag));
   }
   return result;
@@ -85,6 +101,7 @@ Future<int> sweepReadAndroidBanners({
       active: active,
       server: response.notifications,
       ownClientName: client.clientName,
+      ownUserId: client.userID,
       clientCount: clientCount,
       currentRoomId: currentRoomId,
       foreignRoomIds: await foreignRoomIdsOf(otherClients, timeout: timeout),

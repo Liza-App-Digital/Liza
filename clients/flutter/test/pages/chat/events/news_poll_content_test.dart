@@ -66,6 +66,11 @@ void main() {
   Future<void> initClient(WidgetTester tester) async {
     await tester.runAsync(() async {
       client = await prepareTestClient(loggedIn: true);
+      // Отключаем фоновый sync-цикл SDK: в FakeAsync-зоне widget-теста
+      // tester.pump(ackTimeout) запускает updateUserDeviceKeys в sqflite и
+      // вызывает 10-минутный deadlock на client.dispose() под нагрузкой e2e-all.
+      client.backgroundSync = false;
+      client.abortSync();
     });
     matrix = _TestMatrixState(client);
     // Штатный обработчик FakeMatrixApi прогоняет PUT account_data через
@@ -78,7 +83,13 @@ void main() {
     NewsPollService.resetForTest();
     addTearDown(NewsPollService.resetForTest);
     // dispose закрывает sqflite (реальный I/O) — только вне фейкового времени.
-    addTearDown(() => tester.runAsync(client.dispose));
+    addTearDown(
+      () => tester.runAsync(() async {
+        client.backgroundSync = false;
+        client.abortSync();
+        await client.dispose();
+      }),
+    );
   }
 
   Future<void> pumpCard(
@@ -525,7 +536,13 @@ void main() {
   test('ack бота: выбор подтверждён, записан в account_data; чужой ack и '
       'ack от не-бота не сбивают голос в полёте', () async {
     final local = await prepareTestClient(loggedIn: true);
-    addTearDown(local.dispose);
+    local.backgroundSync = false;
+    local.abortSync();
+    addTearDown(() async {
+      local.backgroundSync = false;
+      local.abortSync();
+      await local.dispose();
+    });
     void ackLocal(Map<String, Object?> content) => local.onToDeviceEvent.add(
       ToDeviceEvent(sender: _bot, type: newsPollAckType, content: content),
     );

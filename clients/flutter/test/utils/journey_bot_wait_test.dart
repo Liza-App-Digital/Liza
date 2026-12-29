@@ -1,6 +1,6 @@
 // ledger:RL-etalon-bot-wait
 import 'package:fake_async/fake_async.dart';
-import 'package:flutter/widgets.dart' show AppLifecycleState;
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
@@ -8,6 +8,7 @@ import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/fluid_page.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/journey_bot_wait.dart';
+import 'package:liza/utils/result_screen.dart';
 import 'package:liza/utils/journey_points.dart';
 import 'package:liza/utils/liza_request_room.dart';
 
@@ -109,6 +110,76 @@ void main() {
       }
     });
 
+    test('LABA-3380: фон, sync и показ только в нужной комнате', () {
+      feed(own(dm, 'question'));
+      AppForegroundClock.onStateChange(AppLifecycleState.paused);
+      now += 50000;
+      final reply = liza(dm, 'answer');
+      feed(reply);
+      ResultScreen.shown(reply);
+      AppForegroundClock.onStateChange(AppLifecycleState.resumed);
+      ResultScreen.shown(liza(request, 'answer'));
+      expect(sink.finishes, hasLength(1));
+      now += 13000;
+      ResultScreen.shown(reply);
+      ResultScreen.shown(reply);
+      final screen = sink.finishes.singleWhere(
+        (e) => e['kind'] == 'result_screen',
+      );
+      expect(screen['wait_ms'], 63000);
+      expect(screen['ready_ms'], 50000);
+      expect(screen['bg_during'], isTrue);
+      expect(screen['surface'], 'liza_dm');
+    });
+
+    for (final lateReady in [false, true]) {
+      testWidgets(
+        'LABA-3380: поздняя готовность=$lateReady, за краем списка не показано, прокрутка даёт один итог',
+        (tester) async {
+          feed(own(request, 'visible', status: EventStatus.sending));
+          now += 120;
+          feed(own(request, 'visible'));
+          now += 2000;
+          final reply = liza(request, 'reply');
+          if (!lateReady) feed(reply);
+          final scroll = ScrollController();
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: SingleChildScrollView(
+                controller: scroll,
+                child: Column(
+                  children: [
+                    const SizedBox(height: 1000),
+                    ResultScreen.track(
+                      reply,
+                      const SizedBox(width: 100, height: 100),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+          expect(
+            sink.finishes.where((e) => e['kind'] == 'result_screen'),
+            isEmpty,
+          );
+          if (lateReady) {
+            feed(reply);
+            await tester.pump();
+          }
+          now += 400;
+          scroll.jumpTo(scroll.position.maxScrollExtent);
+          await tester.pump();
+          expect(sink.finishes.last['outcome'], 'shown');
+          expect(sink.finishes.last['send_ms'], 120);
+          expect(sink.finishes.last['wait_ms'], 2520);
+          await tester.pumpWidget(const SizedBox());
+          scroll.dispose();
+          JourneyPending.resetSweeperForTest();
+        },
+      );
+    }
     test('ответ позже 60 с → late; пачка подряд ждёт с первого', () {
       final start = now;
       feed(own(request, 'p1'));

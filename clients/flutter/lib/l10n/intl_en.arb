@@ -885,6 +885,14 @@
   },
   "unsubscribeFromCompany": "Unsubscribe",
   "@unsubscribeFromCompany": {},
+  "deleteCompanyMenuLabel": "Delete company",
+  "@deleteCompanyMenuLabel": {},
+  "accessDeactivateForeignAccount": "This account cannot be deactivated because it belongs to another server",
+  "@accessDeactivateForeignAccount": {},
+  "accessRoleInsufficientRights": "You do not have permission to change this member’s role",
+  "@accessRoleInsufficientRights": {},
+  "accessRoleRoomUnavailable": "You are not a member of this chat or it is unavailable",
+  "@accessRoleRoomUnavailable": {},
   "deleteCompanyViaSupport": "Delete company via support",
   "@deleteCompanyViaSupport": {},
   "deleteCompanyViaSupportDescription": "The company \"{name}\" is deleted by our support team: all of its chats and members are deleted permanently along with it. We will take you to the support chat — a ready-made request will be in the message field, check it and send it.",
@@ -5802,8 +5810,8 @@
   "chatCapsuleTranscriptionFailed": "Could not transcribe speech in the recording",
   "chatCapsuleBuildFailed": "Could not build the capsule",
   "chatCapsuleAskToRetry": "Ask the uploader or a chat admin to check the recording and retry processing.",
-  "chatCapsuleRetryAt": "{reason}. We’ll retry at {time}.",
-  "@chatCapsuleRetryAt": {"placeholders": {"reason":{"type":"String"},"time":{"type":"String"}}},
+  "chatCapsuleRetryAt": "Retry at {time}",
+  "@chatCapsuleRetryAt": {"placeholders": {"time":{"type":"String"}}},
   "chatCapsuleParts": "{done} of {total} parts",
   "@chatCapsuleParts": {"placeholders": {"done":{"type":"int"},"total":{"type":"int"}}},
   "chatCapsuleDownloadPercent": "{percent}%",
@@ -6278,6 +6286,21 @@
   "capsuleWidgetLinkNotRecordingTag": "not a recording",
   "capsuleWidgetLinkAudioOnlyTag": "audio only",
   "capsuleWidgetLinkVideoTag": "video recording",
+  "capsuleDecisions": "Decisions",
+  "capsuleTasks": "Tasks",
+  "capsuleMaterials": "Artifacts",
+  "capsuleShowMore": "Show {count} more",
+  "capsuleReadMore": "More",
+  "capsuleAnnotationLoadFailed": "Couldn’t load the full summary",
+  "capsuleInChat": "In chat",
+  "capsuleInFolder": "In folder",
+  "@capsuleShowMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "capsuleNoticeBadge": "Call capsule",
   "@capsuleNoticeBadge": {},
   "capsuleNoticeBoundBadge": "Linked capsule",

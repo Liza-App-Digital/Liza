@@ -560,7 +560,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Новое подпространство'), findsNothing);
-        expect(find.text('Удалить компанию через поддержку'), findsOneWidget);
+        expect(find.text('Удалить компанию'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         await teardownMatrix(tester);
@@ -568,7 +568,7 @@ void main() {
     );
 
     testWidgets(
-      'SpaceView скрывает «Новое подпространство» и переносит «Удалить компанию через поддержку» на 375 px',
+      'SpaceView скрывает «Новое подпространство» и переносит «Удалить компанию» на 375 px',
       (tester) async {
         tester.view.physicalSize = const Size(375, 812);
         tester.view.devicePixelRatio = 1;
@@ -598,7 +598,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 500));
 
         expect(find.text('Новое подпространство'), findsNothing);
-        expect(find.text('Удалить компанию через поддержку'), findsOneWidget);
+        expect(find.text('Удалить компанию'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         await teardownMatrix(tester);

@@ -11,6 +11,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+
+import 'package:liza/utils/reader_profile_resolver.dart';
 import 'package:matrix/matrix.dart';
 // ignore: implementation_imports
 import 'package:matrix/src/models/timeline_chunk.dart';
@@ -52,6 +54,15 @@ class _ReceiptApi extends FakeMatrixApi {
 
   @override
   FutureOr<http.Response> mockIntercept(http.Request request) {
+    // Аватар может запросить профиль при последней отрисовке перед dispose.
+    // Сеть профиля независима от управляемого тестом ACK квитанции.
+    if (request.url.path.contains('/profile/')) {
+      return http.Response(
+        '{}',
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    }
     if (contractSync != null && request.url.path.endsWith('/sync')) {
       return http.Response(
         jsonEncode(contractSync),
@@ -252,6 +263,9 @@ void main() {
     client.backgroundSync = false;
     await client.abortSync();
     client.rooms.clear();
+    // Получаем профиль до монтирования. Таймер SDK не должен переживать виджет.
+    await ReaderProfileResolver.of(client).fetch('@bob:example.invalid');
+    await ReaderProfileResolver.of(client).fetch(client.userID!);
     matrixState = _MatrixState(client)
       ..testStore = await SharedPreferences.getInstance();
     AppBadge.bindPrimary(matrixState, () => client);

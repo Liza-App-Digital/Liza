@@ -82,6 +82,10 @@ extension LocalNotificationsExtension on MatrixState {
     // Пост Liza News для других платформ: web/Windows/Linux/macOS показывают
     // уведомление из /sync мимо Sygnal, поэтому режем здесь, а не только там.
     final roomId = event.room.id;
+    final roomClient = event.room.client;
+    final clientName = roomClient.clientName;
+    bool canShowMacBanner() =>
+        mounted && widget.clients.contains(roomClient) && roomClient.isLogged();
     final relation = pushLocalRelation(event.content['m.relates_to']);
     void skip(PushReason reason) => PushJournal.instance.record(
       PushStage.localSkip,
@@ -99,6 +103,9 @@ extension LocalNotificationsExtension on MatrixState {
       state: WidgetsBinding.instance.lifecycleState,
     );
     if (event.isHiddenByNewsAudience) return skip(PushReason.newsAudience);
+    if (PlatformInfos.isMacOS && !canShowMacBanner()) {
+      return skip(PushReason.failed);
+    }
     // «Активная комната» принадлежит активному клиенту: та же комната у ДРУГОГО
     // своего аккаунта уведомление не глушит (общий предикат с нативным путём —
     // RL-push-active-room-native-suppress).
@@ -146,7 +153,11 @@ extension LocalNotificationsExtension on MatrixState {
     // APNs уже обогнал sync: баннер нарисовал натив — система у неактивной
     // Лизы, `willPresent` (`NativeBannerGate.banner`) у активной — либо натив
     // осознанно решил его не показывать. Второй, локальный, не нужен.
-    if (backgroundPush?.isNativelyReceived(event.eventId) ?? false) {
+    if (backgroundPush?.isNativelyReceived(
+          event.eventId,
+          clientName: clientName,
+        ) ??
+        false) {
       Logs().v(
         '[Push] Skip local notification: APNs already handled',
         event.eventId,
@@ -159,7 +170,7 @@ extension LocalNotificationsExtension on MatrixState {
     if (PlatformInfos.isMacOS &&
         (await backgroundPush?.awaitSystemBanner(
               event.eventId,
-              clientName: event.room.client.clientName,
+              clientName: clientName,
               encrypted:
                   event.room.encrypted ||
                   event.originalSource?.type == EventTypes.Encrypted,
@@ -173,6 +184,7 @@ extension LocalNotificationsExtension on MatrixState {
     }
     if (!mounted) return skip(PushReason.failed);
     if (PlatformInfos.isMacOS) {
+      if (!canShowMacBanner()) return skip(PushReason.failed);
       // Пока ждали: открыли чат, прочитали или в комнате уже показано более
       // новое (локальный id один на комнату — старое затёрло бы его).
       if (inActiveRoom()) return skip(PushReason.activeRoom);
@@ -182,8 +194,13 @@ extension LocalNotificationsExtension on MatrixState {
       final latest = event.room.lastEvent?.eventId;
       if (latest != null &&
           latest != event.eventId &&
-          ((backgroundPush?.isLocallyShown(latest) ?? false) ||
-              (backgroundPush?.isNativelyReceived(latest) ?? false))) {
+          ((backgroundPush?.isLocallyShown(latest, clientName: clientName) ??
+                  false) ||
+              (backgroundPush?.isNativelyReceived(
+                    latest,
+                    clientName: clientName,
+                  ) ??
+                  false))) {
         return skip(PushReason.tooOld);
       }
     }
@@ -192,7 +209,7 @@ extension LocalNotificationsExtension on MatrixState {
     final reservation = backgroundPush?.markLocallyShown(
       event.eventId,
       originServerTs: event.originServerTs,
-      clientName: event.room.client.clientName,
+      clientName: clientName,
       msgtype: event.messageType,
       isVoice: event.isVoiceAudioEvent,
       relationKind: relation.kind,
@@ -219,7 +236,7 @@ extension LocalNotificationsExtension on MatrixState {
       final avatarUrl = event.senderFromMemoryOrFallback.avatarUrl;
       Uri? thumbnailUri;
 
-      if (avatarUrl != null) {
+      if (avatarUrl != null && isValidMxcUri(avatarUrl)) {
         const size = 128;
         const thumbnailMethod = ThumbnailMethod.crop;
         // Pre-cache so that we can later just set the thumbnail uri as icon:
@@ -236,13 +253,12 @@ extension LocalNotificationsExtension on MatrixState {
           Logs().d('Unable to pre-download avatar for web notification', e, s);
         }
 
-        thumbnailUri = await event.senderFromMemoryOrFallback.avatarUrl
-            ?.getThumbnailUri(
-              client,
-              width: size,
-              height: size,
-              method: thumbnailMethod,
-            );
+        thumbnailUri = await avatarUrl.getThumbnailUri(
+          client,
+          width: size,
+          height: size,
+          method: thumbnailMethod,
+        );
       }
 
       // Браузер отклоняет play() (NotAllowedError), пока на вкладке не было
@@ -259,7 +275,7 @@ extension LocalNotificationsExtension on MatrixState {
       final avatarUrl = event.room.avatar;
       final hints = [NotificationHint.soundName('message-new-instant')];
 
-      if (avatarUrl != null) {
+      if (avatarUrl != null && isValidMxcUri(avatarUrl)) {
         const size = notificationAvatarDimension;
         const thumbnailMethod = ThumbnailMethod.crop;
         try {
@@ -345,12 +361,11 @@ extension LocalNotificationsExtension on MatrixState {
       // Аватар и payload — от клиента ВЛАДЕЛЬЦА комнаты, а не от активного:
       // при мультиаккаунте активный ходит на чужой хоумсервер с чужим токеном
       // (401), а чужой clientName в payload увёл бы тап не в тот аккаунт.
-      final roomClient = event.room.client;
       final avatarUrl = event.room.isDirectChat
           ? event.senderFromMemoryOrFallback.avatarUrl
           : event.room.avatar;
       String? avatarPath;
-      if (avatarUrl != null) {
+      if (avatarUrl != null && isValidMxcUri(avatarUrl)) {
         try {
           final avatarBytes = await roomClient
               .downloadMxcCached(
@@ -362,11 +377,15 @@ extension LocalNotificationsExtension on MatrixState {
                 rounded: true,
               )
               .timeout(const Duration(seconds: 3));
-          avatarPath = await saveAvatarToTempFile(avatarBytes, roomId);
+          avatarPath = await saveAvatarToTempFile(
+            avatarBytes,
+            '$clientName:$roomId',
+          );
         } catch (e, s) {
           Logs().d('Unable to download avatar for macOS notification', e, s);
         }
       }
+      if (!canShowMacBanner()) return skip(PushReason.failed);
       final attachments = avatarPath != null
           ? [DarwinNotificationAttachment(avatarPath)]
           : <DarwinNotificationAttachment>[];
@@ -402,6 +421,7 @@ extension LocalNotificationsExtension on MatrixState {
           return;
         }
       }
+      if (!canShowMacBanner()) return skip(PushReason.failed);
       final localRequestId = pushNotificationId(roomClient.clientName, roomId);
       final voice = event.isVoiceAudioEvent;
       void diagnostic(String stage, [String? outcome]) {

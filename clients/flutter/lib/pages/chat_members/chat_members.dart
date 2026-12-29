@@ -448,7 +448,7 @@ class ChatMembersController extends State<ChatMembersPage> {
       userName: userName,
       companyName: companyName,
     );
-    if (mode == null || !mounted) return;
+    if (mode == null || !mounted || !canRemoveFromCompany(userId)) return;
 
     final messenger = AppToastMessenger.of(context);
     final dossier = _dossiers[userId];

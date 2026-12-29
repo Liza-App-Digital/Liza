@@ -415,11 +415,12 @@ String mediaDiagFirst16Hex(Uint8List bytes) {
 /// Отмена, гейт ([MediaDownloadException]) и прочее — НЕ сюда: их не повторяем.
 /// `TimeoutException` — idle-таймаут стрима `FixedTimeoutHttpClient`.
 bool isResumableDownloadError(Object error) =>
-    error is http.ClientException ||
-    error is SocketException ||
-    error is HttpException ||
-    error is TlsException ||
-    error is TimeoutException;
+    error is! http.RequestAbortedException &&
+    (error is http.ClientException ||
+        error is SocketException ||
+        error is HttpException ||
+        error is TlsException ||
+        error is TimeoutException);
 
 /// `Content-Range: bytes <start>-<end>/<total>` → (start, total). `total` = `*`
 /// → null. Невалидный заголовок → null целиком.
@@ -468,6 +469,7 @@ Future<Uint8List> downloadWithRangeResume({
   Duration Function(int retry)? backoff,
   Duration headerTimeout = const Duration(seconds: 60),
   Stream<List<int>> Function(Stream<List<int>> body)? watchBody,
+  Completer<void>? abort,
 }) async {
   // Куски держим списком, а не в BytesBuilder: откат хвоста на обрыве не должен
   // копировать сотни мегабайт (BytesBuilder умеет только takeBytes целиком).
@@ -507,7 +509,10 @@ Future<Uint8List> downloadWithRangeResume({
   }
 
   while (true) {
-    final request = http.Request('GET', url);
+    if (abort?.isCompleted == true) throw http.RequestAbortedException(url);
+    final request = abort == null
+        ? http.Request('GET', url)
+        : http.AbortableRequest('GET', url, abortTrigger: abort.future);
     if (accessToken != null) {
       request.headers['authorization'] = 'Bearer $accessToken';
     }
@@ -565,7 +570,11 @@ Future<Uint8List> downloadWithRangeResume({
         );
       }
     } catch (e) {
-      if (!resumable || !isResumableDownloadError(e)) rethrow;
+      if (abort?.isCompleted == true ||
+          !resumable ||
+          !isResumableDownloadError(e)) {
+        rethrow;
+      }
       if (++retries > maxRetriesWithoutProgress) rethrow;
       Logs().w(
         '[Download] обрыв на $length/$total, докачка (попытка $retries)',
@@ -627,6 +636,7 @@ extension LocalizedBody on Event {
     Future<Uint8List> Function(Uri)? downloadCallback,
     bool fromLocalStoreOnly = false,
     void Function(int)? onDownloadProgress,
+    Completer<void>? downloadAbort,
   }) async {
     // Неотправленное (`sending`/`error`) и вложение без `url`: байты отдаём
     // сами из реестра отправки / файлового кэша SDK (#2080 — упавшему SDK
@@ -661,7 +671,12 @@ extension LocalizedBody on Event {
           ..bytes = b;
         return b;
       }
-      return _instrumentedDefaultDownload(url, onDownloadProgress, meta);
+      return _instrumentedDefaultDownload(
+        url,
+        onDownloadProgress,
+        meta,
+        downloadAbort,
+      );
     }
 
     try {
@@ -797,12 +812,14 @@ extension LocalizedBody on Event {
     Uri url,
     void Function(int)? onDownloadProgress,
     _MediaDiagMeta meta,
+    Completer<void>? abort,
   ) async {
     meta.callbackInvoked = true;
     final bytes = await downloadWithRangeResume(
       client: room.client.httpClient,
       url: url,
       accessToken: room.client.accessToken,
+      abort: abort,
       onFirstResponse: (response) => meta
         ..statusCode = response.statusCode
         ..contentLength = response.contentLength

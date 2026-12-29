@@ -274,7 +274,9 @@ void main() {
       final ext = File(
         '${Directory.current.path}/lib/widgets/local_notifications_extension.dart',
       ).readAsStringSync();
-      final check = ext.indexOf('isNativelyReceived(event.eventId)');
+      final check = RegExp(
+        r'isNativelyReceived\(\s*event\.eventId,\s*clientName:\s*clientName',
+      ).firstMatch(ext)?.start ?? -1;
       final mark = RegExp(r'markLocallyShown\(\s*event\.eventId[,)]')
           .firstMatch(ext)
           ?.start ?? -1;

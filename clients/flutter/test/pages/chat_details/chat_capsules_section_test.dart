@@ -2,7 +2,9 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -16,10 +18,15 @@ import '../../utils/test_client.dart';
 
 void main() {
   late Room room;
-
   setUpAll(() async {
     final client = await prepareTestClient(loggedIn: true);
     room = Room(id: '!group:example.org', client: client);
+  });
+
+  setUp(() {
+    room.client.httpClient = MockClient(
+      (_) async => http.Response('{"previews":[]}', 200),
+    );
   });
 
   test(
@@ -105,12 +112,7 @@ void main() {
       );
 
   Future<void> openMenu(WidgetTester tester, String title) async {
-    await tester.tap(
-      find.descendant(
-        of: find.widgetWithText(ListTile, title),
-        matching: find.byIcon(Icons.more_horiz),
-      ),
-    );
+    await tester.longPress(find.text(title));
     await tester.pumpAndSettle();
   }
 
@@ -132,13 +134,107 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Капсулы созвонов'), findsOneWidget);
       expect(find.text('Планёрка 1'), findsOneWidget);
-      expect(find.text('Планёрка 5'), findsOneWidget);
-      // Больше пяти не показываем — остальные в мини-аппе.
-      expect(find.text('Планёрка 6'), findsNothing);
+      expect(find.text('Планёрка 3'), findsOneWidget);
+      expect(find.text('Планёрка 4'), findsNothing);
       expect(find.text('Все капсулы чата (7)'), findsOneWidget);
-      expect(find.textContaining('36 мин'), findsNWidgets(5));
+      expect(find.textContaining('36 мин'), findsNWidgets(3));
     },
   );
+
+  testWidgets(
+    'список и счётчики появляются вместе, обновление сохраняет предыдущие '
+    'строки до готовности новых [AC:RL-chat-details-capsules/21]',
+    (tester) async {
+      final first = Completer<http.Response>();
+      final next = Completer<http.Response>();
+      final requested = <List<String>>[];
+      room.client.httpClient = MockClient((req) {
+        requested.add(req.url.queryParametersAll['ids']!);
+        return requested.length == 1 ? first.future : next.future;
+      });
+      var count = 10;
+      String? opened;
+      await tester.pumpWidget(
+        wrap(
+          (_) async => capsules([for (var i = count; i > 0; i--) row('$i')]),
+          open: (_, _, data, path) async {
+            opened = path;
+            count = data.items.length + 1;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Капсулы созвонов'), findsNothing);
+      expect(find.text('Загрузить капсулу'), findsNothing);
+      expect(find.text('Капсула 10'), findsNothing);
+      expect(find.text('Все капсулы чата (10)'), findsNothing);
+      expect(requested.single, ['10', '9', '8']);
+
+      first.complete(
+        http.Response('{"previews":[{"id":"10","files":["a.pdf"]}]}', 200),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Капсула 10'), findsOneWidget);
+      expect(find.byTooltip('Файлы (1)'), findsOneWidget);
+      await tester.tap(find.text('Все капсулы чата (10)'));
+      await tester.pumpAndSettle();
+      expect(opened, '?room=1');
+      expect(requested.last, ['11', '10', '9']);
+      expect(find.text('Капсула 11'), findsNothing);
+      expect(find.text('Капсула 8'), findsOneWidget);
+      expect(find.text('Все капсулы чата (10)'), findsOneWidget);
+      expect(find.byTooltip('Файлы (1)'), findsOneWidget);
+
+      next.complete(
+        http.Response(
+          '{"previews":[{"id":"11","files":["a.pdf","b.pdf"]}]}',
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Капсула 11'), findsOneWidget);
+      expect(find.text('Капсула 8'), findsNothing);
+      expect(find.text('Все капсулы чата (11)'), findsOneWidget);
+      expect(find.byTooltip('Файлы (1)'), findsNothing);
+      expect(find.byTooltip('Файлы (2)'), findsOneWidget);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets('поздние итоги прошлого чата не меняют список, при сбое доступны '
+      'записи и меню [AC:RL-chat-details-capsules/21]', (tester) async {
+    final delayed = Completer<http.Response>();
+    final other = Room(id: '!other:example.org', client: room.client);
+    room.client.httpClient = MockClient((req) async {
+      if (req.url.queryParameters['room_id'] == room.id) return delayed.future;
+      return http.Response('', 503);
+    });
+    await tester.pumpWidget(wrap((_) async => capsules([row('a')])));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      wrap(
+        (_) async => capsules([
+          row('b', {'archive': true}),
+        ]),
+        target: other,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Капсула b'), findsOneWidget);
+    expect(find.byIcon(Icons.more_horiz), findsNothing);
+    delayed.complete(
+      http.Response('{"previews":[{"id":"a","files":["a.pdf"]}]}', 200),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Капсула a'), findsNothing);
+    expect(find.text('Капсула b'), findsOneWidget);
+    expect(find.byTooltip('Файлы (1)'), findsNothing);
+  });
 
   testWidgets(
     'пустой список без пояснения и строки с нулём [AC:RL-chat-details-capsules/2]',
@@ -306,35 +402,34 @@ void main() {
     expect(data.items[1].actions, isEmpty);
   });
 
-  testWidgets(
-    'зеркало подписано источником и без меню; капсула в обработке не открывается',
-    (tester) async {
-      final data = ChatCapsules('capsules', [
-        const ChatCapsule(
-          id: 'm1',
-          title: 'Из папки',
-          mirror: true,
-          originType: 'folder',
-          originName: 'Prodamus ID',
-          published: true,
-        ),
-        const ChatCapsule(id: 'p1', title: 'В обработке', status: 'processing'),
-      ]);
-      await tester.pumpWidget(wrap((_) async => data));
-      await tester.pumpAndSettle();
-      expect(find.text('Prodamus ID'), findsOneWidget);
-      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
-      expect(find.byIcon(Icons.more_horiz), findsNothing);
-      expect(find.text('Обрабатывается'), findsOneWidget);
-      final processing = tester.widget<ListTile>(
-        find.widgetWithText(ListTile, 'В обработке'),
-      );
-      expect(processing.onTap, isNull);
-    },
-  );
+  testWidgets('зеркало без подписи и меню, капсула в обработке не открывается '
+      '[AC:RL-chat-details-capsules/12]', (tester) async {
+    final data = ChatCapsules('capsules', [
+      const ChatCapsule(
+        id: 'm1',
+        title: 'Из папки',
+        mirror: true,
+        originType: 'folder',
+        originName: 'Prodamus ID',
+        published: true,
+      ),
+      const ChatCapsule(id: 'p1', title: 'В обработке', status: 'processing'),
+    ]);
+    await tester.pumpWidget(wrap((_) async => data));
+    await tester.pumpAndSettle();
+    expect(find.text('Prodamus ID'), findsNothing);
+    expect(find.byIcon(Icons.folder_outlined), findsNothing);
+    expect(find.byIcon(Icons.more_horiz), findsNothing);
+    expect(find.text('Обрабатывается'), findsOneWidget);
+    final processing = tester.widget<ListTile>(
+      find.widgetWithText(ListTile, 'В обработке'),
+    );
+    expect(processing.onTap, isNull);
+  });
 
   testWidgets(
-    'показывает части, срок повтора и свежую ошибку при открытии [AC:RL-chat-details-capsules/14]',
+    'части и время повтора видны, причина раскрывается по нажатию '
+    '[AC:RL-chat-details-capsules/14] [AC:RL-chat-details-capsules/18]',
     (tester) async {
       var state = 'transcribing';
       ChatCapsules roomRows() => capsules([
@@ -359,20 +454,41 @@ void main() {
       state = 'retry_wait';
       await tester.pump(const Duration(seconds: 15));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Повторим в 16:24'), findsOneWidget);
+      final retryTime = find.text('Повторим в 16:24');
+      final reason = find.textContaining('Распознавание временно недоступно');
+      expect(retryTime, findsOneWidget);
+      expect(reason, findsNothing);
+      await tester.tap(retryTime);
+      await tester.pumpAndSettle();
+      expect(reason, findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
       state = 'failed';
       await tester.pumpWidget(wrap((_) async => roomRows()));
       await tester.pumpAndSettle();
-      expect(find.text('Ошибка обработки'), findsOneWidget);
-      expect(
-        find.textContaining('Распознавание временно недоступно'),
-        findsOneWidget,
-      );
+      final indicator = find.byTooltip('Ошибка обработки');
+      final advice = find.textContaining('Попросите загрузившего');
+      expect(indicator, findsOneWidget);
+      expect(find.text('Ошибка обработки'), findsNothing);
+      expect(reason, findsNothing);
+      expect(advice, findsNothing);
+      await tester.tap(indicator);
+      await tester.pumpAndSettle();
+      expect(reason, findsOneWidget);
+      expect(advice, findsOneWidget);
       expect(find.textContaining('WriteTimeout'), findsNothing);
       expect(find.widgetWithText(TextButton, 'Повторить'), findsNothing);
+      await tester.tap(indicator);
+      await tester.pumpAndSettle();
+      expect(reason, findsNothing);
+      expect(advice, findsNothing);
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
   );
 
   testWidgets(
@@ -396,6 +512,14 @@ void main() {
       );
       await tester.pumpAndSettle();
       final retry = find.widgetWithText(TextButton, 'Повторить');
+      expect(retry, findsNothing);
+      await tester.tap(find.text('Капсула denied'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Попросите загрузившего'), findsOneWidget);
+      expect(retry, findsNothing);
+      await tester.tap(find.text('Капсула c1'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Попросите загрузившего'), findsNothing);
       expect(retry, findsOneWidget);
       await tester.tap(retry);
       await tester.pumpAndSettle();
@@ -405,6 +529,180 @@ void main() {
       expect(find.text('В очереди'), findsOneWidget);
       expect(retry, findsNothing);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('Одинаковые отступы с меню, без меню и без счётчиков '
+      '[AC:RL-chat-details-capsules/20]', (tester) async {
+    final data = ChatCapsules('capsules', [
+      for (final id in ['owner', 'viewer', 'plain'])
+        ChatCapsule(
+          id: id,
+          title: 'Встреча $id',
+          startedAt: DateTime(2026, 12, 19, 0, 16),
+          actions: id == 'owner' ? {ChatCapsuleAction.archive} : {},
+        ),
+    ]);
+    room.client.httpClient = MockClient(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'previews': [
+              for (final id in ['owner', 'viewer'])
+                {
+                  'id': id,
+                  'files': ['План.pdf'],
+                },
+            ],
+          }),
+        ),
+        200,
+      ),
+    );
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final (width, scale) in [(379.0, 1.0), (280.0, 1.4)]) {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await tester.binding.setSurfaceSize(Size(width, 800));
+      await tester.pumpWidget(wrap((_) async => data));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+      expect(find.byTooltip('Файлы (1)'), findsNWidgets(2));
+      final positions = <(double, double, double)>{};
+      for (final id in ['owner', 'viewer', 'plain']) {
+        final tile = find.byKey(ValueKey(id));
+        final bounds = tester.getRect(tile);
+        final title = tester.getRect(find.text('Встреча $id'));
+        final date = tester.getRect(
+          find.descendant(of: tile, matching: find.textContaining('19.12')),
+        );
+        final above = title.center.dy - bounds.top;
+        final below = bounds.bottom - date.center.dy;
+        expect(above, closeTo(below, 1));
+        positions.add((bounds.height, above, below));
+      }
+      expect(positions, hasLength(1));
+    }
+  });
+
+  testWidgets(
+    'правый клик и удержание открывают меню, короткое нажатие — капсулу или раздел [AC:RL-chat-details-capsules/22]',
+    (tester) async {
+      final opened = <String>[];
+      room.client.httpClient = MockClient(
+        (_) async =>
+            http.Response('{"previews":[{"id":"a","files":["a.pdf"]}]}', 200),
+      );
+      await tester.pumpWidget(
+        wrap(
+          (_) async => capsules([
+            row('a', {'publish': true, 'archive': true}),
+            row('b'),
+          ]),
+          open: (_, _, _, path) async {
+            opened.add(path);
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      final title = find.text('Капсула a');
+      final files = find.byTooltip('Файлы (1)');
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+      await tester.tap(find.text('Капсула b'), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('В архив'), findsNothing);
+      for (final target in [title, files]) {
+        await tester.longPress(target);
+        await tester.pumpAndSettle();
+        expect(find.text('В архив'), findsOneWidget);
+        expect(find.text('a.pdf'), findsNothing);
+        expect(opened, isEmpty);
+        await tester.tapAt(Offset.zero);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(files);
+      await tester.pumpAndSettle();
+      expect(find.text('a.pdf'), findsOneWidget);
+      await tester.tap(title, buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(opened, isEmpty);
+      await tester.tap(find.text('Опубликовать'));
+      await tester.pumpAndSettle();
+      expect(opened.single, startsWith('?capsule=a&publish=1&room='));
+      await tester.tap(title);
+      await tester.pumpAndSettle();
+      expect(opened.last, startsWith('?capsule=a&room='));
+      expect(opened, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'меню по клавиатуре и на строке с ошибкой не меняет состояние строки [AC:RL-chat-details-capsules/22]',
+    (tester) async {
+      final data = capsules([
+        row('a', {'archive': true}),
+        {
+          ...row('b', {'archive': true, 'retry': true}),
+          'status': 'error',
+          'processing': {
+            'stage': 'failed',
+            'error_code': 'transcription_unavailable',
+          },
+        },
+      ]);
+      await tester.pumpWidget(wrap((_) async => data));
+      await tester.pumpAndSettle();
+      final title = find.text('Капсула a');
+      Focus.of(tester.element(title)).requestFocus();
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(find.text('В архив'), findsOneWidget);
+      await tester.tapAt(Offset.zero);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Капсула b'), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('В архив'), findsOneWidget);
+      expect(find.text('Повторить'), findsNothing);
+      expect(
+        find.textContaining('Распознавание временно недоступно'),
+        findsNothing,
+      );
+      await tester.tapAt(Offset.zero);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Капсула b'));
+      await tester.pumpAndSettle();
+      expect(find.text('Повторить'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'выбор из старого меню не применяется к другому чату [AC:RL-chat-details-capsules/22]',
+    (tester) async {
+      final opened = <String>[];
+      Widget panel(Room target) => wrap(
+        (_) async => capsules([
+          row('a', {'publish': true}),
+        ]),
+        target: target,
+        open: (_, _, _, path) async {
+          opened.add(path);
+        },
+      );
+      await tester.pumpWidget(panel(room));
+      await tester.pumpAndSettle();
+      await openMenu(tester, 'Капсула a');
+      expect(find.text('Опубликовать'), findsOneWidget);
+      await tester.pumpWidget(
+        panel(Room(id: '!another:example.org', client: room.client)),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Опубликовать'));
+      await tester.pumpAndSettle();
+      expect(opened, isEmpty);
     },
   );
 
@@ -430,21 +728,12 @@ void main() {
           'archive': false,
           'restore': false,
         }),
-        row('d'),
       ]);
       await tester.pumpWidget(wrap((_) async => data));
       await tester.pumpAndSettle();
-      // Меню только у капсул, где есть хоть одно действие; старый сервер — без меню.
-      expect(find.byIcon(Icons.more_horiz), findsNWidgets(2));
-      for (final t in ['Капсула c', 'Капсула d']) {
-        expect(
-          find.descendant(
-            of: find.widgetWithText(ListTile, t),
-            matching: find.byIcon(Icons.more_horiz),
-          ),
-          findsNothing,
-        );
-      }
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+      await openMenu(tester, 'Капсула c');
+      expect(find.byType(PopupMenuItem<ChatCapsuleAction>), findsNothing);
 
       await openMenu(tester, 'Капсула a');
       expect(find.text('Опубликовать'), findsOneWidget);
@@ -503,6 +792,147 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Панель показывает читаемые счётчики и открывает запись на выбранной секунде '
+    '[AC:RL-chat-details-capsules/19]',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 840));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final response = {
+        'previews': [
+          {
+            'id': 'a',
+            'summary': {
+              'decisions': [
+                for (var i = 1; i <= 13; i++)
+                  {'text': 'Решение $i', 'ts': i + 96},
+              ],
+              'actions': [
+                {'text': 'Задача'},
+              ],
+            },
+            'materials': [
+              {'text': 'Документ'},
+            ],
+            'files': ['Отчёт.pdf'],
+          },
+          {
+            'id': 'b',
+            'summary': {
+              'theses': [
+                {'text': 'Короткий тезис'},
+              ],
+            },
+          },
+        ],
+      };
+      room.client.httpClient = MockClient((req) async {
+        expect(req.url.path, '/liza/chat-capsules/previews');
+        expect(req.url.queryParametersAll['ids'], ['a', 'b']);
+        expect(req.url.queryParameters['room_id'], room.id);
+        return http.Response.bytes(utf8.encode(jsonEncode(response)), 200);
+      });
+      final target = room;
+      String? opened;
+      await tester.pumpWidget(
+        wrap(
+          (_) async => capsules([
+            {
+              ...row('a', {'archive': true}),
+              'started_at': '2026-12-14T17:58:00',
+              'duration_sec': 2640,
+            },
+            row('b'),
+          ]),
+          target: target,
+          open: (_, _, _, path) async {
+            opened = path;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Решение 1'), findsNothing);
+      expect(find.text('Отчёт.pdf'), findsNothing);
+      expect(find.byTooltip('Файлы (1)'), findsOneWidget);
+      BoxDecoration counterDecoration(Finder button) {
+        final box = find.descendant(
+          of: button,
+          matching: find.byType(DecoratedBox),
+        );
+        return tester.widget<DecoratedBox>(box).decoration as BoxDecoration;
+      }
+
+      for (final (section, glyph) in [
+        ('decisions', Icons.check_circle_outline),
+        ('actions', Icons.checklist_outlined),
+        ('materials', Icons.link_outlined),
+        ('files', Icons.attach_file),
+        ('theses', Icons.notes_outlined),
+      ]) {
+        final button = find.byKey(ValueKey('capsule-notice-$section-toggle'));
+        final icon = find.descendant(of: button, matching: find.byType(Icon));
+        final count = find.descendant(of: button, matching: find.byType(Text));
+        expect(tester.getRect(button).height, greaterThanOrEqualTo(34));
+        expect(tester.getRect(icon).height, 15);
+        expect(tester.widget<Icon>(icon).icon, glyph);
+        expect(tester.widget<Text>(count).style!.fontSize, 12);
+        expect(counterDecoration(button).color, isNull);
+        expect(
+          find.ancestor(of: icon, matching: find.byType(FittedBox)),
+          findsNothing,
+        );
+      }
+      tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.binding.setSurfaceSize(const Size(300, 840));
+      await tester.pumpAndSettle();
+      final decisions = tester.getRect(find.byTooltip('Решения (13)'));
+      final files = tester.getRect(find.byTooltip('Файлы (1)'));
+      expect(files.top, greaterThanOrEqualTo(decisions.bottom));
+      expect(files.right, lessThanOrEqualTo(300));
+      expect(tester.takeException(), isNull);
+      tester.platformDispatcher.clearTextScaleFactorTestValue();
+      await tester.binding.setSurfaceSize(const Size(320, 840));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Решения (13)'));
+      await tester.pumpAndSettle();
+      final selected = counterDecoration(
+        find.byKey(const ValueKey('capsule-notice-decisions-toggle')),
+      );
+      expect(selected.color, isNull);
+      expect((selected.border as Border).bottom.width, 2);
+      expect(find.text('Решение 4'), findsOneWidget);
+      expect(find.text('Решение 5'), findsNothing);
+      await tester.tap(find.text('Показать ещё 9'));
+      await tester.pumpAndSettle();
+      expect(find.text('Решение 13'), findsOneWidget);
+      await tester.tap(find.text('00:01:37'));
+      await tester.pumpAndSettle();
+      expect(Uri.parse(opened!).queryParameters, {
+        'capsule': 'a',
+        'room': target.id,
+        't': '97',
+      });
+      await tester.tap(find.byTooltip('Артефакты (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Документ'), findsOneWidget);
+      await tester.tap(find.byTooltip('Файлы (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Отчёт.pdf'), findsOneWidget);
+      await tester.tap(find.byTooltip('Тезисы (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Отчёт.pdf'), findsNothing);
+      expect(find.text('Короткий тезис'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
   test(
     'разбор published: отметка только при настоящем true [AC:RL-chat-details-capsules/12]',
     () {
@@ -517,16 +947,82 @@ void main() {
   );
 
   testWidgets(
-    'отметка публикации есть у каждой капсулы [AC:RL-chat-details-capsules/12]',
+    'свои записи и зеркала без подписей источников и лишних разделителей '
+    '[AC:RL-chat-details-capsules/12]',
     (tester) async {
-      await tester.pumpWidget(
-        wrap((_) async => capsules([row('a', null, true), row('b')])),
+      Future<void> showRows(List<Map<String, dynamic>> rows) async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpWidget(wrap((_) async => capsules(rows)));
+        await tester.pumpAndSettle();
+        for (final row in rows) {
+          expect(find.text(row['title'] as String), findsOneWidget);
+        }
+        for (final source in [
+          'публиковано',
+          'В чате',
+          'В папке',
+          'Другой чат',
+          'Чужая папка',
+        ]) {
+          expect(find.textContaining(source), findsNothing);
+          expect(find.byTooltip(RegExp(source)), findsNothing);
+        }
+        expect(find.byIcon(Icons.folder_outlined), findsNothing);
+        expect(find.byIcon(Icons.chat_bubble_outline), findsNothing);
+      }
+
+      await showRows([
+        {
+          ...row('a', null, true),
+          'started_at': '2026-12-23T12:30:00',
+          'duration_sec': 900,
+        },
+        row('b'),
+        {
+          ...row('c', null, true),
+          'mirror': true,
+          'origin': {'type': 'folder'},
+          'duration_sec': 1800,
+        },
+      ]);
+      expect(find.text('23.12, 12:30 · 15 мин'), findsOneWidget);
+      expect(find.text('30 мин'), findsOneWidget);
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+      expect(
+        tester
+            .widget<ListTile>(find.widgetWithText(ListTile, 'Капсула b'))
+            .subtitle,
+        isNull,
       );
-      await tester.pumpAndSettle();
-      // Слово в обоих состояниях: цвет только дублирует его.
-      expect(find.text('Опубликовано'), findsOneWidget);
-      expect(find.text('Не опубликовано'), findsOneWidget);
+
+      await showRows([
+        {
+          ...row('d'),
+          'mirror': true,
+          'origin': {'type': 'room', 'name': 'Другой чат'},
+          'started_at': '2026-12-14T11:10:00',
+        },
+        {
+          ...row('e'),
+          'mirror': true,
+          'origin': {'type': 'folder', 'name': 'Чужая папка'},
+          'duration_sec': 0,
+        },
+      ]);
+      expect(find.text('14.12, 11:10'), findsOneWidget);
+      expect(
+        tester
+            .widget<ListTile>(find.widgetWithText(ListTile, 'Капсула e'))
+            .subtitle,
+        isNull,
+      );
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
   );
 
   testWidgets(
@@ -613,10 +1109,14 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byIcon(Icons.more_horiz), findsNothing);
+      await tester.longPress(find.text('Капсула a'));
+      await tester.pump();
+      expect(find.text('Вернуть из архива'), findsNothing);
       expect(calls, 1);
       gate.complete(const ChatCapsuleActionResult(ChatCapsuleActionStatus.ok));
       await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.more_horiz), findsOneWidget);
+      await openMenu(tester, 'Капсула a');
+      expect(find.text('Вернуть из архива'), findsOneWidget);
     },
   );
 

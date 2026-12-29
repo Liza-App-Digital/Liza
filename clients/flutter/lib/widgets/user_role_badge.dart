@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/role_view.dart';
 import 'package:liza/utils/user_role_service.dart';
+import 'package:liza/widgets/developer_mark.dart';
 import 'package:liza/widgets/matrix.dart';
 
 /// Тег роли рядом с username. Подпись и цвет приходят с сервера через каталог
@@ -14,6 +15,7 @@ import 'package:liza/widgets/matrix.dart';
 class UserRoleBadge extends StatelessWidget {
   final String? userId;
   final RoleView? _explicitRole;
+  final bool _viewerIsDeveloper;
   final double fontSize;
   final EdgeInsetsGeometry padding;
   final EdgeInsetsGeometry? margin;
@@ -32,20 +34,23 @@ class UserRoleBadge extends StatelessWidget {
     this.margin,
     this.hideRoleCodes = const <String>{},
     super.key,
-  }) : _explicitRole = null;
+  }) : _explicitRole = null,
+       _viewerIsDeveloper = false;
 
   /// Конструктор для тестов: рендерит указанную роль без обращения к
   /// Matrix.of(context) и UserRoleService.
   @visibleForTesting
   const UserRoleBadge.forTest({
     required RoleView? role,
+    bool viewerIsDeveloper = false,
     this.fontSize = 10,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
     this.margin,
     this.hideRoleCodes = const <String>{},
     super.key,
   }) : userId = null,
-       _explicitRole = role;
+       _explicitRole = role,
+       _viewerIsDeveloper = viewerIsDeveloper;
 
   /// Дефолт фона если в каталоге не задан цвет. Совпадает с зелёным,
   /// которым раньше отрисовывалась захардкоженная роль `ai`.
@@ -54,18 +59,23 @@ class UserRoleBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (_explicitRole != null || userId == null) {
-      return _render(context, _explicitRole);
+      return _render(context, _explicitRole, _viewerIsDeveloper);
     }
     final service = Matrix.of(context).userRoleService;
     return ValueListenableBuilder(
       valueListenable: service.rolesVersion,
-      builder: (context, _, _) => _render(context, service.getRole(userId!)),
+      builder: (context, _, _) => _render(
+        context,
+        service.getRole(userId!),
+        service.isCurrentUserDeveloper,
+      ),
     );
   }
 
-  Widget _render(BuildContext context, RoleView? role) {
+  Widget _render(BuildContext context, RoleView? role, bool viewerIsDeveloper) {
     if (role == null) return const SizedBox.shrink();
     final developer =
+        viewerIsDeveloper &&
         role.hasRole(UserRoleService.developerRole) &&
         !hideRoleCodes.contains(UserRoleService.developerRole);
     final showBadge =
@@ -73,36 +83,11 @@ class UserRoleBadge extends StatelessWidget {
         role.code != UserRoleService.developerRole &&
         !hideRoleCodes.contains(role.code);
     if (!showBadge && !developer) return const SizedBox.shrink();
-    final colorScheme = Theme.of(context).colorScheme;
     final mark = developer
-        ? () {
-            final l10n = L10n.of(context);
-            return Semantics(
-              label: l10n.developerRoleLabel,
-              excludeSemantics: true,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: colorScheme.onSurface,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 1,
-                  ),
-                  child: Text(
-                    l10n.developerMarkLetter,
-                    style: TextStyle(
-                      color: colorScheme.surface,
-                      fontSize: fontSize + 1,
-                      fontWeight: FontWeight.bold,
-                      height: 1.2,
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }()
+        ? DeveloperMark(
+            label: L10n.of(context).developerRoleLabel,
+            fontSize: fontSize + 1,
+          )
         : null;
     if (!showBadge) {
       return Padding(padding: margin ?? EdgeInsets.zero, child: mark);

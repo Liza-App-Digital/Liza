@@ -544,7 +544,6 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   bool _frameShown = false;
   VideoFlightRecorder _flight = VideoFlightRecorder();
   bool _awaitingFirstFrame = false;
-  bool _firstFrameDeadlinePassed = false;
   bool _pausedByViewer = false;
 
   // QoE-маяк (RL-media-qoe-beacon): одна сессия на старт воспроизведения
@@ -1367,6 +1366,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           (widget.event.isAttachmentEncrypted
               ? !_e2eeFallbackAttempted
               : true);
+      final slaWasBreached = budget.slaBreached;
       final action = budget.tick(
         const Duration(seconds: 1),
         canFallback: canFallback,
@@ -1380,6 +1380,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       final audioOnly =
           state.position > Duration.zero &&
           ((state.width ?? 0) <= 0 || !_attempt.renderVerified);
+
+      if (budget.slaBreached && !slaWasBreached) {
+        _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
+      }
 
       switch (action) {
         case StartupBudgetAction.none:
@@ -1399,14 +1403,10 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
             );
           }
         case StartupBudgetAction.slaTimeoutContinueFallback:
-          _firstFrameDeadlinePassed = true;
-          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
           unawaited(_captureDecoderDiagnostics(_attempt));
           _evaluateFirstFrameGate();
         case StartupBudgetAction.slaTimeoutStop:
           timer.cancel();
-          _firstFrameDeadlinePassed = true;
-          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
           unawaited(_captureDecoderDiagnostics(_attempt));
           _evaluateFirstFrameGate();
           _reportVideoFailure('startup-timeout-20s');
@@ -1414,10 +1414,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         case StartupBudgetAction.fallbackStallStop:
         case StartupBudgetAction.hardCeilingStop:
           timer.cancel();
-          _firstFrameDeadlinePassed = true;
           _attempt.e2eeFallbackCancel?.cancel();
-          _qoe?.markStartupTimeout(audioOnlyStall: audioOnly);
-          _qoe?.markFallbackFailed();
           unawaited(_captureDecoderDiagnostics(_attempt));
           final reason = action == StartupBudgetAction.fallbackStallStop
               ? 'fallback-stage-stall'
@@ -2094,7 +2091,7 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
       width: state.width,
       position: state.position,
       pausedByViewer: _pausedByViewer,
-      deadlinePassed: _firstFrameDeadlinePassed,
+      deadlinePassed: _startupBudget?.slaBreached == true,
     )) {
       return;
     }
@@ -3014,7 +3011,6 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         if (autoStart) _beginQoe();
         _swapReported = false;
         _e2eeFallbackAttempted = false;
-        _firstFrameDeadlinePassed = false;
         // P1-9: свежие диагностические журналы на каждую пользовательскую попытку.
         _flight = VideoFlightRecorder();
         _lastProxyFlight = null;

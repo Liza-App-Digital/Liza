@@ -51,6 +51,47 @@ Future<(Client, Room, FakeMatrixApi)> _setup({String? localUrl}) async {
 }
 
 void main() {
+  // AC:RL-call-link-server-source/7
+  for (final missing in [false, true]) {
+    test('поздний GET (404=$missing) не отменяет изменение state', () async {
+      final (client, room, api) = await _setup();
+      addTearDown(() => client.dispose(closeDatabase: true));
+      var calls = 0;
+      api.api['GET']![_path] = (_) {
+        calls++;
+        return missing
+            ? {'errcode': 'M_NOT_FOUND', 'error': 'gone'}
+            : {'url': 'https://old.example'};
+      };
+      final chat = CallLink.sync(room);
+      final details = CallLink.sync(room, force: true);
+      room.setState(
+        StrippedStateEvent(
+          type: CallLink.eventType,
+          content: {'url': 'https://new.example'},
+          stateKey: '',
+          senderId: client.userID!,
+        ),
+      );
+      expect(await chat, isFalse);
+      expect(await details, isFalse);
+      expect(calls, 1);
+      expect(CallLink.urlOf(room), 'https://new.example');
+      expect(await CallLink.sync(room), isTrue);
+      expect(calls, 2);
+    });
+  }
+
+  test('ответ предыдущей сессии не применяется после выхода', () async {
+    final (client, room, api) = await _setup();
+    addTearDown(() => client.dispose(closeDatabase: true));
+    api.api['GET']![_path] = (_) => {'url': 'https://old.example'};
+    final pending = CallLink.sync(room);
+    client.accessToken = null;
+    expect(await pending, isFalse);
+    expect(CallLink.urlOf(room), isNull);
+  });
+
   // AC:RL-call-link-server-source/1
   test('локально пусто, на сервере ссылка — подтягивается', () async {
     final (_, room, api) = await _setup();

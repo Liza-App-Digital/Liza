@@ -82,6 +82,37 @@ void main() {
       expect(fin['ttff_ms'], 24000);
     });
 
+    test('поздний кадр на исходном источнике сохраняет TTFF и нарушение SLA', () {
+      final s = makeSession();
+      clock.ms = 20000;
+      s.markStartupTimeout();
+      clock.ms = 24000;
+      s.markFirstFrameRendered();
+      s.finishExit();
+
+      final fin = sink.finishes.single;
+      expect(fin['outcome'], 'startup_timeout_recovered');
+      expect(fin['ttff_ms'], 24000);
+      expect(fin['startup_sla_breached'], isTrue);
+      expect(fin['swapped'], isFalse);
+      expect(fin['recovery_result'], 'none');
+    });
+
+    test('поздний старт без подтверждения кадра оставляет startup_timeout', () {
+      final s = makeSession()..markSwapped();
+      clock.ms = 20000;
+      s.markStartupTimeout();
+      clock.ms = 24000;
+      s.markPlaybackProgress(renderSignalAvailable: false);
+      s.finishExit();
+
+      final fin = sink.finishes.single;
+      expect(fin['outcome'], 'startup_timeout');
+      expect(fin['startup_sla_breached'], isTrue);
+      expect(fin['frame_evidence'], 'unknown');
+      expect(fin.containsKey('ttff_ms'), isFalse);
+    });
+
     test('decoded_unverified (кадры дропаются без вывода) не даёт success и TTFF', () {
       final s = makeSession();
       clock.ms = 1200;
@@ -197,6 +228,19 @@ void main() {
       expect(b.tick(const Duration(seconds: 6), canFallback: true),
           StartupBudgetAction.fallbackStallStop);
       expect(b.terminated, isTrue);
+      expect(b.slaBreached, isFalse);
+    });
+
+    test('застой fallback на границе 20 с фиксирует нарушение SLA', () {
+      final b = VideoStartupBudget();
+      b.tick(const Duration(seconds: 14), canFallback: true);
+      b.reportProgress(units: 1, stage: FallbackStage.download);
+      expect(
+        b.tick(const Duration(seconds: 6), canFallback: true),
+        StartupBudgetAction.fallbackStallStop,
+      );
+      expect(b.terminated, isTrue);
+      expect(b.slaBreached, isTrue);
     });
   });
 

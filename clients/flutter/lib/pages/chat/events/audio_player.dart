@@ -10,6 +10,8 @@ import 'package:async/async.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/result_screen.dart';
+
 import 'package:liza/config/app_config.dart';
 import 'package:liza/pages/chat/events/audio_autoplay_service.dart';
 import 'package:liza/pages/chat/events/audio_play_journey.dart';
@@ -848,21 +850,25 @@ class AudioPlayerState extends State<AudioPlayerWidget> {
                         // Владелец канала запретил вынос контента — расшифровка
                         // голосового тоже контент поста, поэтому невыделяемый
                         // Text вместо SelectableText.
-                        child: widget.event.room.isContentProtected
-                            ? Text(
-                                _transcriptionText!,
-                                style: TextStyle(
-                                  color: widget.color,
-                                  fontSize: widget.fontSize,
+                        child: ResultScreen.track(
+                          widget.event,
+                          widget.event.room.isContentProtected
+                              ? Text(
+                                  _transcriptionText!,
+                                  style: TextStyle(
+                                    color: widget.color,
+                                    fontSize: widget.fontSize,
+                                  ),
+                                )
+                              : SelectableText(
+                                  _transcriptionText!,
+                                  style: TextStyle(
+                                    color: widget.color,
+                                    fontSize: widget.fontSize,
+                                  ),
                                 ),
-                              )
-                            : SelectableText(
-                                _transcriptionText!,
-                                style: TextStyle(
-                                  color: widget.color,
-                                  fontSize: widget.fontSize,
-                                ),
-                              ),
+                          voice: true,
+                        ),
                       ),
                     ),
                   if (fileDescription != null) ...[

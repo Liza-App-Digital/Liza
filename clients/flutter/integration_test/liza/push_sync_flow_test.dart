@@ -37,6 +37,7 @@ import 'package:integration_test/integration_test.dart';
 
 import 'package:liza/main.dart' as app;
 import 'package:liza/utils/android_read_sweep.dart';
+import 'package:liza/pages/chat_list/chat_list_body.dart';
 import 'package:liza/utils/android_room_notification.dart';
 import 'package:liza/utils/push_acks.dart';
 import 'package:liza/utils/push_helper.dart';
@@ -54,8 +55,10 @@ void main() {
   testWidgets('Р8: секция «Проверка уведомлений» на экране уведомлений', (
     tester,
   ) async {
+    final onError = FlutterError.onError;
     app.main();
     await tester.ensureLizaHome();
+    FlutterError.onError = onError;
 
     final ctx = tester.element(find.byType(Navigator).first);
     GoRouter.of(ctx).go('/rooms/settings/notifications');
@@ -66,12 +69,15 @@ void main() {
       timeout: const Duration(seconds: 15),
     );
     expect(find.text('Проверка уведомлений'), findsOneWidget);
-    final client = Matrix.of(tester.element(find.byType(MaterialApp))).client;
+    final client = Matrix.of(
+      tester.element(find.byKey(const ValueKey('notification-checkup'))),
+    ).client;
     final status = await fetchPushProbeStatus(
       pushProbeBase(client.homeserver?.host),
     );
     final button = find.byKey(const ValueKey('notification-test-push'));
     if (!status.test) {
+      debugPrint('[push_sync_flow] тестовая отправка отключена');
       expect(
         button,
         findsNothing,
@@ -91,6 +97,16 @@ void main() {
       );
     }
     expect(tester.takeException(), isNull);
+    // В рамках одного запуска приложения роутер и плагины общие.
+    // Повторный app.main() оставлял следующий сценарий в настройках.
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      GoRouter.of(
+        tester.element(find.byKey(const ValueKey('notification-checkup'))),
+      ).go('/rooms');
+      await tester.waitUntil(find.byType(ChatListViewBody));
+      await _checkReadSweep(tester);
+      await _checkMessagingStyle(tester);
+    }
   });
 
   testWidgets('Ф1.1: подтверждение доставки пишется хэшем и читается', (
@@ -102,107 +118,113 @@ void main() {
     expect(entries.map((e) => e['e']), contains(pushAckHash(eventId)));
     expect(entries.toString(), isNot(contains(eventId)));
   });
+}
 
-  testWidgets(
-    'Р2 Android: прочитанное на другом устройстве снимается из шторки, '
-    'непрочитанное остаётся',
-    (tester) async {
-      if (defaultTargetPlatform != TargetPlatform.android) {
-        debugPrint('[push_sync_flow] не Android — Dart-чистки нет, пропуск');
-        return;
-      }
-      final actorB = await E2eActor.login(
-        E2eConfig.homeserver,
-        E2eConfig.userB,
-      );
-      // Второе устройство того же аккаунта: оно и «читает на Маке».
-      final otherDeviceA = await E2eActor.login(
-        E2eConfig.homeserver,
-        E2eConfig.userA,
-      );
-      final roomId = await actorB.createGroupChat([
-        otherDeviceA.userId,
-      ], name: 'Чистка шторки');
-      await otherDeviceA.joinRoom(roomId);
-      final e1 = await actorB.sendText(roomId, 'первое');
-      final e2 = await actorB.sendText(roomId, 'второе');
-      final e3 = await actorB.sendText(roomId, 'третье');
-
-      app.main();
-      await tester.ensureLizaHome();
-      final matrix = Matrix.of(tester.element(find.byType(MaterialApp)));
-      final client = matrix.client;
-
-      // Прочитано до второго включительно — на другом устройстве.
-      await otherDeviceA.sendReadReceipt(roomId, e2);
-
-      final plugin = FlutterLocalNotificationsPlugin();
-      final ids = {e1: 9101, e2: 9102, e3: 9103};
-      for (final entry in ids.entries) {
-        await plugin.show(
-          entry.value,
-          'Чистка шторки',
-          entry.key,
-          const NotificationDetails(
-            android: AndroidNotificationDetails('push_sync_flow', 'flow'),
-          ),
-          payload: LizaPushPayload(
-            client.clientName,
-            roomId,
-            entry.key,
-          ).toString(),
-        );
-      }
-
-      // /notifications отдаёт read с задержкой на обработку квитанции.
-      var removed = 0;
-      final end = DateTime.now().add(const Duration(seconds: 20));
-      while (removed < 2 && DateTime.now().isBefore(end)) {
-        removed += await sweepReadAndroidBanners(
-          client: client,
-          plugin: plugin,
-          clientCount: matrix.widget.clients.length,
-        );
-        await tester.pump(const Duration(milliseconds: 500));
-      }
-
-      final left = (await plugin.getActiveNotifications())
-          .map((n) => n.id)
-          .toSet();
-      expect(left, isNot(contains(9101)), reason: 'e1 прочитано — снять');
-      expect(left, isNot(contains(9102)), reason: 'e2 прочитано — снять');
-      expect(left, contains(9103), reason: 'e3 не прочитано — оставить');
-      await plugin.cancel(9103);
-      expect(tester.takeException(), isNull);
-    },
+Future<void> _checkReadSweep(WidgetTester tester) async {
+  debugPrint('[push_sync_flow] _checkReadSweep');
+  final actorB = await E2eActor.login(E2eConfig.homeserver, E2eConfig.userB);
+  // Второе устройство того же аккаунта: оно и «читает на Маке».
+  final otherDeviceA = await E2eActor.login(
+    E2eConfig.homeserver,
+    E2eConfig.userA,
   );
-
-  testWidgets('Р5 Android: одно уведомление-переписка на чат с id по событию; '
-      'повтор не дублирует; чтение на другом устройстве снимает', (
-    tester,
-  ) async {
-    if (defaultTargetPlatform != TargetPlatform.android) {
-      debugPrint('[push_sync_flow] не Android — пропуск');
-      return;
-    }
-    final actorB = await E2eActor.login(E2eConfig.homeserver, E2eConfig.userB);
-    final otherDeviceA = await E2eActor.login(
-      E2eConfig.homeserver,
-      E2eConfig.userA,
-    );
-    final roomId = await actorB.createGroupChat([
-      otherDeviceA.userId,
-    ], name: 'Переписка в шторке');
+  final roomId = await actorB.createGroupChat([
+    otherDeviceA.userId,
+  ], name: 'Чистка шторки');
+  try {
     await otherDeviceA.joinRoom(roomId);
-    final e1 = await actorB.sendText(roomId, 'раз');
-    final e2 = await actorB.sendText(roomId, 'два');
+    final e1 = await actorB.sendText(roomId, 'первое');
+    final e2 = await actorB.sendText(roomId, 'второе');
+    final e3 = await actorB.sendText(roomId, 'третье');
 
-    app.main();
-    await tester.ensureLizaHome();
-    final matrix = Matrix.of(tester.element(find.byType(MaterialApp)));
+    final matrix = Matrix.of(
+      tester.element(find.byType(ChatListViewBody).first),
+    );
+    final client = matrix.client;
+
+    // Прочитано до второго включительно — на другом устройстве.
+    await otherDeviceA.sendReadReceipt(roomId, e2);
+
+    final plugin = FlutterLocalNotificationsPlugin();
+    final ids = {
+      for (final e in [e1, e2, e3])
+        e: pushEventNotificationId(client.clientName, e),
+    };
+    for (final entry in ids.entries) {
+      await plugin.show(
+        entry.value,
+        'Чистка шторки',
+        entry.key,
+        NotificationDetails(
+          android: AndroidNotificationDetails(
+            'push_sync_flow',
+            'flow',
+            tag: roomId,
+          ),
+        ),
+        payload: LizaPushPayload(
+          client.clientName,
+          roomId,
+          entry.key,
+        ).toString(),
+      );
+    }
+
+    final shown = (await plugin.getActiveNotifications())
+        .where((n) => n.tag == roomId)
+        .map((n) => n.id);
+    expect(shown, containsAll(ids.values));
+    // /notifications отдаёт read с задержкой на обработку квитанции.
+    var removed = 0;
+    final end = DateTime.now().add(const Duration(seconds: 20));
+    while (removed < 2 && DateTime.now().isBefore(end)) {
+      removed += await sweepReadAndroidBanners(
+        client: client,
+        plugin: plugin,
+        clientCount: matrix.widget.clients.length,
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    final left = (await plugin.getActiveNotifications())
+        .where((n) => n.tag == roomId)
+        .map((n) => n.id)
+        .toSet();
+    expect(left, isNot(contains(ids[e1])), reason: 'e1 прочитано — снять');
+    expect(left, isNot(contains(ids[e2])), reason: 'e2 прочитано — снять');
+    expect(left, contains(ids[e3]), reason: 'e3 не прочитано — оставить');
+    await plugin.cancel(ids[e3]!, tag: roomId);
+    expect(tester.takeException(), isNull);
+  } finally {
+    await otherDeviceA.leaveAndForget(roomId);
+    await actorB.leaveAndForget(roomId);
+    await otherDeviceA.logout();
+    await actorB.logout();
+  }
+}
+
+Future<void> _checkMessagingStyle(WidgetTester tester) async {
+  debugPrint('[push_sync_flow] _checkMessagingStyle');
+  final actorB = await E2eActor.login(E2eConfig.homeserver, E2eConfig.userB);
+  final otherDeviceA = await E2eActor.login(
+    E2eConfig.homeserver,
+    E2eConfig.userA,
+  );
+  final roomId = await actorB.createGroupChat([
+    otherDeviceA.userId,
+  ], name: 'Переписка в шторке');
+  try {
+    await otherDeviceA.joinRoom(roomId);
+    const broken = 'mxc://example.invalid/%FF';
+    await actorB.api.setRoomStateWithKey(roomId, 'm.room.avatar', '', {
+      'url': broken,
+    });
+
+    final matrix = Matrix.of(
+      tester.element(find.byType(ChatListViewBody).first),
+    );
     final client = matrix.client;
     final plugin = FlutterLocalNotificationsPlugin();
-    await plugin.cancelAll();
 
     Future<void> push(String eventId) => pushHelper(
       PushNotification(devices: const [], roomId: roomId, eventId: eventId),
@@ -215,11 +237,29 @@ void main() {
             .where((n) => n.tag == roomId)
             .toList();
 
+    final deadline = DateTime.now().add(const Duration(seconds: 20));
+    String? avatar() => client.getRoomById(roomId)?.avatar?.toString();
+    while (avatar() != broken && DateTime.now().isBefore(deadline)) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(
+      avatar(),
+      broken,
+      reason: 'Битый аватар должен попасть в клиент до показа',
+    );
+    // Уведомление о приглашении не входит в историю двух сообщений.
+    for (final invite in await ofRoom()) {
+      await plugin.cancel(invite.id!, tag: roomId);
+    }
+    final e1 = await actorB.sendText(roomId, 'раз');
     await push(e1);
+    final e2 = await actorB.sendText(roomId, 'два');
     await push(e2);
     var room = await ofRoom();
     expect(room, hasLength(1), reason: 'одно уведомление-переписка на чат');
     expect(room.single.id, pushEventNotificationId(client.clientName, e2));
+    // Плагин не возвращает payload из шторки. Адресат проверен по тегу и id.
+    expect(room.single.tag, roomId);
     final style = await AndroidFlutterLocalNotificationsPlugin()
         .getActiveNotificationMessagingStyle(room.single.id!, tag: roomId);
     expect(style?.messages?.map((m) => m.text), ['раз', 'два']);
@@ -231,7 +271,33 @@ void main() {
         .getActiveNotificationMessagingStyle(room.single.id!, tag: roomId);
     expect(again?.messages, hasLength(2), reason: 'и строку не задваивает');
 
-    await otherDeviceA.sendReadReceipt(roomId, e2);
+    await push(e1);
+    room = await ofRoom();
+    expect(room.single.id, pushEventNotificationId(client.clientName, e2));
+    final replay = await AndroidFlutterLocalNotificationsPlugin()
+        .getActiveNotificationMessagingStyle(room.single.id!, tag: roomId);
+    expect(replay?.messages?.map((m) => m.text), ['раз', 'два']);
+
+    // Новое событие одновременно с повторной доставкой двух предыдущих.
+    final e3 = await actorB.sendText(roomId, 'три');
+    await Future.wait([push(e2), push(e3), push(e1)]);
+    room = await ofRoom();
+    expect(room, hasLength(1), reason: 'параллельная доставка в одну комнату');
+    expect(room.single.id, pushEventNotificationId(client.clientName, e3));
+    final concurrent = await AndroidFlutterLocalNotificationsPlugin()
+        .getActiveNotificationMessagingStyle(room.single.id!, tag: roomId);
+    expect(concurrent?.messages?.map((m) => m.text), ['раз', 'два', 'три']);
+    final older = await actorB.sendText(roomId, 'четыре');
+    final newer = await actorB.sendText(roomId, 'пять');
+    await push(newer);
+    await push(older);
+    expect(
+      (await ofRoom()).single.id,
+      pushEventNotificationId(client.clientName, newer),
+    );
+    debugPrint('[push_sync_flow] параллельная доставка проверена');
+
+    await otherDeviceA.sendReadReceipt(roomId, e3);
     final end = DateTime.now().add(const Duration(seconds: 20));
     while ((await ofRoom()).isNotEmpty && DateTime.now().isBefore(end)) {
       await sweepReadAndroidBanners(
@@ -243,5 +309,10 @@ void main() {
     }
     expect(await ofRoom(), isEmpty, reason: 'прочитано на другом устройстве');
     expect(tester.takeException(), isNull);
-  });
+  } finally {
+    await otherDeviceA.leaveAndForget(roomId);
+    await actorB.leaveAndForget(roomId);
+    await otherDeviceA.logout();
+    await actorB.logout();
+  }
 }

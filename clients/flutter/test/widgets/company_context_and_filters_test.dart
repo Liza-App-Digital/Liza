@@ -152,7 +152,7 @@ void main() {
 
       expect(find.text('Пригласить в компанию'), findsOneWidget);
       expect(find.text('Настройки'), findsOneWidget);
-      expect(find.text('Удалить компанию через поддержку'), findsOneWidget);
+      expect(find.text('Удалить компанию'), findsOneWidget);
 
       await tester.tap(find.text('Пригласить в компанию'));
       await tester.pump();

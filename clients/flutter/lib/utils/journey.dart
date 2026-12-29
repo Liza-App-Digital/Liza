@@ -90,6 +90,7 @@ abstract final class Journey {
       'dropped_budget',
       'dropped_ttl',
     },
+    'result_screen': {'shown', 'unknown'},
     'bot_wait': {
       'replied',
       'late',

@@ -84,12 +84,13 @@ LeaveActionKind leaveActionKind({
   return LeaveActionKind.leaveChat;
 }
 
-/// Подпись действия. Один и тот же глагол идёт в пункт меню, в заголовок
+/// В меню компании указываем действие, а способ удаления через поддержку —
+/// в подтверждении. В остальных случаях один и тот же глагол идёт в заголовок
 /// диалога и на кнопку подтверждения: рассинхрон «Удалить чат» → «Покинуть»
 /// и был предметом жалобы LABA-2540.
 String leaveActionLabel(L10n l10n, LeaveActionKind kind) => switch (kind) {
   LeaveActionKind.hidden => '',
-  LeaveActionKind.deleteCompanyViaSupport => l10n.deleteCompanyViaSupport,
+  LeaveActionKind.deleteCompanyViaSupport => l10n.deleteCompanyMenuLabel,
   LeaveActionKind.declineInvite => l10n.declineInvitation,
   LeaveActionKind.unsubscribeCompany => l10n.unsubscribeFromCompany,
   LeaveActionKind.leaveChannel => l10n.channelLeave,

@@ -307,6 +307,81 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
 
+  for (final direct in [false, true]) {
+    testWidgets(
+      'некорректный MXC ${direct ? 'автора' : 'комнаты'} не скрывает текст',
+      (tester) async {
+        final matrix = await state(tester);
+        const sender = '@bob:example.invalid';
+        const badAvatar = 'mxc://example.invalid/%FF';
+        final message = Event(
+          eventId: r'$invalid-avatar',
+          senderId: sender,
+          originServerTs: DateTime.now(),
+          type: EventTypes.Message,
+          content: {'msgtype': 'm.text', 'body': 'Текст уведомления'},
+          room: room,
+        );
+        if (direct) {
+          client.accountData['m.direct'] = BasicEvent(
+            type: 'm.direct',
+            content: {
+              sender: [room.id],
+            },
+          );
+          room.setState(
+            Event(
+              eventId: r'$sender-bad-avatar',
+              senderId: sender,
+              stateKey: sender,
+              originServerTs: DateTime.now(),
+              type: EventTypes.RoomMember,
+              content: {
+                'membership': 'join',
+                'displayname': 'Bob',
+                'avatar_url': badAvatar,
+              },
+              room: room,
+            ),
+          );
+          expect(room.isDirectChat, isTrue);
+          expect(
+            message.senderFromMemoryOrFallback.avatarUrl.toString(),
+            badAvatar,
+          );
+        } else {
+          room.setState(
+            Event(
+              eventId: r'$room-bad-avatar',
+              senderId: sender,
+              stateKey: '',
+              originServerTs: DateTime.now(),
+              type: EventTypes.RoomAvatar,
+              content: {'url': badAvatar},
+              room: room,
+            ),
+          );
+          expect(room.isDirectChat, isFalse);
+          expect(room.avatar.toString(), badAvatar);
+        }
+        final logStart = Logs().outputEvents.length;
+        matrix.showLocalNotification(message);
+        await untilShowSettled(tester);
+        final call = calls.single;
+        expect(call.method, 'show');
+        expect(call.arguments['body'], contains('Текст уведомления'));
+        expect(
+          Logs().outputEvents.skip(logStart).map((event) => event.title),
+          isNot(contains('Unable to download avatar for macOS notification')),
+        );
+        submitted.complete();
+        await tester.pumpAndSettle();
+      },
+      skip: !Platform.isMacOS,
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    );
+  }
+
   // ledger:RL-macos-push-wait-system-banner
   /// Неактивная Лиза с живым pusher'ом: прокручиваем всё окно ожидания
   /// системного баннера, [meanwhile] — то, что случилось, пока ждали.
@@ -350,4 +425,23 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
   }
+
+  testWidgets(
+    'выход из аккаунта во время ожидания APNs отменяет локальный показ',
+    (tester) async {
+      push.pusherRegisteredByClient[client.clientName] = true;
+      final matrix = await state(tester);
+      final waiting = event(r'$waiting-logout');
+      matrix.showLocalNotification(waiting);
+      await tester.pump(const Duration(seconds: 1));
+      push.clearSystemBannerState(client.clientName);
+      matrix.widget.clients.remove(client);
+      await tester.pump(BackgroundPush.systemBannerWait);
+      await untilShowSettled(tester);
+      expect(calls, isEmpty);
+      expect(push.isLocallyShown(waiting.eventId), isFalse);
+    },
+    skip: !Platform.isMacOS,
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }

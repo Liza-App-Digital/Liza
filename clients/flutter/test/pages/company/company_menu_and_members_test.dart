@@ -325,7 +325,7 @@ void main() {
         expect(find.text('Управление участниками'), findsOneWidget);
         expect(find.text('Пригласить в компанию'), findsOneWidget);
         expect(find.text('Настройки'), findsOneWidget);
-        expect(find.text('Удалить компанию через поддержку'), findsOneWidget);
+        expect(find.text('Удалить компанию'), findsOneWidget);
         expect(find.text('Отключить уведомления'), findsNothing);
         expect(find.text('Поиск'), findsNothing);
         await tester.tapAt(Offset.zero);
@@ -337,7 +337,7 @@ void main() {
         expect(find.text('Детали'), findsNothing);
         expect(find.text('Изменить описание'), findsOneWidget);
         expect(find.text('Управление участниками'), findsOneWidget);
-        expect(find.text('Удалить компанию через поддержку'), findsOneWidget);
+        expect(find.text('Удалить компанию'), findsOneWidget);
         await tester.tapAt(Offset.zero);
         await tester.pumpAndSettle();
 
@@ -346,7 +346,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Управление участниками'), findsOneWidget);
         expect(find.text('Настройки'), findsOneWidget);
-        expect(find.text('Удалить компанию через поддержку'), findsNothing);
+        expect(find.text('Удалить компанию'), findsNothing);
 
         await drainTimers(tester);
       },
@@ -743,6 +743,161 @@ void main() {
   });
 
   group('Карточка участника: выпадашки ролей, исключение, удаление из компании', () {
+    // AC:RL-company-menu-and-members/11
+    void expectAligned(WidgetTester tester, Finder role, Finder remove) {
+      final selector = tester.getRect(role);
+      final button = tester.getRect(remove);
+      expect(selector.top, closeTo(button.top, 0.1));
+      expect(selector.bottom, closeTo(button.bottom, 0.1));
+    }
+
+    testWidgets(
+      'Роль без прав и роль недоступной комнаты объясняют ограничение без сетевого действия',
+      (tester) async {
+        const target = '@alice:other.invalid';
+        final chat = makeRoom(
+          id: '!readonly:${ownDomain()}',
+          name: 'Всё о полезном питании',
+          users: {client.userID!: 50, target: 0},
+        );
+        final editable = makeRoom(
+          id: '!project:${ownDomain()}',
+          name: 'Проект',
+          users: {client.userID!: 100, target: 99},
+        );
+        for (final joined in [true, false]) {
+          final id = joined ? chat.id : '!missing:other.invalid';
+          await tester.pumpWidget(
+            wrapLightweight(
+              AccessAdminPanel(
+                userId: target,
+                dossier: AccessDossier(
+                  isLocal: true,
+                  serverName: ownDomain(),
+                  deactivated: false,
+                  spaces: const [],
+                  channels: const [],
+                  bots: const [],
+                  chats: [
+                    DossierEntry(
+                      roomId: editable.id,
+                      name: 'Проект',
+                      level: AccessLevel.admin,
+                      powerLevel: 99,
+                    ),
+                    DossierEntry(
+                      roomId: id,
+                      name: 'Всё о полезном питании',
+                      level: AccessLevel.user,
+                    ),
+                  ],
+                ),
+                onToggleActive: () => fail('Нельзя менять аккаунт'),
+                onChangeRole: (_, _) async => fail('Нет доступа к смене роли'),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final message = joined
+              ? 'У вас нет прав на изменение роли этого участника'
+              : 'Вы не состоите в этом чате или он недоступен';
+          expect(find.text(message), findsNothing);
+          expect(
+            find.byKey(ValueKey('dossier_role_dropdown_$id')),
+            findsNothing,
+          );
+          // AC:RL-company-menu-and-members/12
+          final first = find.byKey(
+            ValueKey('dossier_role_dropdown_${editable.id}'),
+          );
+          final second = find.byKey(ValueKey('dossier_role_unavailable_$id'));
+          expect(
+            tester.getTopLeft(second).dy - tester.getBottomLeft(first).dy,
+            greaterThanOrEqualTo(8),
+          );
+          await tester.tap(second);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text(message), findsOneWidget);
+          await tester.pump(const Duration(seconds: 6));
+          await tester.pumpAndSettle();
+        }
+      },
+      variant: _allPlatforms,
+    );
+
+    testWidgets(
+      'На узком экране подпространство не получает корзину компании, роль разработчика видна только разработчику',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 840);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        const target = '@test:example.com';
+        final matrix = _TestMatrixState(client);
+        final dossier = AccessDossier.fromJson({
+          'is_local': true,
+          'server': {
+            'name': 'example.com',
+            'role': {'code': 'developer', 'label': 'Разработчик'},
+          },
+          'spaces': [
+            {
+              'room_id': '!child:example.com',
+              'name': 'Подпространство',
+              'level': 'user',
+            },
+            {
+              'room_id': '!root:example.com',
+              'name': 'Компания Розенталь',
+              'level': 'user',
+            },
+          ],
+        }).copyWith();
+        await tester.pumpWidget(
+          wrapLightweight(
+            Provider<liza_matrix.MatrixState>.value(
+              value: matrix,
+              child: AccessAdminPanel(
+                userId: target,
+                companyRoomId: '!root:example.com',
+                dossier: dossier,
+                onToggleActive: () {},
+                onRemoveFromCompany: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Разработчик'), findsNothing);
+        final remove = find.byKey(
+          const ValueKey('access_remove_from_company_button'),
+        );
+        expect(remove, findsOneWidget);
+        expectAligned(
+          tester,
+          find.byKey(
+            const ValueKey('dossier_role_unavailable_!root:example.com'),
+          ),
+          remove,
+        );
+        expect(
+          tester.getTopLeft(remove).dy,
+          greaterThan(tester.getTopLeft(find.text('Компания Розенталь')).dy),
+        );
+        matrix.userRoleService.applyOwnAccountData(client.userID!, {
+          'role': 'user',
+          'extra_roles': ['developer'],
+        });
+        await tester.pump();
+        expect(find.text('Разработчик'), findsOneWidget);
+        matrix.userRoleService.applyOwnAccountData(client.userID!, {
+          'role': 'user',
+        });
+        await tester.pump();
+        expect(find.text('Разработчик'), findsNothing);
+      },
+      variant: _allPlatforms,
+    );
+
     // AC:RL-company-menu-and-members/6
     testWidgets(
       'Выпадашка роли, кнопка-урна «Исключить» и кнопка «Удалить из компании» (в т.ч. для чужого сервера)',
@@ -769,6 +924,7 @@ void main() {
           wrapLightweight(
             AccessAdminPanel(
               userId: targetId,
+              companyRoomId: company.id,
               dossier: AccessDossier(
                 displayName: 'Даниэль Фурман',
                 deactivated: false,
@@ -820,14 +976,14 @@ void main() {
         expect(changedEntry?.roomId, chat.id);
         expect(changedPower, 50);
 
-        // Иконка урны с подсказкой «Исключить» только у чата, не у компании.
-        expect(find.byKey(ValueKey('dossier_kick_${company.id}')), findsNothing);
+        // Исключение из чата и удаление из компании — разные действия.
+        expect(
+          find.byKey(ValueKey('dossier_kick_${company.id}')),
+          findsNothing,
+        );
         final kickBtn = find.byKey(ValueKey('dossier_kick_${chat.id}'));
         expect(kickBtn, findsOneWidget);
-        expect(
-          tester.widget<IconButton>(kickBtn).tooltip,
-          'Исключить',
-        );
+        expect(tester.widget<IconButton>(kickBtn).tooltip, 'Исключить');
         await tester.tap(kickBtn);
         await tester.pumpAndSettle();
         expect(kickedEntry?.roomId, chat.id);
@@ -838,6 +994,29 @@ void main() {
         );
         final deactivateBtn = find.text('Деактивировать аккаунт');
         expect(removeBtn, findsOneWidget);
+        expectAligned(
+          tester,
+          find.byKey(ValueKey('dossier_role_dropdown_${company.id}')),
+          removeBtn,
+        );
+        expectAligned(
+          tester,
+          find.byKey(ValueKey('dossier_role_dropdown_${chat.id}')),
+          kickBtn,
+        );
+        expect(
+          tester.widget<IconButton>(removeBtn).tooltip,
+          'Удалить из компании',
+        );
+        expect(find.text('Удалить из компании'), findsNothing);
+        expect(
+          tester.getCenter(removeBtn).dx,
+          closeTo(tester.getCenter(kickBtn).dx, 0.1),
+        );
+        expect(
+          tester.getSize(removeBtn).width,
+          tester.getSize(removeBtn).height,
+        );
         expect(
           tester.getTopLeft(removeBtn).dy,
           lessThan(tester.getTopLeft(deactivateBtn).dy),
@@ -964,6 +1143,7 @@ void main() {
             wrapLightweight(
               const UserRoleBadge.forTest(
                 role: RoleView(code: 'developer', label: 'Разработчик'),
+                viewerIsDeveloper: true,
               ),
               theme: theme,
             ),
@@ -973,7 +1153,10 @@ void main() {
           final letter = tester.widget<Text>(find.text('Р'));
           final box = tester.widget<DecoratedBox>(
             find
-                .ancestor(of: find.text('Р'), matching: find.byType(DecoratedBox))
+                .ancestor(
+                  of: find.text('Р'),
+                  matching: find.byType(DecoratedBox),
+                )
                 .first,
           );
           expect(

@@ -105,6 +105,7 @@ class AccessDossier {
   final bool isLocal;
   final String serverName;
   final String? roleLabel;
+  final String? roleCode;
   final List<DossierEntry> spaces;
   final List<DossierEntry> channels;
   final List<DossierEntry> chats;
@@ -116,6 +117,7 @@ class AccessDossier {
     required this.isLocal,
     required this.serverName,
     this.roleLabel,
+    this.roleCode,
     required this.spaces,
     required this.channels,
     required this.chats,
@@ -139,6 +141,7 @@ class AccessDossier {
       isLocal: json['is_local'] as bool? ?? false,
       serverName: serverMap['name'] as String? ?? '',
       roleLabel: role is Map<String, dynamic> ? role['label'] as String? : null,
+      roleCode: role is Map<String, dynamic> ? role['code'] as String? : null,
       spaces: _entries(json['spaces']),
       channels: _entries(json['channels']),
       chats: _entries(json['chats']),
@@ -159,6 +162,7 @@ class AccessDossier {
         isLocal: isLocal,
         serverName: serverName,
         roleLabel: roleLabel,
+        roleCode: roleCode,
         spaces: spaces ?? this.spaces,
         channels: channels ?? this.channels,
         chats: chats ?? this.chats,

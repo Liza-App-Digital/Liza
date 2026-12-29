@@ -1344,6 +1344,44 @@ void main() {
     );
 
     testWidgets(
+      'живой исходный поток даёт подтвердить кадр после 20 с без смены источника',
+      (tester) async {
+        final sink = RecordingSink();
+        final prevSink = MediaQoe.sink;
+        MediaQoe.sink = sink;
+        addTearDown(() => MediaQoe.sink = prevSink);
+
+        var rendered = false;
+        readOverride = (_, property) async => switch (property) {
+          'vo-configured' => rendered ? 'yes' : 'no',
+          'estimated-frame-number' => rendered ? '2' : '0',
+          'demuxer-cache-duration' => '5',
+          'cache-speed' => '100000',
+          'paused-for-cache' => 'no',
+          _ => null,
+        };
+        await mount(tester, video(encrypted: false));
+        backends.single.frame();
+        for (var s = 1; s <= 21; s++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(sink.opens.last['startup_sla_breached'], isTrue);
+        expect(error, findsNothing);
+        expect(backends, hasLength(1));
+        rendered = true;
+        backends.single.position(const Duration(milliseconds: 200));
+        await tester.pump();
+        await unmount(tester);
+
+        final fin = sink.finishes.single;
+        expect(fin['outcome'], 'startup_timeout_recovered');
+        expect(fin['swapped'], isFalse);
+        expect(fin['frame_evidence'], 'rendered');
+        expect(fin['ttff_ms'], isA<int>());
+      },
+    );
+
+    testWidgets(
       'P0-2 / AC-15, AC-21: мёртвый старт без прогресса активирует fallback на 9 с и завершается до 35 с',
       (tester) async {
         final sink = RecordingSink();
@@ -1361,7 +1399,11 @@ void main() {
         expect(error, findsOneWidget);
         expect(backends.length, greaterThanOrEqualTo(2));
         expect(sink.finishes, isNotEmpty);
-        expect(sink.finishes.last['swapped'], isTrue);
+        final fin = sink.finishes.last;
+        expect(fin['swapped'], isTrue);
+        expect(fin['outcome'], 'swapped_failed');
+        expect(fin['startup_sla_breached'], isFalse);
+        expect(fin.containsKey('ttff_ms'), isFalse);
         await unmount(tester);
       },
     );

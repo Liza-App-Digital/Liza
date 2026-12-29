@@ -284,13 +284,13 @@ Future<MatrixFile> _downloadAudioAttachment(
   if (!kIsWeb) return fetchNetwork();
 
   // Web (P-11, AUDIO-PLAY): дискового кэша SDK нет — используем ограниченный
-  // in-memory LRU-кэш, чтобы повторное воспроизведение не качало файл заново.
+  // in-memory LRU-кэш для повторного воспроизведения и присоединения к прогреву.
   final result = await WebAudioCache.instance.getOrLoad(
     WebAudioCache.keyForEvent(event),
     fetchNetwork,
   );
-  if (result.source == WebAudioFetchSource.cacheHit) {
-    stats?.fromMemoryCache = true;
+  if (result.source != WebAudioFetchSource.network) {
+    stats?.fromMemoryCache = result.source == WebAudioFetchSource.cacheHit;
     stats?.onReceived(result.file.bytes.length);
     onProgress?.call(1.0);
   }

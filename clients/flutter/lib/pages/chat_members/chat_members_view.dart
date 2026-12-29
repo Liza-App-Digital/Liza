@@ -389,6 +389,7 @@ class ChatMembersView extends StatelessWidget {
 
     return AccessAdminPanel(
       dossier: dossier,
+      companyRoomId: controller.widget.roomId,
       userId: userId,
       onToggleActive: () => controller.toggleAccountActive(userId),
       onChangeRole: (entry, level) =>

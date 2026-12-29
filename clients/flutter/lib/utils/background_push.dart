@@ -58,6 +58,22 @@ class _LocalBannerObservation {
   DateTime? submittedAt;
 }
 
+typedef _BannerEvent = (String? clientName, String eventId);
+
+class _SystemBannerAccount {
+  int misses = 0;
+  DateTime? nextProbe;
+  int waiting = 0;
+  bool burstMissCounted = false;
+  final pendingEvents = <String, int>{};
+
+  void resetMisses() {
+    misses = 0;
+    nextProbe = null;
+    burstMissCounted = false;
+  }
+}
+
 class NoTokenException implements Exception {
   String get cause => 'Cannot get firebase token';
 }
@@ -494,8 +510,16 @@ class BackgroundPush {
   /// Нужен, чтобы опоздавший APNs-пуш того же события не дал второй баннер.
   /// Ограничен по размеру: держать всю историю незачем, дубль возможен только
   /// в окне «локально показали → приехал пуш».
-  final _locallyShownEventIds = <String, _LocalBannerObservation>{};
+  final _locallyShownEventIds = <_BannerEvent, _LocalBannerObservation>{};
   static const _locallyShownLimit = 200;
+
+  String? _bannerClientName(String? clientName) =>
+      clientName?.isNotEmpty == true
+      ? clientName
+      : clients.singleOrNull?.clientName;
+
+  _BannerEvent _bannerEvent(String eventId, String? clientName) =>
+      (_bannerClientName(clientName), eventId);
 
   Object? markLocallyShown(
     String eventId, {
@@ -507,18 +531,20 @@ class BackgroundPush {
     String? relationTargetId,
   }) {
     if (eventId.isEmpty) return null;
-    _locallyShownEventIds.remove(eventId);
-    _locallyShownEventIds[eventId] = _LocalBannerObservation(
+    final key = _bannerEvent(eventId, clientName);
+    _locallyShownEventIds.remove(key);
+    final reservation = _LocalBannerObservation(
       originServerTs: originServerTs,
-      clientName: clientName?.isNotEmpty == true ? clientName : null,
+      clientName: key.$1,
       mediaKind: pushMediaKind(msgtype, isVoice: isVoice),
       relationKind: relationKind,
       relationTargetId: relationTargetId,
     );
+    _locallyShownEventIds[key] = reservation;
     if (_locallyShownEventIds.length > _locallyShownLimit) {
       _locallyShownEventIds.remove(_locallyShownEventIds.keys.first);
     }
-    return _locallyShownEventIds[eventId];
+    return reservation;
   }
 
   /// Отдельно от раннего резерва: только успешный ответ API уведомлений ОС.
@@ -528,14 +554,17 @@ class BackgroundPush {
     required Object? reservation,
     DateTime? now,
   }) {
-    final current = _locallyShownEventIds[eventId];
-    if (current != null && identical(current, reservation)) {
-      current.submittedAt = now ?? DateTime.now();
+    if (reservation is _LocalBannerObservation &&
+        identical(
+          _locallyShownEventIds[(reservation.clientName, eventId)],
+          reservation,
+        )) {
+      reservation.submittedAt = now ?? DateTime.now();
     }
   }
 
-  bool isLocallyShown(String eventId) =>
-      _locallyShownEventIds.containsKey(eventId);
+  bool isLocallyShown(String eventId, {String? clientName}) =>
+      _locallyShownEventIds.containsKey(_bannerEvent(eventId, clientName));
 
   /// События, по которым APNs-пуш УЖЕ дошёл до этого процесса (`onMessage`;
   /// на macOS его зовёт `willPresent`, на iOS — `didReceiveRemoteNotification`,
@@ -545,19 +574,23 @@ class BackgroundPush {
   /// sync идёт дольше), баннер уже нарисовал натив, и локальное уведомление из
   /// sync дало бы второй баннер и второй звук — инвариант «ровно один
   /// показывающий» (LABA-2354, `RL-macos-push-background-banner`).
-  final _nativelyReceivedEventIds = <String>[];
+  final _nativelyReceivedEventIds = <_BannerEvent>{};
 
-  void markNativelyReceived(String eventId) {
+  void markNativelyReceived(String eventId, {String? clientName}) {
     if (eventId.isEmpty) return;
-    _nativelyReceivedEventIds.remove(eventId);
-    _nativelyReceivedEventIds.add(eventId);
+    _markNativelyReceived(_bannerEvent(eventId, clientName));
+  }
+
+  void _markNativelyReceived(_BannerEvent key) {
+    _nativelyReceivedEventIds.remove(key);
+    _nativelyReceivedEventIds.add(key);
     if (_nativelyReceivedEventIds.length > _locallyShownLimit) {
-      _nativelyReceivedEventIds.removeAt(0);
+      _nativelyReceivedEventIds.remove(_nativelyReceivedEventIds.first);
     }
   }
 
-  bool isNativelyReceived(String eventId) =>
-      _nativelyReceivedEventIds.contains(eventId);
+  bool isNativelyReceived(String eventId, {String? clientName}) =>
+      _nativelyReceivedEventIds.contains(_bannerEvent(eventId, clientName));
 
   /// macOS: баннер события уже в Центре уведомлений, хотя
   /// `didReceiveRemoteNotification` до процесса ещё не дошёл. У скрытого окна
@@ -573,17 +606,21 @@ class BackgroundPush {
     Future<bool> Function(String eventId)? lookup,
   }) async {
     if (eventId.isEmpty) return false;
-    if (isNativelyReceived(eventId)) return true;
+    final key = _bannerEvent(eventId, clientName);
+    if (key.$1 == null && clients.length > 1) return false;
+    if (_nativelyReceivedEventIds.contains(key)) return true;
+    final state = _bannerAccount(key.$1);
     final found = lookup != null
         ? await lookup(eventId)
         : await (apns?.isEventDelivered(
                 eventId,
-                clientName: clientName,
+                clientName: key.$1,
                 singleAccount: clients.length <= 1,
               ) ??
               Future.value(false));
-    if (found) markNativelyReceived(eventId);
-    return found || isNativelyReceived(eventId);
+    if (!_isCurrentBannerAccount(key.$1, state)) return false;
+    if (found) _markNativelyReceived(key);
+    return found || _nativelyReceivedEventIds.contains(key);
   }
 
   /// Сколько локальный путь macOS ждёт системный APNs-баннер того же события.
@@ -598,38 +635,43 @@ class BackgroundPush {
   /// аккаунт не застревал в `miss_limit` навсегда (P-08).
   static const systemBannerMissLimit = 5;
   static const systemBannerMissProbeInterval = Duration(minutes: 5);
-  final _systemBannerMissesByClient = <String, int>{};
-  // Пачка одновременных ожиданий (пробуждение Мака) — один промах per-account.
-  final _burstMissCountedByClient = <String, bool>{};
-  final _awaitingCountByClient = <String, int>{};
-  final _missProbeAtByClient = <String, DateTime>{};
-  final _awaitingSystemBanner = <String>{};
+  final _systemBannerAccounts = <String?, _SystemBannerAccount>{};
   // Окно APNs считается от начала ожидания, а не от локального показа: тот
   // случается уже после ожидания, и опоздание в 5–13 с обнуляло бы промахи.
-  final _systemWaitStartedAt = <String, DateTime>{};
+  final _systemWaitStartedAt = <_BannerEvent, DateTime>{};
   // Событие уже отдано системе: поздний `willPresent` не должен его глушить.
-  final _yieldedToSystem = <String>[];
+  final _yieldedToSystem = <_BannerEvent>{};
   // Почему ожидание системного баннера пропущено: без причины дубль нельзя
   // отнести ни к промахам, ни к незарегистрированному pusher, ни к активному окну.
-  final _waitSkipReasons = <String, String>{};
+  final _waitSkipReasons = <_BannerEvent, String>{};
 
-  void _resetSystemBannerMisses(String? clientName) {
-    if (clientName == null || clientName.isEmpty) return;
-    _systemBannerMissesByClient.remove(clientName);
-    _missProbeAtByClient.remove(clientName);
-    _burstMissCountedByClient.remove(clientName);
+  _SystemBannerAccount _bannerAccount(String? clientName) =>
+      _systemBannerAccounts.putIfAbsent(clientName, _SystemBannerAccount.new);
+
+  bool _isCurrentBannerAccount(
+    String? clientName,
+    _SystemBannerAccount state,
+  ) => identical(_systemBannerAccounts[clientName], state);
+
+  void _resetSystemBannerWait(String clientName) {
+    // Поздние результаты проверки шторки не должны попадать в новое состояние.
+    _systemBannerAccounts.remove(clientName);
+    _systemWaitStartedAt.removeWhere((key, _) => key.$1 == clientName);
+    _waitSkipReasons.removeWhere((key, _) => key.$1 == clientName);
   }
 
-  /// Очистить состояние ожидания системного баннера для аккаунта (logout /
-  /// сброс pusher).
+  /// Выход: удалить наблюдения и отменить ожидания этого аккаунта.
   void clearSystemBannerState(String clientName) {
-    _resetSystemBannerMisses(clientName);
-    _awaitingCountByClient.remove(clientName);
+    _resetSystemBannerWait(clientName);
+    pusherRegisteredByClient.remove(clientName);
+    _yieldedToSystem.removeWhere((key) => key.$1 == clientName);
+    _locallyShownEventIds.removeWhere((key, _) => key.$1 == clientName);
+    _nativelyReceivedEventIds.removeWhere((key) => key.$1 == clientName);
   }
 
-  void _noteWaitSkip(String eventId, String reason) {
-    _waitSkipReasons.remove(eventId);
-    _waitSkipReasons[eventId] = reason;
+  void _noteWaitSkip(_BannerEvent key, String reason) {
+    _waitSkipReasons.remove(key);
+    _waitSkipReasons[key] = reason;
     if (_waitSkipReasons.length > _locallyShownLimit) {
       _waitSkipReasons.remove(_waitSkipReasons.keys.first);
     }
@@ -638,7 +680,8 @@ class BackgroundPush {
   /// Причина пропуска ожидания для события (`encrypted`, `miss_limit`,
   /// `no_pusher`, `active`); `null` — ждали сколько положено.
   @visibleForTesting
-  String? waitSkipReason(String eventId) => _waitSkipReasons[eventId];
+  String? waitSkipReason(String eventId, {String? clientName}) =>
+      _waitSkipReasons[_bannerEvent(eventId, clientName)];
   static const _confirmDelay = Duration(seconds: 2);
 
   /// macOS: уступить показ системному APNs-баннеру. У неактивной Лизы
@@ -658,19 +701,24 @@ class BackgroundPush {
   }) async {
     if (eventId.isEmpty) return false;
     final currentTime = now ?? DateTime.now();
+    final key = _bannerEvent(eventId, clientName);
+    final state = _bannerAccount(clientName);
+    bool isCurrent() => _isCurrentBannerAccount(clientName, state);
     Future<bool> delivered() =>
         isDeliveredByOs(eventId, clientName: clientName, lookup: lookup);
     var waited = Duration.zero;
     bool yielded() {
-      _resetSystemBannerMisses(clientName);
-      _yieldedToSystem.add(eventId);
+      if (!isCurrent()) return false;
+      state.resetMisses();
+      _yieldedToSystem.add(key);
       if (_yieldedToSystem.length > _locallyShownLimit) {
-        _yieldedToSystem.removeAt(0);
+        _yieldedToSystem.remove(_yieldedToSystem.first);
       }
       unawaited(
         _confirmSystemBanner(
           eventId,
           clientName: clientName,
+          state: state,
           encrypted: encrypted,
           waited: waited,
           lookup: lookup,
@@ -681,56 +729,70 @@ class BackgroundPush {
 
     if (pusherRegisteredByClient[clientName] != true) {
       if (await delivered()) return yielded();
-      _noteWaitSkip(eventId, 'no_pusher');
+      if (isCurrent()) _noteWaitSkip(key, 'no_pusher');
       return false;
     }
 
-    final misses = _systemBannerMissesByClient[clientName] ?? 0;
-    if (misses >= systemBannerMissLimit) {
+    bool inCooldown() =>
+        state.misses >= systemBannerMissLimit &&
+        state.nextProbe?.isAfter(currentTime) == true;
+    if (inCooldown()) {
       if (await delivered()) return yielded();
-      final nextProbeAt = _missProbeAtByClient[clientName];
-      if (nextProbeAt != null && currentTime.isBefore(nextProbeAt)) {
-        _noteWaitSkip(eventId, 'miss_limit');
+      if (!isCurrent()) return false;
+      if (inCooldown()) {
+        _noteWaitSkip(key, 'miss_limit');
         return false;
       }
-      // Cooldown истёк — делаем одну контрольную попытку ожидания, заранее
-      // сдвигая следующее окно пробы, чтобы пачка не ждала целиком.
-      _missProbeAtByClient[clientName] = currentTime.add(
-        systemBannerMissProbeInterval,
-      );
     }
     // Регистрируем до первого await: пока ждём, Лизу могут активировать, и
     // тогда гейт `willPresent` обязан отдать этому событию баннер.
-    _awaitingSystemBanner.add(eventId);
-    _awaitingCountByClient[clientName] =
-        (_awaitingCountByClient[clientName] ?? 0) + 1;
-    _systemWaitStartedAt[eventId] = currentTime;
-    if (_systemWaitStartedAt.length > _locallyShownLimit) {
-      _systemWaitStartedAt.remove(_systemWaitStartedAt.keys.first);
-    }
+    state.pendingEvents.update(
+      eventId,
+      (count) => count + 1,
+      ifAbsent: () => 1,
+    );
+    var startedWait = false;
     try {
       if (await delivered()) return yielded();
+      if (!isCurrent()) return false;
       final active = appActive != null
           ? await appActive()
           : await (apns?.isAppActive() ?? Future.value(true));
+      if (!isCurrent()) return false;
       if (active) {
         if (await delivered()) return yielded();
-        _noteWaitSkip(eventId, 'active');
+        if (isCurrent()) _noteWaitSkip(key, 'active');
         return false;
+      }
+      if (inCooldown()) {
+        _noteWaitSkip(key, 'miss_limit');
+        return false;
+      }
+      if (state.misses >= systemBannerMissLimit) {
+        // Резервируем пробу только после проверки фокуса. Конкурентный вызов
+        // увидит следующий срок и не задержит всю пачку.
+        state.nextProbe = currentTime.add(systemBannerMissProbeInterval);
+      }
+      startedWait = true;
+      state.waiting++;
+      _waitSkipReasons.remove(key);
+      _systemWaitStartedAt.remove(key);
+      _systemWaitStartedAt[key] = currentTime;
+      if (_systemWaitStartedAt.length > _locallyShownLimit) {
+        _systemWaitStartedAt.remove(_systemWaitStartedAt.keys.first);
       }
       while (waited < systemBannerWait) {
         await Future<void>.delayed(_systemBannerPoll);
+        if (!isCurrent()) return false;
         waited += _systemBannerPoll;
-        if (await delivered()) {
-          return yielded();
-        }
+        if (await delivered()) return yielded();
+        if (!isCurrent()) return false;
       }
-      if (_burstMissCountedByClient[clientName] != true) {
-        _burstMissCountedByClient[clientName] = true;
-        final nextMisses = (_systemBannerMissesByClient[clientName] ?? 0) + 1;
-        _systemBannerMissesByClient[clientName] = nextMisses;
-        if (nextMisses >= systemBannerMissLimit) {
-          _missProbeAtByClient[clientName] = (now ?? DateTime.now()).add(
+      if (!state.burstMissCounted) {
+        // Пачка одновременных ожиданий при пробуждении — один промах.
+        state.burstMissCounted = true;
+        if (++state.misses >= systemBannerMissLimit) {
+          state.nextProbe = (now ?? DateTime.now()).add(
             systemBannerMissProbeInterval,
           );
         }
@@ -743,14 +805,13 @@ class BackgroundPush {
       );
       return false;
     } finally {
-      _awaitingSystemBanner.remove(eventId);
-      final remaining = (_awaitingCountByClient[clientName] ?? 1) - 1;
-      if (remaining <= 0) {
-        _awaitingCountByClient.remove(clientName);
-        _burstMissCountedByClient.remove(clientName);
+      final remaining = state.pendingEvents[eventId]! - 1;
+      if (remaining == 0) {
+        state.pendingEvents.remove(eventId);
       } else {
-        _awaitingCountByClient[clientName] = remaining;
+        state.pendingEvents[eventId] = remaining;
       }
+      if (startedWait && --state.waiting == 0) state.burstMissCounted = false;
     }
   }
 
@@ -759,6 +820,7 @@ class BackgroundPush {
   Future<void> _confirmSystemBanner(
     String eventId, {
     required String clientName,
+    required _SystemBannerAccount state,
     required bool encrypted,
     required Duration waited,
     Future<bool> Function(String eventId)? lookup,
@@ -775,8 +837,10 @@ class BackgroundPush {
     var found = await inCenter();
     if (!found) {
       await Future<void>.delayed(_confirmDelay);
+      if (!_isCurrentBannerAccount(clientName, state)) return;
       found = await inCenter();
     }
+    if (!_isCurrentBannerAccount(clientName, state)) return;
     PushAckLog.instance.record(
       eventId,
       found ? PushAckOutcome.systemShown : PushAckOutcome.yieldedUnconfirmed,
@@ -817,11 +881,25 @@ class BackgroundPush {
   Future<NativeBannerGate> nativeBannerGate(
     Map<String, dynamic> userInfo,
   ) async {
+    final eventId = userInfo['event_id'] as String?;
+    final accountName = pushClientNameFromRaw(userInfo);
+    if (accountName != null &&
+        !clients.any((client) => client.clientName == accountName)) {
+      _journalGate(PushReason.suppress, eventId, observation: userInfo);
+      return NativeBannerGate.suppress;
+    }
+    final clientName = _bannerClientName(accountName);
+    final state = _bannerAccount(clientName);
     final verdict = await classifyNativeBanner(userInfo);
+    if (!_isCurrentBannerAccount(clientName, state)) {
+      _journalGate(PushReason.suppress, eventId, observation: userInfo);
+      return NativeBannerGate.suppress;
+    }
     return nativeBannerGateFor(
       verdict.decision,
-      userInfo['event_id'] as String?,
+      eventId,
       observation: userInfo,
+      clientName: clientName,
     );
   }
 
@@ -830,7 +908,12 @@ class BackgroundPush {
     ApnsBannerDecision decision,
     String? eventId, {
     Map<String, dynamic>? observation,
+    String? clientName,
   }) {
+    final key = _bannerEvent(
+      eventId ?? '',
+      clientName ?? pushClientNameFromRaw(observation ?? const {}),
+    );
     void note(PushReason reason) =>
         _journalGate(reason, eventId, observation: observation);
     switch (decision) {
@@ -843,11 +926,11 @@ class BackgroundPush {
           note(PushReason.silent);
           return NativeBannerGate.silent;
         }
-        if (isLocallyShown(eventId)) {
+        if (_locallyShownEventIds.containsKey(key)) {
           note(PushReason.suppress);
           return NativeBannerGate.suppress;
         }
-        markNativelyReceived(eventId);
+        _markNativelyReceived(key);
         Logs().v('[Push] Native banner: push ahead of sync', eventId);
         note(PushReason.banner);
         return NativeBannerGate.banner;
@@ -855,9 +938,12 @@ class BackgroundPush {
         // Локальный путь стоит в ожидании системного баннера
         // ([awaitSystemBanner]) и сам уже не нарисует — баннер отдаёт натив.
         if (eventId != null &&
-            (_awaitingSystemBanner.contains(eventId) ||
-                _yieldedToSystem.contains(eventId))) {
-          markNativelyReceived(eventId);
+            (_systemBannerAccounts[key.$1]?.pendingEvents.containsKey(
+                      eventId,
+                    ) ==
+                    true ||
+                _yieldedToSystem.contains(key))) {
+          _markNativelyReceived(key);
           note(PushReason.banner);
           return NativeBannerGate.banner;
         }
@@ -902,35 +988,30 @@ class BackgroundPush {
   ) async {
     final roomId = userInfo['room_id'] as String?;
     final eventId = userInfo['event_id'] as String?;
-    final localOwner = _locallyShownEventIds[eventId]?.clientName;
-    final targetName =
-        pushClientNameFromRaw(userInfo) ?? clients.singleOrNull?.clientName;
-    if (eventId != null &&
-        eventId.isNotEmpty &&
-        isLocallyShown(eventId) &&
-        ((clients.length == 1 && localOwner == null) ||
-            (localOwner != null && localOwner == targetName))) {
+    final clientName = pushClientNameFromRaw(userInfo);
+    final local =
+        _locallyShownEventIds[_bannerEvent(eventId ?? '', clientName)];
+    if (local != null) {
       Logs().v('[Push] Suppress native banner: already shown locally', eventId);
-      final local = _locallyShownEventIds[eventId]!;
       return ApnsBannerVerdict(
         ApnsBannerDecision.suppressLocal,
-        originServerTs:
-            local.clientName != null &&
-                local.clientName == userInfo['client_name']
-            ? local.originServerTs
-            : null,
+        originServerTs: clientName != null ? local.originServerTs : null,
       );
     }
     if (roomId == null ||
         roomId.isEmpty ||
         eventId == null ||
-        eventId.isEmpty) {
+        eventId.isEmpty ||
+        clients.isEmpty) {
       return const ApnsBannerVerdict(ApnsBannerDecision.noEvent);
     }
-    final clientName = userInfo['client_name'] as String?;
+    if (clientName != null &&
+        !clients.any((client) => client.clientName == clientName)) {
+      return const ApnsBannerVerdict(ApnsBannerDecision.noEvent);
+    }
     final target = clientForPush(
       clients: clients,
-      clientName: (clientName?.isEmpty ?? true) ? null : clientName,
+      clientName: clientName,
       roomId: roomId,
       senderId: userInfo['sender'] as String?,
     );
@@ -1003,10 +1084,7 @@ class BackgroundPush {
     final raw = Map<String, dynamic>.from(message['data'] ?? message);
     final jr = journal ?? PushJournal.instance;
     // Диагностическая принадлежность только из payload, без routing fallback.
-    final rawClientName = raw['client_name'];
-    final accountName = rawClientName is String && rawClientName.isNotEmpty
-        ? rawClientName
-        : null;
+    final accountName = pushClientNameFromRaw(raw);
     final apnsMediaKind = pushApnsMediaKind(raw);
     // Журнал — наблюдатель: его сбой не трогает решение и retract
     // (RL-macos-push-late-apns-retract AC-7, RL-push-health-report AC-7).
@@ -1033,6 +1111,14 @@ class BackgroundPush {
       } catch (_) {}
     }
 
+    // Поздний callback вышедшего аккаунта нельзя передавать fallback-клиенту.
+    if (Platform.isMacOS &&
+        (clients.isEmpty ||
+            (accountName != null &&
+                !clients.any((client) => client.clientName == accountName)))) {
+      return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
+    }
+
     // Тихий «почисти шторку» — не уведомление: мимо pushHelper (там counts-only
     // при одном аккаунте = cancelAll плагина), мимо гейта баннера и дедупа.
     if (isClearingPush(raw)) {
@@ -1041,18 +1127,15 @@ class BackgroundPush {
       return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
     }
     final eventId = raw['event_id'] as String? ?? '';
-    final local = _locallyShownEventIds[eventId];
+    final key = _bannerEvent(eventId, accountName);
+    final state = _bannerAccount(key.$1);
+    final local = _locallyShownEventIds[key];
     // Снимок ДО await: завершение local show во время retract не доказывает,
     // что ОС приняла локальное уведомление до этого callback.
     final submittedAt = local?.submittedAt;
     final localAccountMatches =
-        local?.clientName != null && local!.clientName == raw['client_name'];
-    // APNs укладывается в окно ожидания — снова есть смысл его ждать (per-account).
-    final waitedSince = _systemWaitStartedAt[eventId] ?? submittedAt;
-    if (waitedSince != null &&
-        receivedAt.difference(waitedSince) <= systemBannerWait) {
-      _resetSystemBannerMisses(accountName ?? clients.singleOrNull?.clientName);
-    }
+        accountName != null && local?.clientName == accountName;
+    final skip = _waitSkipReasons[key];
     final deliverFn =
         deliver ??
         (Map<String, dynamic> r) => pushHelper(
@@ -1066,7 +1149,7 @@ class BackgroundPush {
         );
     // Дубль того же пуша (второй делегат при активном окне, ретрай APNs) —
     // одно решение и один pushHelper.
-    if (eventId.isNotEmpty && isNativelyReceived(eventId)) {
+    if (eventId.isNotEmpty && _nativelyReceivedEventIds.contains(key)) {
       Logs().v('[Push] apns duplicate onMessage ignored', eventId);
       note(PushReason.duplicate, eventId: eventId);
       return const ApnsMessageOutcome(
@@ -1081,15 +1164,28 @@ class BackgroundPush {
       note(PushReason.silent, eventId: eventId);
       return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
     }
+    // Учитываем приход APNs в своём окне только для нового пуша с баннером.
+    // Активное окно не проверяет работоспособность системного показа в фоне.
+    final waitedSince =
+        _systemWaitStartedAt[key] ??
+        (localAccountMatches && skip != 'active' ? submittedAt : null);
+    if (waitedSince != null &&
+        !receivedAt.isBefore(waitedSince) &&
+        receivedAt.difference(waitedSince) <= systemBannerWait) {
+      state.resetMisses();
+    }
     // До всего остального: `showLocalNotification` из догоняющего sync смотрит
     // на эту отметку (RL-macos-push-banner-read-suppress AC-10).
-    markNativelyReceived(eventId);
+    if (eventId.isNotEmpty) _markNativelyReceived(key);
     if (!Platform.isMacOS) {
       note(PushReason.noEvent, eventId: eventId);
       await deliverFn(raw);
       return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
     }
     final verdict = await classifyNativeBanner(raw);
+    if (!_isCurrentBannerAccount(key.$1, state)) {
+      return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
+    }
     final origin = verdict.originServerTs;
     final latency = origin == null ? null : receivedAt.difference(origin);
     note(
@@ -1100,6 +1196,7 @@ class BackgroundPush {
     );
     final hasCollision =
         verdict.decision == ApnsBannerDecision.suppressLocal &&
+        local != null &&
         localAccountMatches &&
         submittedAt != null &&
         !submittedAt.isAfter(receivedAt);
@@ -1124,10 +1221,19 @@ class BackgroundPush {
       } catch (_) {}
     }
     var retractResult = 'n/a';
-    final retractOwner = accountName ?? clients.singleOrNull?.clientName;
+    final retractOwner = key.$1;
     if (verdict.suppress &&
         retractOwner != null &&
         clients.any((c) => c.clientName == retractOwner)) {
+      // Проверяем фокус перед retract: опрос Центра может занять до 10 с.
+      final activeAtCollision = hasCollision
+          ? await (appActive?.call() ??
+                apns?.isAppActive() ??
+                Future.value(false))
+          : null;
+      if (!_isCurrentBannerAccount(key.$1, state)) {
+        return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
+      }
       final ms = retract != null
           ? await retract(eventId)
           : await apns?.retractDelivered(
@@ -1135,6 +1241,9 @@ class BackgroundPush {
               clientName: retractOwner,
               singleAccount: clients.length == 1,
             );
+      if (!_isCurrentBannerAccount(key.$1, state)) {
+        return const ApnsMessageOutcome(ApnsBannerDecision.noEvent);
+      }
       retractResult = ms == null ? 'not-found' : 'found:${ms}ms';
       try {
         jr.record(
@@ -1152,12 +1261,9 @@ class BackgroundPush {
           value: ms,
         );
       } catch (_) {}
-      // Система успела показать APNs поверх локального — человек получил два.
-      // Активному приложению APNs-баннер не рисуется, там дубля нет.
-      if (hasCollision &&
-          !await (appActive?.call() ??
-              apns?.isAppActive() ??
-              Future.value(false))) {
+      // Исторический doubleBanner на проводе означает коллизию с записью APNs
+      // в Центре. Видимость двух баннеров и звук этим не подтверждаются.
+      if (activeAtCollision == false) {
         PushAckLog.instance.record(
           eventId,
           ms != null
@@ -1167,7 +1273,7 @@ class BackgroundPush {
               .firstWhereOrNull((c) => c.clientName == retractOwner)
               ?.getRoomById(raw['room_id'] as String? ?? '')
               ?.encrypted,
-          skip: ms != null ? _waitSkipReasons[eventId] : null,
+          skip: ms != null ? skip : null,
         );
       }
     } else {
@@ -1435,6 +1541,7 @@ class BackgroundPush {
         active: active,
         ownClientName: client.clientName,
         roomId: roomId,
+        ownUserId: client.userID,
         ownerlessIsOurs: ownerlessIsOurs,
       )) {
         await _flutterLocalNotificationsPlugin.cancel(n.id, tag: n.tag);
@@ -1632,7 +1739,7 @@ class BackgroundPush {
         // Серверный пушер отсутствует/расходится (удалён после reject, ротация
         // токена) — флаг перестаёт лгать до успешного повторного постинга.
         pusherRegisteredByClient[client.clientName] = false;
-        clearSystemBannerState(client.clientName);
+        _systemBannerAccounts[client.clientName]?.resetMisses();
         // Synapse `add_pusher` = upsert по (app_id, pushkey, user_name): при
         // расхождении только по данным (data.*, имена) достаточно POST — без
         // предварительного DELETE нет окна «удалён → ещё не создан», а разовая

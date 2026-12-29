@@ -6,10 +6,9 @@
 /// - `4 с` без полезного прогресса → диагностический снимок (`snapshotDue`);
 /// - `9 с` без полезного прогресса → единичный авто-fallback (`fallbackDue`);
 /// - `20 с` (SLA старта) → необратимое нарушение SLA (`slaBreached`):
-///   - Ветка A (fallback не активен) → немедленная окончательная остановка (`stopAt20s`);
-///   - Ветка B (fallback активен) → дожитие до абсолютного потолка `35 с`
-///     (на все стадии: download + verify + decrypt + open) + сторож застоя стадии `6 с`;
-/// - `35 с` → безусловная окончательная остановка (`hardStopAt35s`).
+///   - Без активного fallback и полезного прогресса → остановка;
+///   - При полезном прогрессе или активном fallback → ожидание первого кадра;
+/// - Активный fallback ограничен потолком `35 с` и сторожем застоя стадии `6 с`.
 enum StartupBudgetAction {
   none,
   diagnosticSnapshot,
@@ -20,12 +19,7 @@ enum StartupBudgetAction {
   hardCeilingStop,
 }
 
-enum FallbackStage {
-  none,
-  download,
-  verifyAndDecrypt,
-  open,
-}
+enum FallbackStage { none, download, verifyAndDecrypt, open }
 
 class VideoStartupBudget {
   static const Duration snapshotThreshold = Duration(seconds: 4);
@@ -99,11 +93,12 @@ class VideoStartupBudget {
       return StartupBudgetAction.none;
     }
     _activeElapsed += delta;
+    final crossedSlaDeadline = !_slaBreached && _activeElapsed >= slaDeadline;
+    if (crossedSlaDeadline) _slaBreached = true;
 
     // 1. Абсолютный потолок 35 с на все стадии активного fallback (AC-21).
     if (_activeElapsed >= hardCeiling &&
         (_fallbackTriggered || !liveProgressActive)) {
-      _slaBreached = true;
       _terminated = true;
       return StartupBudgetAction.hardCeilingStop;
     }
@@ -116,8 +111,7 @@ class VideoStartupBudget {
     }
 
     // 3. Точка SLA 20 с: необратимо фиксируется нарушение SLA (AC-01, AC-15).
-    if (!_slaBreached && _activeElapsed >= slaDeadline) {
-      _slaBreached = true;
+    if (crossedSlaDeadline) {
       if (_fallbackTriggered || liveProgressActive) {
         return StartupBudgetAction.slaTimeoutContinueFallback;
       }

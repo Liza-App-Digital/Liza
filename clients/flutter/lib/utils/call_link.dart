@@ -28,12 +28,11 @@ class CallLink {
   /// Не чаще раза в [_ttl] на `(аккаунт, комната)`, если не `force`: один GET
   /// на открытие чата, с изоляцией по аккаунтам (globalBacklog CALL-LINK).
   static const _ttl = Duration(minutes: 5);
-  static final Map<String, DateTime> _checkedAt = {};
-
-  static String _checkKey(Room room) => '${room.client.clientName}|${room.id}';
+  // При пересоздании комнаты после выхода сверка нужна заново.
+  static var _checks = Expando<_Check>();
 
   @visibleForTesting
-  static void resetChecksForTest() => _checkedAt.clear();
+  static void resetChecksForTest() => _checks = Expando<_Check>();
 
   /// Только http(s): state может записать чужой клиент или бот, а тап по
   /// строке отдаёт ссылку в `UrlLauncher` (не-http схемы — без подтверждения).
@@ -51,11 +50,29 @@ class CallLink {
   /// экрану нужна перерисовка. Сбой сети/таймаут — `false`, показанное не
   /// затирается.
   static Future<bool> sync(Room room, {bool force = false}) async {
-    final key = _checkKey(room);
-    final last = _checkedAt[key];
-    if (!force && last != null && DateTime.now().difference(last) < _ttl) {
-      return false;
+    final last = _checks[room];
+    if (last != null && last.matches(room)) {
+      final pending = last.pending;
+      if (pending != null) return pending;
+      final at = last.checkedAt;
+      if (!force && at != null && DateTime.now().difference(at) < _ttl) {
+        return false;
+      }
     }
+    final check = _Check(room);
+    _checks[room] = check;
+    final request = _fetch(room, check);
+    check.pending = request;
+    try {
+      return await request;
+    } finally {
+      check.pending = null;
+    }
+  }
+
+  static Future<bool> _fetch(Room room, _Check check) async {
+    // PUT из деталей или /sync мог заменить событие даже при том же URL.
+    bool current() => identical(_checks[room], check) && check.matches(room);
     final Map<String, Object?> content;
     try {
       content = await room.client
@@ -64,7 +81,8 @@ class CallLink {
     } on MatrixException catch (e) {
       // Ответ сервера окончательный (напр. M_FORBIDDEN в превью/инвайте) —
       // до истечения TTL не переспрашиваем; сеть/таймаут ниже — повтор сразу.
-      _checkedAt[key] = DateTime.now();
+      if (!current()) return false;
+      check.checkedAt = DateTime.now();
       if (e.errcode != 'M_NOT_FOUND') {
         Logs().w('CallLink: не удалось прочитать состояние', e);
         Journey.record('call_link', 'probe_failed', {
@@ -73,19 +91,21 @@ class CallLink {
         });
         return false;
       }
-      return _apply(room, const {});
+      return _apply(room, check, const {});
     } catch (e, s) {
+      if (!current()) return false;
       Logs().w('CallLink: сбой запроса состояния', e, s);
       Journey.record('call_link', 'probe_failed', {
         'err_class': netErrorClass(e),
       });
       return false;
     }
-    _checkedAt[key] = DateTime.now();
-    return _apply(room, content);
+    if (!current()) return false;
+    check.checkedAt = DateTime.now();
+    return _apply(room, check, content);
   }
 
-  static bool _apply(Room room, Map<String, Object?> content) {
+  static bool _apply(Room room, _Check check, Map<String, Object?> content) {
     // Сравниваем в одной нормализации с urlOf, иначе ссылка с пробелами или
     // не-http «расходилась» бы с сервером на каждой сверке.
     final before = urlOf(room);
@@ -113,6 +133,29 @@ class CallLink {
         senderId: room.client.userID ?? '',
       ),
     );
+    check.state = room.getState(eventType);
     return true;
   }
+}
+
+class _Check {
+  _Check(Room room)
+    : session = _session(room),
+      state = room.getState(CallLink.eventType);
+
+  static (String?, String?, bool, Membership) _session(Room room) => (
+    room.client.userID,
+    room.client.deviceID,
+    room.client.isLogged(),
+    room.membership,
+  );
+
+  final (String?, String?, bool, Membership) session;
+  StrippedStateEvent? state;
+  DateTime? checkedAt;
+  Future<bool>? pending;
+
+  bool matches(Room room) =>
+      session == _session(room) &&
+      identical(state, room.getState(CallLink.eventType));
 }

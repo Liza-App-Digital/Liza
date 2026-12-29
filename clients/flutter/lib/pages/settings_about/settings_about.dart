@@ -4,6 +4,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/mirror_manifest.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/widgets/app_toast.dart';
 import 'settings_about_view.dart';
 
 /// Экран «О приложении»: юридическая информация и атрибуция форкнутых компонентов.
@@ -127,14 +128,12 @@ class SettingsAboutController extends State<SettingsAbout> {
                   final ok = await MirrorManifestStore.instance.refresh();
                   if (!context.mounted) return;
                   setDialogState(() {});
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        ok
-                            ? l10n.debugContourMirrorsUpdated
-                            : l10n.debugContourMirrorsNotUpdated,
-                      ),
-                    ),
+                  showAppToast(
+                    context,
+                    ok
+                        ? l10n.debugContourMirrorsUpdated
+                        : l10n.debugContourMirrorsNotUpdated,
+                    tone: ok ? AppToastTone.success : AppToastTone.error,
                   );
                 },
                 child: Text(l10n.debugContourRefreshMirrors),

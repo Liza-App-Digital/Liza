@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart' as matrix;
 
 import 'package:liza/utils/android_read_sweep.dart';
+import 'package:liza/utils/android_room_notification.dart';
 
 matrix.Notification _n(String room, String event, {required bool read}) =>
     matrix.Notification.fromJson({
@@ -27,6 +28,56 @@ ActiveNotification _local(int id, String client, String room, String event) =>
 ActiveNotification _system(String room) => ActiveNotification(id: 0, tag: room);
 
 void main() {
+  test(
+    'Без payload снимаем именно прочитанное событие своего аккаунта в этой комнате',
+    () {
+      final id = pushEventNotificationId('c1', 'old');
+      final active = [
+        ActiveNotification(id: id, tag: '!a'),
+        ActiveNotification(id: id, tag: '!b'),
+        ActiveNotification(id: pushEventNotificationId('c1', 'new'), tag: '!a'),
+        ActiveNotification(id: pushEventNotificationId('c2', 'old'), tag: '!a'),
+        ActiveNotification(id: 0, tag: '!a'),
+      ];
+      final server = [
+        _n('!a', 'new', read: false),
+        _n('!a', 'old', read: true),
+      ];
+      expect(
+        androidBannersToCancel(
+          active: active,
+          server: server,
+          ownClientName: 'c1',
+          clientCount: 1,
+        ),
+        [(id: id, tag: '!a')],
+      );
+      expect(
+        androidBannersToCancel(
+          active: active,
+          server: server,
+          ownClientName: 'c1',
+          clientCount: 2,
+          foreignRoomIds: {'!a'},
+        ),
+        isEmpty,
+      );
+    },
+  );
+  test('Прочитанное последнее не снимает неизвестный локальный id', () {
+    expect(
+      androidBannersToCancel(
+        active: [
+          ActiveNotification(id: 123, tag: '!a'),
+          _system('!a'),
+        ],
+        server: [_n('!a', 'last', read: true)],
+        ownClientName: 'c1',
+        clientCount: 1,
+      ),
+      [(id: 0, tag: '!a')],
+    );
+  });
   group('Android: снятие прочитанного на другом устройстве', () {
     test('AC:RL-push-read-banner-sweep/7 свой баннер снимается по прочитанному '
         'событию, непрочитанный остаётся', () {

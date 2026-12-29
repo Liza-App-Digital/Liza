@@ -606,11 +606,9 @@ class ChatDetailsView extends StatelessWidget {
                               ),
                               // Поиск участников по имени/логину — на странице
                               // «Участники» (там же бан/удаление через меню).
-                              trailing: IconButton(
-                                tooltip: L10n.of(context).searchByNameOrId,
-                                icon: const Icon(Icons.search_outlined),
-                                onPressed: () =>
-                                    context.push(membersRouteForRoom(room)),
+                              trailing: Tooltip(
+                                message: L10n.of(context).searchByNameOrId,
+                                child: const Icon(Icons.search_outlined),
                               ),
                               onTap: () =>
                                   context.push(membersRouteForRoom(room)),

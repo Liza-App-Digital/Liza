@@ -6,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/result_screen.dart';
+
 import 'package:liza/config/app_config.dart';
 import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/custom_http_client.dart';
@@ -55,6 +57,8 @@ class TranscriptionService {
   final Client client;
   final Map<String, String> _cache = {};
   final List<String> _cacheOrder = [];
+  // После обрыва GET сохраняем только адрес задачи, без записи и токена.
+  final _accepted = <String, String>{};
   final Map<String, Future<String>> _pending = {};
   final http.Client _httpClient;
 
@@ -205,6 +209,8 @@ class TranscriptionService {
     // Попытка «Эталона» — только после промаха кэша и без дублей для
     // присоединившихся к уже идущему запросу.
     final attempt = Journey.start('transcribe', stage: 'download');
+    final mark = AppForegroundClock.mark();
+    final start = Journey.clock();
     final trace = TranscribeTrace();
     final fetch = debugFetch;
     final future = fetch == null
@@ -217,6 +223,9 @@ class TranscriptionService {
     try {
       final text = await future;
       _finishJourney(attempt, event, trace, text: text);
+      if (text.isNotEmpty) {
+        ResultScreen.ready(event, 'transcribe', start, mark, audio: true);
+      }
       return text;
     } catch (e) {
       _finishJourney(attempt, event, trace, error: e);
@@ -309,6 +318,39 @@ class TranscriptionService {
     JourneyAttempt attempt,
     TranscribeTrace trace,
   ) async {
+    final known = _accepted[cacheKey];
+    if (known != null) {
+      trace.resumed = true;
+      return _pollText(known, event, cacheKey, attempt, trace, null);
+    }
+    final matrixFile = await _download(event, trace);
+    // Стадия 2: отправить на сервер и дождаться итога
+    attempt.stage('http');
+    trace.phase = 'upload';
+    final post = Stopwatch()..start();
+    final http.Response response;
+    try {
+      response = await _post(event, matrixFile, trace);
+    } finally {
+      trace.postMs = post.elapsedMilliseconds;
+    }
+    trace.isAsync = response.statusCode == 202;
+    if (response.statusCode == 202) {
+      trace.noteAccepted(response);
+      return _pollText(
+        _jobIdOf(response),
+        event,
+        cacheKey,
+        attempt,
+        trace,
+        matrixFile,
+      );
+    }
+    trace.phase = 'server_job';
+    return _textFrom(response, cacheKey);
+  }
+
+  Future<MatrixFile> _download(Event event, TranscribeTrace trace) async {
     // Стадия 1: скачать и расшифровать вложение
     MatrixFile matrixFile;
     final download = Stopwatch()..start();
@@ -323,8 +365,9 @@ class TranscriptionService {
         // настоящий decrypt не повторяем (RL-media-http-error-gate).
         if (!isRetryableDownloadFailure(e)) rethrow;
         Logs().w('[Transcribe] Сетевой обрыв загрузки, повтор: $e');
+        trace.retriedDownload = true;
         trace.transportRetries++;
-        await Future<void>.delayed(const Duration(seconds: 1));
+        await _waitForNetwork(e);
         matrixFile = await event.downloadAndDecryptAttachmentHealed();
       }
     } catch (e) {
@@ -340,25 +383,45 @@ class TranscriptionService {
           : 'download';
       if (kind != TranscriptionErrorKind.decrypt) trace.cause = e;
       throw TranscriptionException(kind, e.toString());
+    } finally {
+      trace.downloadMs = download.elapsedMilliseconds;
     }
-    trace.downloadMs = download.elapsedMilliseconds;
     trace.fileBytes = matrixFile.bytes.length;
 
-    // Стадия 2: отправить на сервер и дождаться итога
-    attempt.stage('http');
-    trace.phase = 'upload';
-    final post = Stopwatch()..start();
-    var response = await _post(event, matrixFile, trace);
-    trace.postMs = post.elapsedMilliseconds;
-    trace.isAsync = response.statusCode == 202;
-    if (response.statusCode == 202) {
-      attempt.stage('poll');
-      trace.phase = 'poll';
-      trace.noteAccepted(response);
-      response = await _awaitJob(response, event, matrixFile, trace);
+    return matrixFile;
+  }
+
+  void _rememberJob(String key, String job) {
+    _accepted[key] = job;
+    if (_accepted.length > _maxCacheSize) {
+      _accepted.remove(_accepted.keys.first);
     }
-    trace.phase = 'server_job';
-    return _textFrom(response, cacheKey);
+  }
+
+  Future<String> _pollText(
+    String job,
+    Event event,
+    String key,
+    JourneyAttempt attempt,
+    TranscribeTrace trace,
+    MatrixFile? file,
+  ) async {
+    attempt.stage('poll');
+    trace.phase = 'poll';
+    trace.isAsync = true;
+    _rememberJob(key, job);
+    final timer = Stopwatch()..start();
+    try {
+      final response = await _awaitJob(job, event, file, trace);
+      if (response.statusCode < 500 && response.statusCode != 429 ||
+          trace.finishedJob) {
+        _accepted.remove(key);
+      }
+      trace.phase = 'server_job';
+      return _textFrom(response, key);
+    } finally {
+      trace.pollMs = timer.elapsedMilliseconds;
+    }
   }
 
   Uri _endpoint(String path) =>
@@ -401,10 +464,9 @@ class TranscriptionService {
         // иначе зависший response stream мог висеть бесконечно (P-12).
         final remaining = _requestTimeout - deadline.elapsed;
         if (remaining <= Duration.zero) throw _timeout(uri);
-        return http.Response.fromStream(streamed).timeout(
-          remaining,
-          onTimeout: () => throw _timeout(uri),
-        );
+        return http.Response.fromStream(
+          streamed,
+        ).timeout(remaining, onTimeout: () => throw _timeout(uri));
       },
       uri,
       trace,
@@ -415,15 +477,14 @@ class TranscriptionService {
   /// в тело с настоящим кодом в `http_status` — превращаем его в обычный ответ,
   /// чтобы синхронный путь и опрос разбирал ОДИН [_textFrom].
   Future<http.Response> _awaitJob(
-    http.Response accepted,
+    String jobId,
     Event event,
-    MatrixFile file,
+    MatrixFile? file,
     TranscribeTrace trace,
   ) async {
-    var jobId = _jobIdOf(accepted);
     final clock = AppForegroundClock.mark();
     // Статус по последнему ответу; у 202 без поля задача стоит в очереди.
-    var status = _jsonOrNull(accepted.body)?['status'] ?? 'queued';
+    Object status = trace.initialStatus ?? 'queued';
     if (status != 'queued') trace.queuedMs ??= 0;
     var reposted = false;
     var failures = 0;
@@ -461,6 +522,7 @@ class TranscriptionService {
       failures = 0;
       trace.cause = null;
       if (r.statusCode == 404) {
+        _accepted.remove(_keyOf(event));
         if (reposted) {
           // Задача пропала и после повторной постановки — итог сервера.
           trace.phase = 'server_job';
@@ -476,12 +538,14 @@ class TranscriptionService {
         reposted = true;
         trace.reposts++;
         trace.phase = 'upload';
-        final again = await _post(event, file, trace);
+        final source = file ?? await _download(event, trace);
+        final again = await _post(event, source, trace);
         // 429/503/200 — итог: при 429 повтор лишь сжёг бы лимит 10/мин.
         if (again.statusCode != 202) return again;
         trace.phase = 'poll';
         trace.noteAccepted(again);
         jobId = _jobIdOf(again);
+        _rememberJob(_keyOf(event), jobId);
         noteStatus(_jsonOrNull(again.body)?['status']);
         continue;
       }
@@ -489,6 +553,7 @@ class TranscriptionService {
       final body = _jsonOrNull(r.body);
       noteStatus(body?['status']);
       if (status == 'done' || status == 'failed') {
+        trace.finishedJob = true;
         final code = body?['http_status'];
         return http.Response.bytes(
           r.bodyBytes,
@@ -540,6 +605,16 @@ class TranscriptionService {
     );
   }
 
+  // При отказе соединения оба обращения укладывались в 1,2 с.
+  // Даём маршруту восстановиться, не увеличивая число запросов.
+  Future<void> _waitForNetwork(Object error) {
+    final delay = switch (netErrorClass(error)) {
+      'refused' || 'dns' || 'closed' => 3,
+      _ => 1,
+    };
+    return Future<void>.delayed(Duration(seconds: delay));
+  }
+
   /// Один повтор на транспортный обрыв (сокет, TLS, закрытое соединение).
   /// Таймаут и любой HTTP-ответ не повторяются: ответ — это итог сервера, а
   /// не сбой сети (RL-media-http-error-gate). POST тяжёлый и мог уже дойти до
@@ -563,8 +638,9 @@ class TranscriptionService {
         trace.cause = e;
         if (attempt == 0 && mediaFailureKind(e) == 'network') {
           Logs().w('[Transcribe] Сетевой обрыв запроса к $uri, повтор: $e');
+          trace.retriedUpload = true;
           trace.transportRetries++;
-          await Future<void>.delayed(const Duration(seconds: 1));
+          await _waitForNetwork(e);
           continue;
         }
         Logs().w('[Transcribe] Сетевая ошибка при запросе к $uri: $e');
@@ -736,6 +812,7 @@ class TranscriptionService {
   }
 
   void clearCache() {
+    _accepted.clear();
     _cache.clear();
     _cacheOrder.clear();
   }
@@ -746,6 +823,12 @@ class TranscriptionService {
 /// обрывов и повторных постановок понадобилось.
 @visibleForTesting
 class TranscribeTrace {
+  String? initialStatus;
+  bool finishedJob = false;
+  bool resumed = false;
+  bool retriedDownload = false;
+  bool retriedUpload = false;
+  int? pollMs;
   bool? isAsync;
   bool? joined;
   int polls = 0;
@@ -764,7 +847,9 @@ class TranscribeTrace {
   /// тогда в журнале его нет, а не ложное false.
   void noteAccepted(http.Response accepted) {
     try {
-      final j = (jsonDecode(accepted.body) as Map<String, dynamic>)['joined'];
+      final body = jsonDecode(accepted.body) as Map<String, dynamic>;
+      initialStatus = body['status'] as String?;
+      final j = body['joined'];
       if (j is bool) joined = j;
     } catch (_) {}
   }
@@ -782,6 +867,10 @@ class TranscribeTrace {
         : null;
     final reason = error is TranscriptionException ? error.serverReason : null;
     return {
+      if (resumed) 'resumed_job': true,
+      if (retriedDownload) 'retried_download': true,
+      if (retriedUpload) 'retried_upload': true,
+      'poll_ms': ?pollMs,
       'async': ?isAsync,
       'joined': ?joined,
       if (isAsync == true) ...{'polls': polls, 'reposts': reposts},

@@ -1,4 +1,4 @@
-// «Удалить компанию через поддержку» на РЕАЛЬНОМ меню шапки (LABA-2533).
+// «Удалить компанию» на РЕАЛЬНОМ меню шапки (LABA-2533).
 //
 // Компания = Synapse-инстанс: single_space_guard отвечает на leave 403, а
 // удалить её = вывести сервер из эксплуатации — это делает поддержка. Админу
@@ -26,7 +26,7 @@ import 'package:liza/widgets/matrix.dart';
 
 import '../utils/test_client.dart';
 
-const _item = 'Удалить компанию через поддержку';
+const _item = 'Удалить компанию';
 const _supportDm = '!support:bots.liza.ru';
 
 void main() {

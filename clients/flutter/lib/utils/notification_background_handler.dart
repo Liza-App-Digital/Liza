@@ -12,7 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/android_room_notification.dart';
-import 'package:liza/utils/client_download_content_extension.dart';
+import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/composer_draft.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
@@ -93,7 +93,9 @@ void notificationTapBackground(
     store: store,
   );
   // Адресат — по clientName из payload уведомления (мультиаккаунт), не `.first`.
-  final payload = LizaPushPayload.fromString(notificationResponse.payload ?? '');
+  final payload = LizaPushPayload.fromString(
+    notificationResponse.payload ?? '',
+  );
   final client = clientForPush(
     clients: clients,
     clientName: payload.clientName,
@@ -225,95 +227,99 @@ Future<void> notificationTap(
             displayPendingEvent: false,
           );
 
-          if (PlatformInfos.isAndroid) {
+          // Не дублируем ответ из защищённой комнаты на экране блокировки.
+          if (PlatformInfos.isAndroid && !room.isContentProtected) {
             final ownProfile = await room.client.fetchOwnProfile();
-            final avatar = ownProfile.avatarUrl;
-            final avatarFile = avatar == null
-                ? null
-                : await client
-                      .downloadMxcCached(
-                        avatar,
-                        thumbnailMethod: ThumbnailMethod.crop,
-                        width: notificationAvatarDimension,
-                        height: notificationAvatarDimension,
-                        animated: false,
-                        isThumbnail: true,
-                        rounded: true,
-                      )
-                      .timeout(const Duration(seconds: 3));
-            // Переписка комнаты: id = хэш последнего события, тег = комната
-            // (Р5); у сборок до него — id по комнате без тега.
-            final conversation = androidRoomConversation(
-              active: await FlutterLocalNotificationsPlugin()
-                  .getActiveNotifications(),
-              ownClientName: client.clientName,
-              roomId: room.id,
+            final avatarFile = await loadNotificationAvatar(
+              client,
+              ownProfile.avatarUrl,
             );
-            if (conversation == null) return;
-            final notificationId = conversation.id;
-            final messagingStyleInformation =
-                await AndroidFlutterLocalNotificationsPlugin()
-                    .getActiveNotificationMessagingStyle(
-                      notificationId,
-                      tag: conversation.tag,
-                    );
-            if (messagingStyleInformation == null) return;
-            l10n ??= await lookupL10n(PlatformDispatcher.instance.locale);
-            messagingStyleInformation.messages?.add(
-              Message(
-                input,
-                DateTime.now(),
-                Person(
-                  key: room.client.userID,
-                  name: l10n.you,
-                  icon: avatarFile == null
-                      ? null
-                      : ByteArrayAndroidIcon(avatarFile),
-                ),
-              ),
-            );
+            await publishAndroidConversation(
+              client.clientName,
+              room.id,
+              () async {
+                // Переписка комнаты: id = хэш последнего события, тег = комната
+                // (Р5); у сборок до него — id по комнате без тега.
+                final conversation = androidRoomConversation(
+                  active: await FlutterLocalNotificationsPlugin()
+                      .getActiveNotifications(),
+                  ownClientName: client.clientName,
+                  ownUserId: client.userID,
+                  roomId: room.id,
+                );
+                if (conversation == null) return;
+                final notificationId = conversation.id;
+                final messagingStyleInformation =
+                    await AndroidFlutterLocalNotificationsPlugin()
+                        .getActiveNotificationMessagingStyle(
+                          notificationId,
+                          tag: conversation.tag,
+                        );
+                if (messagingStyleInformation == null) return;
+                final labels =
+                    l10n ??
+                    await lookupL10n(PlatformDispatcher.instance.locale);
+                messagingStyleInformation.messages?.add(
+                  Message(
+                    input,
+                    DateTime.now(),
+                    Person(
+                      key: room.client.userID,
+                      name: labels.you,
+                      icon: avatarFile == null
+                          ? null
+                          : ByteArrayAndroidIcon(avatarFile),
+                    ),
+                  ),
+                );
 
-            await FlutterLocalNotificationsPlugin().show(
-              notificationId,
-              room.getLocalizedDisplayname(MatrixLocals(l10n)),
-              input,
-              NotificationDetails(
-                android: AndroidNotificationDetails(
-                  AppConfig.pushNotificationsChannelId,
-                  l10n.incomingMessages,
-                  category: AndroidNotificationCategory.message,
-                  shortcutId: room.id,
-                  styleInformation: messagingStyleInformation,
-                  tag: conversation.tag,
-                  groupKey: room.id,
-                  playSound: false,
-                  enableVibration: false,
-                  actions: <AndroidNotificationAction>[
-                    AndroidNotificationAction(
-                      LizaNotificationActions.reply.name,
-                      l10n.reply,
-                      inputs: [
-                        AndroidNotificationActionInput(
-                          label: l10n.writeAMessage,
+                await FlutterLocalNotificationsPlugin().show(
+                  notificationId,
+                  room.getLocalizedDisplayname(MatrixLocals(labels)),
+                  input,
+                  NotificationDetails(
+                    android: AndroidNotificationDetails(
+                      AppConfig.pushNotificationsChannelId,
+                      labels.incomingMessages,
+                      category: AndroidNotificationCategory.message,
+                      shortcutId: room.id,
+                      styleInformation: messagingStyleInformation,
+                      tag: conversation.tag,
+                      groupKey: androidPushGroup(
+                        client.clientName,
+                        client.userID ?? '',
+                        room.spaceParents.firstOrNull?.roomId ?? 'rooms',
+                      ),
+                      playSound: false,
+                      enableVibration: false,
+                      actions: <AndroidNotificationAction>[
+                        AndroidNotificationAction(
+                          LizaNotificationActions.reply.name,
+                          labels.reply,
+                          inputs: [
+                            AndroidNotificationActionInput(
+                              label: labels.writeAMessage,
+                            ),
+                          ],
+                          cancelNotification: false,
+                          allowGeneratedReplies: true,
+                          semanticAction: SemanticAction.reply,
+                        ),
+                        AndroidNotificationAction(
+                          LizaNotificationActions.markAsRead.name,
+                          labels.markAsRead,
+                          semanticAction: SemanticAction.markAsRead,
                         ),
                       ],
-                      cancelNotification: false,
-                      allowGeneratedReplies: true,
-                      semanticAction: SemanticAction.reply,
                     ),
-                    AndroidNotificationAction(
-                      LizaNotificationActions.markAsRead.name,
-                      l10n.markAsRead,
-                      semanticAction: SemanticAction.markAsRead,
-                    ),
-                  ],
-                ),
-              ),
-              payload: LizaPushPayload(
-                client.clientName,
-                room.id,
-                eventId,
-              ).toString(),
+                  ),
+                  payload: LizaPushPayload(
+                    client.clientName,
+                    room.id,
+                    eventId,
+                  ).toString(),
+                );
+              },
             );
           }
       }

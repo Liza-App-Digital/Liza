@@ -541,11 +541,12 @@ class MediaQoeViewSession {
   /// приложения между 20-й и 35-й с не потеряло нарушение SLA.
   void markStartupTimeout({bool audioOnlyStall = false}) {
     if (_finished) return;
-    _startupSlaBreached = true;
     if (audioOnlyStall) {
       _audioOnlySuspected = true;
       _errorKind ??= 'audio_only_stall';
     }
+    if (_startupSlaBreached) return;
+    _startupSlaBreached = true;
     _persistOpen();
   }
 
@@ -772,7 +773,7 @@ class MediaQoeViewSession {
     //    даже если после 20 с видео восстановилось (и/или потом упало),
     //    нарушение SLA НИКОГДА не стирается под обычный success.
     if (_startupSlaBreached) {
-      if (_recoveryResult == 'recovered') {
+      if (_frameEvidence == FrameEvidence.rendered) {
         return MediaQoeViewOutcome.startupTimeoutRecovered;
       }
       return MediaQoeViewOutcome.startupTimeout;

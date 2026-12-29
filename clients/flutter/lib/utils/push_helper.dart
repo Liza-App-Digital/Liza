@@ -495,44 +495,52 @@ Future<void> _tryPushHelper(
       ? avatar
       : event.senderFromMemoryOrFallback.avatarUrl;
 
-  Uint8List? roomAvatarFile, senderAvatarFile;
-  try {
-    roomAvatarFile = avatar == null
-        ? null
-        : await client
-              .downloadMxcCached(
-                avatar,
-                thumbnailMethod: ThumbnailMethod.crop,
-                width: notificationAvatarDimension,
-                height: notificationAvatarDimension,
-                animated: false,
-                isThumbnail: true,
-                rounded: true,
-              )
-              .timeout(const Duration(seconds: 3));
-  } catch (e, s) {
-    _logAvatarFailure(e, s);
-  }
-  try {
-    senderAvatarFile = event.room.isDirectChat
-        ? roomAvatarFile
-        : senderAvatar == null
-        ? null
-        : await client
-              .downloadMxcCached(
-                senderAvatar,
-                thumbnailMethod: ThumbnailMethod.crop,
-                width: notificationAvatarDimension,
-                height: notificationAvatarDimension,
-                animated: false,
-                isThumbnail: true,
-                rounded: true,
-              )
-              .timeout(const Duration(seconds: 3));
-  } catch (e, s) {
-    _logAvatarFailure(e, s);
-  }
+  final roomAvatarFile = await loadNotificationAvatar(client, avatar);
+  final senderAvatarFile = event.room.isDirectChat
+      ? roomAvatarFile
+      : await loadNotificationAvatar(client, senderAvatar);
 
+  Future<void> publish() => _publishNotification(
+    client: client!,
+    event: event,
+    notification: notification,
+    l10n: l10n!,
+    body: body,
+    roomAvatarFile: roomAvatarFile,
+    senderAvatarFile: senderAvatarFile,
+    badgeClient: badgeClient,
+    suppliedTargetOnly: suppliedTargetOnly,
+    useNotificationActions: useNotificationActions,
+    updateReadOnly: updateReadOnly,
+    isInActiveRoom: isInActiveRoom,
+    flutterLocalNotificationsPlugin: flutterLocalNotificationsPlugin,
+  );
+  if (PlatformInfos.isAndroid) {
+    return publishAndroidConversation(
+      client.clientName,
+      event.room.id,
+      publish,
+    );
+  }
+  return publish();
+}
+
+Future<void> _publishNotification({
+  required Client client,
+  required Event event,
+  required PushNotification notification,
+  required L10n l10n,
+  required String body,
+  required Uint8List? roomAvatarFile,
+  required Uint8List? senderAvatarFile,
+  required Client badgeClient,
+  required bool suppliedTargetOnly,
+  required bool useNotificationActions,
+  required bool updateReadOnly,
+  required bool isInActiveRoom,
+  required FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin,
+}) async {
+  final matrixLocals = MatrixLocals(l10n);
   // Android (Р5): id = хэш события, тег = комната. Повтор события заменяет то
   // же уведомление; переписку MessagingStyle («одно уведомление на чат»)
   // переносим из прежнего уведомления комнаты и снимаем его после показа.
@@ -546,6 +554,7 @@ Future<void> _tryPushHelper(
         active: await flutterLocalNotificationsPlugin.getActiveNotifications(),
         ownClientName: client.clientName,
         roomId: event.room.id,
+        ownUserId: client.userID,
       );
     } catch (e) {
       Logs().v('[Push] Active notifications unavailable: $e');
@@ -577,7 +586,12 @@ Future<void> _tryPushHelper(
             );
   // То же событие второй раз — переписка его уже содержит.
   if (previousConversation?.id != id) {
-    messagingStyleInformation?.messages?.add(newMessage);
+    final history = messagingStyleInformation?.messages;
+    if (history != null &&
+        hasNewerAndroidMessage(history, newMessage, ownUserId: client.userID)) {
+      return;
+    }
+    history?.add(newMessage);
   }
 
   final roomName = event.room.getLocalizedDisplayname(MatrixLocals(l10n));
@@ -652,7 +666,11 @@ Future<void> _tryPushHelper(
     ),
     importance: Importance.high,
     priority: Priority.max,
-    groupKey: event.room.spaceParents.firstOrNull?.roomId ?? 'rooms',
+    groupKey: androidPushGroup(
+      client.clientName,
+      client.userID ?? '',
+      event.room.spaceParents.firstOrNull?.roomId ?? 'rooms',
+    ),
     actions: event.type == EventTypes.RoomMember || !useNotificationActions
         ? null
         : <AndroidNotificationAction>[
@@ -820,6 +838,27 @@ Future<void> _setShortcut(
       isImportant: event.room.isFavourite,
     ),
   );
+}
+
+/// Аватар необязателен: некорректный MXC не мешает показать текст уведомления.
+Future<Uint8List?> loadNotificationAvatar(Client client, Uri? avatar) async {
+  if (avatar == null || !isValidMxcUri(avatar)) return null;
+  try {
+    return await client
+        .downloadMxcCached(
+          avatar,
+          thumbnailMethod: ThumbnailMethod.crop,
+          width: notificationAvatarDimension,
+          height: notificationAvatarDimension,
+          animated: false,
+          isThumbnail: true,
+          rounded: true,
+        )
+        .timeout(const Duration(seconds: 3));
+  } catch (e, s) {
+    _logAvatarFailure(e, s);
+    return null;
+  }
 }
 
 /// Аватар в уведомлении — косметика с жёстким таймаутом 3 с: медленная сеть

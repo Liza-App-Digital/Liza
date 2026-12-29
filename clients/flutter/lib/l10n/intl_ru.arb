@@ -760,6 +760,14 @@
     "type": "String",
     "placeholders": {}
   },
+  "deleteCompanyMenuLabel": "Удалить компанию",
+  "@deleteCompanyMenuLabel": {},
+  "accessDeactivateForeignAccount": "Этот аккаунт нельзя деактивировать, так как он принадлежит другому серверу",
+  "@accessDeactivateForeignAccount": {},
+  "accessRoleInsufficientRights": "У вас нет прав на изменение роли этого участника",
+  "@accessRoleInsufficientRights": {},
+  "accessRoleRoomUnavailable": "Вы не состоите в этом чате или он недоступен",
+  "@accessRoleRoomUnavailable": {},
   "deleteCompanyViaSupport": "Удалить компанию через поддержку",
   "@deleteCompanyViaSupport": {},
   "deleteCompanyViaSupportDescription": "Компанию «{name}» удаляет поддержка: вместе с ней безвозвратно удаляются все её чаты и участники. Мы переведём вас в чат поддержки — в поле ввода будет готовый текст заявки, проверьте его и отправьте.",
@@ -5763,7 +5771,7 @@
   "chatCapsuleTranscriptionFailed": "Не удалось распознать речь в записи",
   "chatCapsuleBuildFailed": "Не удалось собрать капсулу",
   "chatCapsuleAskToRetry": "Попросите загрузившего или администратора чата проверить запись и повторить обработку.",
-  "chatCapsuleRetryAt": "{reason}. Повторим в {time}.",
+  "chatCapsuleRetryAt": "Повторим в {time}",
   "chatCapsuleParts": "{done} из {total} частей",
   "chatCapsuleDownloadPercent": "{percent} %",
   "@chatCapsuleUnpublish": {},
@@ -6235,6 +6243,21 @@
   "capsuleWidgetLinkNotRecordingTag": "не запись",
   "capsuleWidgetLinkAudioOnlyTag": "только звук",
   "capsuleWidgetLinkVideoTag": "видеозапись",
+  "capsuleDecisions": "Решения",
+  "capsuleTasks": "Задачи",
+  "capsuleMaterials": "Артефакты",
+  "capsuleShowMore": "Показать ещё {count}",
+  "capsuleReadMore": "Ещё",
+  "capsuleAnnotationLoadFailed": "Не удалось загрузить итоги полностью",
+  "capsuleInChat": "В чате",
+  "capsuleInFolder": "В папке",
+  "@capsuleShowMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "capsuleNoticeBadge": "Капсула созвона",
   "@capsuleNoticeBadge": {},
   "capsuleNoticeBoundBadge": "Капсула в чате",

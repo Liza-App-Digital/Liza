@@ -106,7 +106,12 @@ void main() {
   testWidgets('метка роли не обрезает вторую строку имени в поиске компании',
       (tester) async {
     // AC:RL-search-people-vs-bots-sections/7
-    final matrix = SearchTestMatrixState(client, _DeveloperRoles(client));
+    final roles = _DeveloperRoles(client);
+    roles.applyOwnAccountData(client.userID!, {
+      'role': 'user',
+      'extra_roles': ['developer'],
+    });
+    final matrix = SearchTestMatrixState(client, roles);
     const name = 'Анна Орлова';
     for (final scale in [1.0, 1.5]) {
       await tester.pumpWidget(
@@ -135,6 +140,10 @@ void main() {
         lessThanOrEqualTo(tester.getBottomLeft(carouselOf(_anna)).dy),
       );
     }
+
+    roles.applyOwnAccountData(client.userID!, {'role': 'user'});
+    await tester.pump();
+    expect(find.text('Р'), findsNothing);
   });
 
   testWidgets(

@@ -219,6 +219,52 @@ void main() {
     },
   );
 
+  test(
+    'LABA-3378: после обрыва повтор и параллельный тап продолжают один job',
+    () async {
+      final s = serve(
+        posts: [accepted],
+        gets: [
+          ...List.filled(6, const SocketException('Connection reset')),
+          done('готово'),
+        ],
+      );
+      final event = await voice();
+      await failureOf(s.service.transcribe(event));
+      await journey();
+      sink.finishes.clear();
+      expect(
+        await Future.wait([
+          s.service.transcribe(event),
+          s.service.transcribe(event),
+        ]),
+        ['готово', 'готово'],
+      );
+      expect(await s.service.transcribe(event), 'готово');
+      expect(s.calls.where((c) => c.startsWith('POST')), hasLength(1));
+      expect(s.calls.where((c) => c == 'GET /v1/jobs/j1'), hasLength(7));
+      expect((await journey())['resumed_job'], isTrue);
+    },
+  );
+
+  test(
+    'LABA-3378: слишком длинная запись завершается без повторного POST',
+    () async {
+      final s = serve(
+        posts: [
+          json(413, {'error': 'audio_too_long'}),
+        ],
+      );
+      final error = await failureOf(s.service.transcribe(await voice()));
+      expect(
+        (error as TranscriptionException).kind,
+        TranscriptionErrorKind.tooLong,
+      );
+      expect(s.calls, hasLength(1));
+      expect((await journey())['outcome'], 'too_long');
+    },
+  );
+
   test('AC-3: 404 на GET → один повторный POST (кэш), без цикла', () async {
     // AC:RL-laba3012-voice-send/3
     var s = serve(
@@ -593,6 +639,8 @@ void main() {
     await failureOf(s.service.transcribe(await voice()));
     final j = await journey();
     expect(j['fail_phase'], 'upload');
+    expect(j['retried_upload'], isTrue);
+    expect(j['post_ms'], greaterThanOrEqualTo(2900));
     expect(j['err_class'], 'closed');
     expect(j['transport_retries'], 1);
     expect(j['reach'], 'home_down');

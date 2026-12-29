@@ -9,6 +9,9 @@ import 'package:liza/pages/chat/events/media_caption.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_bubble.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_model.dart';
 import 'package:matrix/matrix.dart';
+
+import 'package:liza/utils/journey_bot_wait.dart';
+import 'package:liza/utils/result_screen.dart';
 import 'package:swipe_to_action/swipe_to_action.dart';
 
 import 'package:liza/config/setting_keys.dart';
@@ -34,7 +37,6 @@ import 'package:liza/widgets/member_actions_popup_menu_button.dart';
 import 'package:liza/widgets/read_version_witness.dart';
 import 'package:liza/widgets/user_avatar.dart';
 import 'package:liza/widgets/user_role_badge.dart';
-import 'package:liza/widgets/member_room_role.dart';
 import '../../../config/app_config.dart';
 import 'channel_post_comments.dart';
 import 'gallery.dart';
@@ -178,7 +180,11 @@ class Message extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => event.historyImport == null
-      ? _buildMessage(context)
+      ? event.senderId == JourneyBotWait.lizaMxid() &&
+                !event.redacted &&
+                event.type == EventTypes.Message
+            ? ResultScreen.track(event, _buildMessage(context))
+            : _buildMessage(context)
       : HistoryImportAuthorBuilder(event: event, builder: _buildMessage);
 
   Widget _buildMessage(BuildContext context) {
@@ -1063,13 +1069,6 @@ class Message extends StatelessWidget {
                                                                   horizontal: 4,
                                                                   vertical: 1,
                                                                 ),
-                                                          ),
-                                                        if (relayName == null &&
-                                                            !authorOutsideGroup)
-                                                          MemberRoomRole(
-                                                            room: event.room,
-                                                            userId:
-                                                                displayAuthorId,
                                                           ),
                                                       ],
                                                     ),

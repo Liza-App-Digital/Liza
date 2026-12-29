@@ -334,15 +334,14 @@ class ChatListItem extends StatelessWidget {
                         ),
                       ),
                       if (directChatMatrixId != null)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 6),
-                          child: UserRoleBadge(
-                            userId: directChatMatrixId,
-                            fontSize: 9,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
+                        UserRoleBadge(
+                          userId: directChatMatrixId,
+                          hideRoleCodes: const {'admin', 'moderator'},
+                          margin: const EdgeInsetsDirectional.only(start: 6),
+                          fontSize: 9,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
                           ),
                         ),
                     ],

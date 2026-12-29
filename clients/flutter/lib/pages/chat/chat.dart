@@ -1188,6 +1188,8 @@ class ChatController extends State<ChatPageWithRoom>
     try {
       await loadTimelineFuture;
       if (!mounted) return;
+      // После postLoad, до ранних выходов при переходе к событию или непрочитанному.
+      if (room.membership == Membership.join) unawaited(_syncCallLink());
       // Восстанавливаем reply-черновик: событие уже в памяти таймлайна.
       await _restoreReplyDraft();
       // We launched the chat with a given initial event ID:
@@ -1437,7 +1439,6 @@ class ChatController extends State<ChatPageWithRoom>
       // посторонней перерисовки (LABA-2541). Defense-in-depth к тому, что тип
       // флага теперь в importantStateEvents.
       setState(() {});
-      _syncCallLink();
     } catch (e, s) {
       // Ошибка после показанной ленты (прокрутка) — не провал открытия.
       if (!_roomOpenScheduled) _roomOpenJourney?.failed();
@@ -1462,7 +1463,6 @@ class ChatController extends State<ChatPageWithRoom>
     _openPositioningPending = false;
     if (_newestMessagesVisible) setReadMarker();
     setState(() {});
-    _syncCallLink();
   }
 
   Completer<Timeline?>? _readFragmentLoad;

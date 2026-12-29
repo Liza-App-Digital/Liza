@@ -1,5 +1,5 @@
 // Страж RL-search-hide-admin-moderator-badge: в поиске людей плашки роли
-// `admin`/`moderator` скрыты, остальные роли (ai/developer/manager) показаны.
+// `admin`/`moderator` скрыты, остальные роли видны с учётом прав зрителя.
 // Скрытие — через параметр UserRoleBadge.hideRoleCodes (пустой по умолчанию,
 // поэтому нетронутые call-site — участники чата/шапка/сообщения — не меняются).
 // Фильтр по стабильному role.code, не по серверной подписи.
@@ -64,38 +64,73 @@ void main() {
       expect(find.text('Модератор'), findsNothing);
     });
 
+    testWidgets(
+      'Обычный пользователь не видит основную и дополнительную отметку разработчика',
+      (tester) async {
+        for (final role in const [
+          RoleView(code: 'developer', label: 'Разработчик'),
+          RoleView(
+            code: 'admin',
+            label: 'Администратор',
+            extraRoles: ['developer'],
+          ),
+          RoleView(
+            code: 'moderator',
+            label: 'Модератор',
+            extraRoles: ['developer'],
+          ),
+        ]) {
+          await _pump(
+            tester,
+            UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
+          );
+          expect(find.text('Р'), findsNothing);
+          expect(find.text(role.label), findsNothing);
+        }
+      },
+    );
+
     // AC-3: developer + {admin,moderator} → плашка показана (граница «только два
     // кода»). AC:RL-search-hide-admin-moderator-badge/3
-    testWidgets('AC-3: developer в поиске → единая чёрная плашка «Р» показана', (
-      tester,
-    ) async {
-      const role = RoleView(code: 'developer', label: 'Разработчик');
-      await _pump(
-        tester,
-        const UserRoleBadge.forTest(role: role, hideRoleCodes: _searchHide),
-      );
-      // AC:RL-chat-audit-december/9
-      expect(_badge(), findsNothing);
-      expect(find.text('Разработчик'), findsNothing);
-      final letter = tester.widget<Text>(find.text('Р'));
-      final box = tester.widget<DecoratedBox>(
-        find.ancestor(
-          of: find.text('Р'),
-          matching: find.byType(DecoratedBox),
-        ).first,
-      );
-      final scheme = Theme.of(tester.element(find.text('Р'))).colorScheme;
-      expect((box.decoration as BoxDecoration).color, scheme.onSurface);
-      expect(letter.style?.color, scheme.surface);
-    });
+    testWidgets(
+      'AC-3: developer в поиске → единая чёрная плашка «Р» показана',
+      (tester) async {
+        const role = RoleView(code: 'developer', label: 'Разработчик');
+        await _pump(
+          tester,
+          const UserRoleBadge.forTest(
+            role: role,
+            viewerIsDeveloper: true,
+            hideRoleCodes: _searchHide,
+          ),
+        );
+        // AC:RL-chat-audit-december/9
+        expect(_badge(), findsNothing);
+        expect(find.text('Разработчик'), findsNothing);
+        final letter = tester.widget<Text>(find.text('Р'));
+        final box = tester.widget<DecoratedBox>(
+          find
+              .ancestor(of: find.text('Р'), matching: find.byType(DecoratedBox))
+              .first,
+        );
+        final scheme = Theme.of(tester.element(find.text('Р'))).colorScheme;
+        expect((box.decoration as BoxDecoration).color, scheme.onSurface);
+        expect(letter.style?.color, scheme.surface);
+      },
+    );
 
     testWidgets('Дополнительная роль разработчика не заменяет тип агента', (
       tester,
     ) async {
       const role = RoleView(code: 'ai', label: 'ИИ', extraRoles: ['developer']);
-      await _pump(tester, const UserRoleBadge.forTest(role: role));
-      expect(find.text('ИИ'), findsOneWidget);
-      expect(find.text('Р'), findsOneWidget);
+      for (final developer in [false, true]) {
+        await _pump(
+          tester,
+          UserRoleBadge.forTest(role: role, viewerIsDeveloper: developer),
+        );
+        expect(find.text('ИИ'), findsOneWidget);
+        expect(find.text('Р'), developer ? findsOneWidget : findsNothing);
+      }
     });
 
     // AC-4: ai + {admin,moderator} → плашка НЕ скрыта (ai не в наборе). Защита

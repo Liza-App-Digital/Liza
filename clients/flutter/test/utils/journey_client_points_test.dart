@@ -630,7 +630,12 @@ void main() {
           ..phase = 'upload_body';
         feed(voice('d8', EventStatus.error));
         fa.elapse(const Duration(seconds: 120));
-        final e = sink.finishes.single;
+        // Выбор зеркала и отправка сообщения — две отдельные записи.
+        expect(
+          sink.finishes.map((row) => row['kind']),
+          unorderedEquals(['contour_switch', 'msg_send']),
+        );
+        final e = sink.finishes.singleWhere((row) => row['kind'] == 'msg_send');
         expect(e['conn_phase'], 'tcp');
         expect(e['connect_ms'], 15000);
         expect(e['edge_ip'], 'known');

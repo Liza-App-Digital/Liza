@@ -149,6 +149,7 @@ void main() {
       expect(isValidMxcUri(Uri.parse('mxc://example.com')), isFalse);
       expect(isValidMxcUri(Uri.parse('mxc:///mediaId')), isFalse);
       expect(isValidMxcUri(Uri.parse('mxc://example.com/a/b')), isFalse);
+      expect(isValidMxcUri(Uri.parse('mxc://example.com/%FF')), isFalse);
       expect(isValidMxcUri(Uri.parse('mxc://example.com/media123')), isTrue);
 
       expect(isValidHttpMediaUri(Uri()), isFalse);
@@ -171,6 +172,7 @@ void main() {
         Uri(),
         Uri.parse('https://example.invalid/not-mxc'),
         Uri.parse('mxc://example.invalid'),
+        Uri.parse('mxc://example.invalid/%FF'),
       ]) {
         await expectLater(
           client.downloadMxcCached(bad),

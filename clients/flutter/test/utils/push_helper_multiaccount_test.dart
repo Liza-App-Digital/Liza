@@ -10,6 +10,8 @@
 // ledger:RL-macos-push-background-banner
 // ledger:RL-unread-rooms-badge-visible-only
 
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +19,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' show Request, Response;
 import 'package:matrix/matrix.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
@@ -52,6 +55,36 @@ class _RecordingLocalNotifications extends FlutterLocalNotificationsPlatform
   @override
   Future<void> show(int id, String? title, String? body, {String? payload}) async =>
       calls.add('show');
+}
+
+class _AvatarApi extends FakeMatrixApi {
+  int mediaRequests = 0;
+  bool diskFull = false;
+  int status = 200;
+
+  @override
+  FutureOr<Response> mockIntercept(Request request) {
+    if (!request.url.path.contains('/media/')) {
+      return super.mockIntercept(request);
+    }
+    mediaRequests++;
+    if (diskFull) {
+      throw const FileSystemException(
+        'avatar',
+        '',
+        OSError('No space left on device', 28),
+      );
+    }
+    return status == 200
+        ? Response.bytes(
+            base64Decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4'
+              'z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+            ),
+            status,
+          )
+        : Response('{"errcode":"M_NOT_FOUND"}', status);
+  }
 }
 
 const _n2 = '@nadezhda.rozental:nadezhda.liza.ru';
@@ -122,6 +155,48 @@ void main() {
     await b.dispose();
     await c.dispose();
   });
+
+  test(
+    'аватар уведомления: битый MXC пропускается, сбой валидного виден',
+    () async {
+      final api = _AvatarApi();
+      final client = await prepareTestClient(loggedIn: true, httpClient: api);
+      addTearDown(client.dispose);
+      final diagnostics = <LogEvent>[];
+      final previous = Logs().onLog;
+      Logs().onLog = (event) {
+        if (event.title.startsWith('Unable to get avatar picture')) {
+          diagnostics.add(event);
+        }
+      };
+      addTearDown(() => Logs().onLog = previous);
+
+      for (final avatar in [
+        null,
+        Uri(),
+        Uri.parse('mxc://fakeserver.notexisting'),
+        Uri.parse('mxc://fakeserver.notexisting/%FF'),
+        Uri.parse('https://fakeserver.notexisting/photo'),
+      ]) {
+        expect(await loadNotificationAvatar(client, avatar), isNull);
+      }
+      expect(api.mediaRequests, 0);
+      expect(diagnostics, isEmpty);
+
+      final valid = Uri.parse('mxc://fakeserver.notexisting/valid');
+      expect(await loadNotificationAvatar(client, valid), isNotEmpty);
+      expect(api.mediaRequests, 1);
+      api.status = 404;
+      final missing = Uri.parse('mxc://fakeserver.notexisting/missing');
+      expect(await loadNotificationAvatar(client, missing), isNull);
+      expect(api.mediaRequests, 2);
+      expect(diagnostics.single.level, Level.error);
+      api.diskFull = true;
+      final full = Uri.parse('mxc://fakeserver.notexisting/diskfull');
+      expect(await loadNotificationAvatar(client, full), isNull);
+      expect(api.mediaRequests, 3);
+    },
+  );
 
   // AC:RL-push-multiaccount-routing/4
   test('2 клиента, clearing (unread=0) клиенту B: cancelAll НЕ вызван, '
