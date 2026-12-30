@@ -22,6 +22,7 @@ import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/matrix.dart';
 import '../../utils/media_qoe_test_support.dart';
 import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 class _MatrixWithClient extends MatrixState {
   _MatrixWithClient(this.testClient, this.prefs);
@@ -195,6 +196,7 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       prefs = await SharedPreferences.getInstance();
       api = _Api();
+      configureDirectoryLogin(api, 'example.invalid');
       client = await prepareTestClient(loggedIn: true, httpClient: api);
       await client.abortSync();
       client.rooms.clear();

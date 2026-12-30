@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/file_description.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
@@ -69,14 +70,19 @@ class FailedMediaResender {
 
   static ResendOutcome _claim(Event event) {
     if (!event.status.isError) return ResendOutcome.notFailed;
-    if (event.isUnresendableMissingMedia) return ResendOutcome.missingMedia;
     final id = event.eventId;
+    final txid = event.transactionId ?? id;
+    if (PendingMediaLedger.instance.isCanceled(id) ||
+        PendingMediaLedger.instance.isCanceled(txid)) {
+      return ResendOutcome.notFailed;
+    }
+    if (event.isUnresendableMissingMedia) return ResendOutcome.missingMedia;
     if (UploadProgressTracker.instance.isOwnedBySeries(id)) {
       return ResendOutcome.ownedBySeries;
     }
     // Отправка этого txid ещё жива (первая попытка, error — ложный от SDK):
     // параллельный повтор оставил бы зомби-пузырь с «!».
-    if (event.room.isSendingTxidHeld(event.transactionId ?? id)) {
+    if (event.room.isSendingTxidHeld(txid)) {
       return ResendOutcome.alreadyInFlight;
     }
     if (!_inFlight.add(id)) return ResendOutcome.alreadyInFlight;

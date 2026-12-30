@@ -4,7 +4,6 @@ import 'package:liza/pages/auth_select/auth_select_view.dart';
 import 'package:liza/utils/auth_proxy_login_helper.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
-import 'package:liza/utils/pending_invite_code.dart';
 import 'package:liza/widgets/liza_app.dart';
 import 'package:liza/widgets/matrix.dart';
 
@@ -91,16 +90,8 @@ class AuthSelectController extends State<AuthSelectPage> {
         sessionState: widget.extra.sessionState,
         authProxyService: widget.extra.authProxyService,
       );
-      // Backend может вернуть inviteCode в /api/auth/select — подхватим, если
-      // фронт ещё не успел установить его сам (например, юзер открыл приложение
-      // напрямую по deep-link до того, как HomeserverPicker маунтнулся).
-      if (tokenResponse.inviteCode != null &&
-          PendingInviteCode.current == null) {
-        PendingInviteCode.set(tokenResponse.inviteCode);
-      }
-      // Если был invite — redeem навигирует сам в нужную комнату через
-      // глобальный LizaApp.router; mounted-проверка не нужна (страница может
-      // анмаунтнуться после client.login из-за onLoginStateChanged).
+      // Ссылка принадлежит текущему переходу. Ответ старой OIDC-сессии
+      // не должен восстанавливать уже закрытое приглашение.
       final redeemed = await redeemPendingInviteAfterLogin();
       if (redeemed) return;
       // onLoginStateChanged stream может стрельнуть до того, как

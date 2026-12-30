@@ -1,3 +1,4 @@
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/utils/confirmed_read_state.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -35,7 +36,6 @@ import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/utils/stream_extension.dart';
 import 'package:liza/utils/version_gate_service.dart';
 import 'package:liza/widgets/adaptive_dialogs/public_room_dialog.dart';
-import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/horizontal_mouse_wheel.dart';
 import 'package:liza/widgets/layouts/mini_app_host_scope.dart';
 import 'package:liza/widgets/search_people_bots_sections.dart';
@@ -634,7 +634,7 @@ void _openDirectChat(BuildContext context, Client client, String userId) {
 void _joinAndOpenRoom(BuildContext context, PublishedRoomsChunk chunk) async {
   final client = Matrix.of(context).client;
   final existingRoom = client.getRoomById(chunk.roomId);
-  if (existingRoom != null && existingRoom.membership != Membership.leave) {
+  if (existingRoom != null && existingRoom.membership == Membership.join) {
     if (existingRoom.isSpace) {
       GoRouter.of(context).go('/rooms?spaceId=${chunk.roomId}');
     } else {
@@ -642,23 +642,8 @@ void _joinAndOpenRoom(BuildContext context, PublishedRoomsChunk chunk) async {
     }
     return;
   }
-  final knock = chunk.joinRule == 'knock';
-  final result = await showFutureLoadingDialog<String>(
-    context: context,
-    future: () async {
-      final roomId = knock
-          ? await client.knockRoom(chunk.roomId)
-          : await client.joinRoom(chunk.canonicalAlias ?? chunk.roomId);
-      if (!knock && client.getRoomById(roomId) == null) {
-        await client.waitForRoomInSync(roomId);
-      }
-      return roomId;
-    },
-  );
-  if (result.error != null) return;
-  final roomId = result.result;
-  if (roomId == null) return;
-  if (!context.mounted) return;
+  final roomId = chunk.roomId;
+  if (!await confirmRoomInvitation(context, client, roomId) || !context.mounted) return;
   if (chunk.roomType == 'm.space' ||
       client.getRoomById(roomId)?.isSpace == true) {
     GoRouter.of(context).go('/rooms?spaceId=$roomId');

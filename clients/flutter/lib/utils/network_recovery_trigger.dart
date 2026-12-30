@@ -64,6 +64,7 @@ class NetworkRecoveryTrigger {
     required Stream<List<ConnectivityResult>> stream,
     required void Function() onRefresh,
     required bool isMobile,
+    this.enableDesktopNetworkChange = false,
     Duration debounce = const Duration(milliseconds: 1500),
   })  : _stream = stream,
         _onRefresh = onRefresh,
@@ -73,7 +74,15 @@ class NetworkRecoveryTrigger {
   final Stream<List<ConnectivityResult>> _stream;
   final void Function() _onRefresh;
   final bool _isMobile;
+  final bool enableDesktopNetworkChange;
   final Duration _debounce;
+
+  /// Хост-тесты виджетов на macOS не регистрируют нативный EventChannel
+  /// `connectivity_plus`: в `flutter_test_config.dart` ставится `false`, чтобы
+  /// виджет-тесты `Matrix` не получали `MissingPluginException`. Unit-тесты
+  /// самого триггера с явным [stream] не затрагиваются, если не задают `false`
+  /// поверх `enableDesktopNetworkChange` (либо сбрасывают override).
+  static bool? desktopEnabledOverride;
 
   StreamSubscription<List<ConnectivityResult>>? _sub;
   Timer? _debounceTimer;
@@ -85,7 +94,7 @@ class NetworkRecoveryTrigger {
   bool _seenFirst = false;
 
   void start() {
-    if (!_isMobile) return;
+    if (!_isMobile && !enableDesktopNetworkChange) return;
     _sub = _stream.listen(_onEvent);
   }
 

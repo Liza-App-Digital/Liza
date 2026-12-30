@@ -137,21 +137,34 @@ Future<XFile> compressImageForSending(XFile file) async {
   }
 }
 
-/// Сжимает изображения из списка, остальные файлы пропускает без изменений.
-/// GIF не трогаем: JPEG-перекодировка убивает анимацию безвозвратно
-/// (заявка №43). Обход — здесь, а не в [compressImageForSending]: её же
-/// зовут сторис, где GIF публикуется статичным кадром.
+/// Сжимает изображения из списка с ограниченным параллелизмом (не более
+/// [maxConcurrency] одновременно, чтобы не переполнять RAM на iPhone/Web при
+/// отправке альбомов — LABA-3374), остальные файлы пропускает без изменений.
+/// GIF не трогаем: JPEG-перекодировка убивает анимацию безвозвратно.
 Future<List<XFile>> compressImagesForSending(
   List<XFile> files, {
+  int maxConcurrency = 2,
   @visibleForTesting
   Future<XFile> Function(XFile) compress = compressImageForSending,
-}) => Future.wait(
-  files.map(
-    (f) => isGifXFile(f)
-        ? Future.value(f)
-        : compress(f),
-  ),
-);
+}) async {
+  if (files.isEmpty) return const [];
+  final limit = maxConcurrency < 1 ? 1 : maxConcurrency;
+  final result = List<XFile?>.filled(files.length, null);
+  var cursor = 0;
+
+  Future<void> worker() async {
+    while (true) {
+      final index = cursor++;
+      if (index >= files.length) return;
+      final file = files[index];
+      result[index] = isGifXFile(file) ? file : await compress(file);
+    }
+  }
+
+  final workerCount = files.length < limit ? files.length : limit;
+  await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+  return result.cast<XFile>();
+}
 
 String _toJpegName(String name) {
   final dot = name.lastIndexOf('.');

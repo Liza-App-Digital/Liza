@@ -677,7 +677,7 @@ void main() {
     );
   }
 
-  const linkText = 'Получить ссылку-приглашение';
+  const linkText = 'Поделиться ссылкой';
   const contactText = 'Пригласить контакт';
 
   // (кейс, домен корня, company, порог invite компании, уровень в компании,
@@ -716,13 +716,13 @@ void main() {
           _ => root,
         };
         await pumpDetails(tester, room, company: company, mainId: rootId);
-        // Порог самого места действует как раньше: в компании он же и есть
-        // порог корня (без поля ссылке нужен 50, приглашению — 0).
+        // Для отдельной группы и канала право компании не переносится.
+        // В пространстве продолжаем проверять и саму компанию.
         final isRoot = place == 'компания';
         final isChat = place == 'группа' || place == 'канал';
         expect(
           find.text(linkText),
-          visible && (!isRoot || own >= (invite ?? 50))
+          isChat || (visible && (!isRoot || own >= (invite ?? 0)))
               ? findsOneWidget
               : findsNothing,
         );
@@ -782,7 +782,7 @@ void main() {
     addSpace(id, ownLevel: 0, invite: 99, children: ['!app:x.y']);
     final launcher = addChat('!app:x.y');
     await pumpDetails(tester, launcher, company: true, mainId: id);
-    expect(find.text(linkText), findsNothing);
+    expect(find.text(linkText), findsOneWidget);
     state(launcher, 'com.liza.miniapp.config', {
       'app_url': 'https://app.example.invalid',
     });
@@ -793,10 +793,10 @@ void main() {
   testWidgets('экран открыт до смены прав: тап по ссылке — плашка, диалога '
       'нет (AC:RL-space-invite-admin-only/11)', (tester) async {
     final id = '!root:${userDomain()}';
-    final root = addSpace(id, ownLevel: 99, invite: 99, children: ['!g:x.y']);
+    addSpace(id, ownLevel: 99, invite: 99, children: ['!g:x.y']);
     final group = addChat('!g:x.y');
     await pumpDetails(tester, group, company: true, mainId: id);
-    state(root, EventTypes.RoomPowerLevels, {
+    state(group, EventTypes.RoomPowerLevels, {
       'users': {client.userID!: 0},
       'invite': 99,
     });

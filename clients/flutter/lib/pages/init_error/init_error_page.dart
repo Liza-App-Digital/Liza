@@ -30,6 +30,7 @@ class _InitErrorPageState extends State<InitErrorPage>
   static const _retryDelay = Duration(seconds: 2);
 
   bool _exhausted = false;
+  bool _recovering = false;
   Timer? _lockedTimer;
   int _lockedAttempts = 0;
 
@@ -62,66 +63,91 @@ class _InitErrorPageState extends State<InitErrorPage>
   }
 
   void _onScreenLockChanged() {
-    if (!ScreenLockState.isLocked) _onWakeSignal();
+    if (!ScreenLockState.isLocked) _onWakeSignal(trigger: 'unlock');
   }
 
-  void _onWakeSignal() {
+  void _onWakeSignal({String trigger = 'wake'}) {
     if (_exhausted &&
         mounted &&
         isKeychainLockedError(ClientManager.initializationError)) {
-      _retryManually();
+      _retryManually(trigger: trigger);
     }
   }
 
-  Future<void> _autoRecover() async {
-    for (var attempt = 0; attempt < _maxRetries; attempt++) {
-      await Future.delayed(_retryDelay);
-      if (!mounted) return;
-
-      try {
-        Logs().i('[Recovery] Auto-retry attempt ${attempt + 1}/$_maxRetries');
-        final success = await Matrix.of(context).reinitializeClients();
+  Future<void> _autoRecover({String trigger = 'auto'}) async {
+    if (_recovering) return;
+    _recovering = true;
+    final watch = Stopwatch()..start();
+    try {
+      for (var attempt = 0; attempt < _maxRetries; attempt++) {
+        await Future.delayed(_retryDelay);
         if (!mounted) return;
 
-        if (success) {
-          AppExitTracker.instance?.startupRecovered();
-          AppExitTracker.instance?.stage('running');
-          final hasLoggedIn = Matrix.of(
-            context,
-          ).widget.clients.any((c) => c.isLogged());
-          LizaApp.router.go(hasLoggedIn ? '/rooms' : '/home');
-          return;
-        }
-      } catch (e, s) {
-        Logs().e('[Recovery] Auto-retry attempt ${attempt + 1} failed', e, s);
-        ClientManager.initializationError ??= e;
-        ClientManager.initializationErrorStack ??= s;
-      }
-    }
+        try {
+          Logs().i(
+            '[Recovery] Auto-retry attempt ${attempt + 1}/$_maxRetries',
+          );
+          final success = await Matrix.of(context).reinitializeClients();
+          if (!mounted) return;
 
-    Logs().w('[Recovery] All retries exhausted');
-    // Android перезапускает Activity сам; на остальных `exit(0)` выглядел как
-    // самопроизвольное закрытие (LABA-3005) — оставляем экран с кнопкой.
-    if (PlatformInfos.isAndroid) {
-      AppRestart.restart();
-      return;
-    }
-    if (!mounted) return;
-    setState(() => _exhausted = true);
-    if (isKeychainLockedError(ClientManager.initializationError)) {
-      _lockedAttempts++;
-      final delay = _lockedAttempts <= _fastRetryLimit
-          ? _lockedRetryFast
-          : _lockedRetrySlow;
-      _lockedTimer = Timer(delay, _retryManually);
+          if (success) {
+            watch.stop();
+            Logs().i(
+              '[startup-recovery] surface=init_error trigger=$trigger '
+              'outcome=recovered elapsed_ms=${watch.elapsedMilliseconds} '
+              'attempt=${attempt + 1}',
+            );
+            AppExitTracker.instance?.startupRecovered();
+            AppExitTracker.instance?.stage('running');
+            final hasLoggedIn = Matrix.of(
+              context,
+            ).widget.clients.any((c) => c.isLogged());
+            LizaApp.router.go(hasLoggedIn ? '/rooms' : '/home');
+            return;
+          }
+        } catch (e, s) {
+          Logs().e(
+            '[Recovery] Auto-retry attempt ${attempt + 1} failed',
+            e,
+            s,
+          );
+          ClientManager.initializationError ??= e;
+          ClientManager.initializationErrorStack ??= s;
+        }
+      }
+
+      watch.stop();
+      final kcKind = classifyKeychainError(ClientManager.initializationError);
+      Logs().w(
+        '[startup-recovery] surface=init_error trigger=$trigger '
+        'reason=${kcKind.name} outcome=failed '
+        'elapsed_ms=${watch.elapsedMilliseconds}',
+      );
+      // Android перезапускает Activity сам; на остальных `exit(0)` выглядел как
+      // самопроизвольное закрытие (LABA-3005) — оставляем экран с кнопкой.
+      if (PlatformInfos.isAndroid) {
+        AppRestart.restart();
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _exhausted = true);
+      if (isKeychainLockedError(ClientManager.initializationError)) {
+        _lockedAttempts++;
+        final delay = _lockedAttempts <= _fastRetryLimit
+            ? _lockedRetryFast
+            : _lockedRetrySlow;
+        _lockedTimer = Timer(delay, () => _retryManually(trigger: 'timer'));
+      }
+    } finally {
+      _recovering = false;
     }
   }
 
-  void _retryManually() {
+  void _retryManually({String trigger = 'manual'}) {
     _lockedTimer?.cancel();
-    if (!mounted) return;
+    if (!mounted || _recovering) return;
     setState(() => _exhausted = false);
-    _autoRecover();
+    _autoRecover(trigger: trigger);
   }
 
   @override

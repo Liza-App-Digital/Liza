@@ -11,8 +11,8 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_scope.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/invite_contacts.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/invite_with_timeout.dart';
-import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -35,14 +35,14 @@ class InvitationSelection extends StatefulWidget {
 class _InviteScope {
   _InviteScope({
     required this.room,
-    required this.root,
+    required this.target,
     required this.members,
     required List<AvailableBot>? available,
     required Set<String> hidden,
     required Set<String> agents,
     this.roomMemberships = const {},
   }) : _privateBots = hidden,
-       available = root == null
+       available = target.spaceId == null
            ? available
            : available?.where((bot) => agents.contains(bot.mxid)).toList(),
        knownBots = {
@@ -52,7 +52,8 @@ class _InviteScope {
        };
 
   final Room room;
-  final String? root;
+  final InviteTarget target;
+  String? get root => target.spaceId;
   final Set<String> members;
   final List<AvailableBot>? available;
   final Set<String> _privateBots;
@@ -76,6 +77,13 @@ class _InviteScope {
 
   bool isBot(MatrixState matrix, String id) =>
       knownBots.contains(id) || isAgentAddress(id) || matrix.isBotOrAiUser(id);
+
+  bool visibleInDirectory(MatrixState matrix, String id) =>
+      target.canSearchPeople &&
+      (sameUserDirectory(room.client.userID, id) ||
+          isAgentAddress(id) ||
+          knownBots.contains(id) ||
+          matrix.isAiUser(id));
 
   bool isParticipant(String id) {
     if (mode == CompanyInviteMode.toCompany && members.contains(id)) {
@@ -113,6 +121,7 @@ class _InviteScope {
         profiles: candidates.where(
           (p) =>
               p.userId != room.client.userID &&
+              visibleInDirectory(matrix, p.userId) &&
               !hidden.contains(p.userId) &&
               (mode != CompanyInviteMode.toCompany || !isParticipant(p.userId)),
         ),
@@ -133,6 +142,11 @@ class InvitationSelectionController extends State<InvitationSelection> {
   Timer? _coolDown;
   int _searchEpoch = 0;
   List<Profile> _matches = const [];
+  VerifiedInvitee? _exact;
+  bool employeeCompanyChanged = false;
+  final _sent = <String>{};
+  late Client _account;
+  late ValueNotifier<int> _rolesVersion;
 
   // Порядок контактов фиксируем на момент открытия, чтобы строки не прыгали.
   final _activity = <String, int>{};
@@ -148,6 +162,19 @@ class InvitationSelectionController extends State<InvitationSelection> {
   bool get scopeLoading => _scope == null && !scopeError;
   CompanyInviteMode? get inviteMode => _scope?.mode;
   String? get companySpaceId => _scope?.root;
+  InviteTarget? get target => _scope?.target;
+  VerifiedInvitee? get verifiedInvitee {
+    final api = _api;
+    final candidate = _exact;
+    if (api == null ||
+        !_isCurrent(api) ||
+        candidate == null ||
+        candidate.userId != currentSearchTerm ||
+        _scope?.room.canInvite != true) {
+      return null;
+    }
+    return candidate;
+  }
 
   Map<String, Membership> get knownRoomMemberships {
     final scope = _scope;
@@ -157,6 +184,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
         for (final id in scope.members) id: Membership.join,
       ...scope.roomMemberships,
       ..._roomMemberships,
+      for (final id in _sent) id: Membership.invite,
     };
   }
 
@@ -182,11 +210,24 @@ class InvitationSelectionController extends State<InvitationSelection> {
   @override
   void initState() {
     super.initState();
+    _rolesVersion = Matrix.of(context).userRoleService.rolesVersion
+      ..addListener(_checkAccount);
+    _openRoom();
+  }
+
+  // MatrixState.setActiveClient уведомляет подписчиков rolesVersion сразу,
+  // даже когда маршрут выбора остаётся открытым в соседней панели.
+  void _checkAccount() {
+    if (!mounted || identical(_account, Matrix.of(context).client)) return;
     _openRoom();
   }
 
   void _openRoom() {
     final client = Matrix.of(context).client;
+    _account = client;
+    controller.clear();
+    currentSearchTerm = '';
+    _sent.clear();
     _activity.clear();
     for (final a in FrequentContactsCache.instance.cached(client.userID)) {
       _activity[a.userId] = (_activity[a.userId] ?? 0) + a.messageCount;
@@ -194,16 +235,28 @@ class InvitationSelectionController extends State<InvitationSelection> {
     _watchedRoot = null;
     _roomUpdates?.cancel();
     _roomUpdates = client.onRoomState.stream.listen((update) {
-      if (!mounted) return;
+      if (!mounted || !identical(_account, client)) return;
       final event = update.state;
+      final inRoom = update.roomId == widget.roomId;
+      if (inRoom && event.type == EventTypes.RoomMember) {
+        final id = event.stateKey;
+        if (id != null) {
+          _sent.remove(id);
+          if (_roomMemberships.containsKey(id)) {
+            _roomMemberships = {..._roomMemberships}..remove(id);
+          }
+        }
+      }
       final membershipChanged =
           event.type == EventTypes.RoomMember &&
           (update.roomId == _watchedRoot ||
-              (update.roomId == widget.roomId &&
-                  event.stateKey == client.userID));
+              (inRoom &&
+                  (event.stateKey == client.userID ||
+                      event.stateKey == _exact?.userId)));
       // Связь с компанией может измениться у промежуточного пространства,
       // которое ещё не загружено в локальное дерево.
       if (membershipChanged ||
+          (inRoom && event.type == EventTypes.RoomPowerLevels) ||
           event.type == EventTypes.SpaceChild ||
           event.type == EventTypes.SpaceParent) {
         setState(_resetScope);
@@ -223,9 +276,8 @@ class InvitationSelectionController extends State<InvitationSelection> {
   void didUpdateWidget(covariant InvitationSelection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.roomId != widget.roomId ||
+        !identical(_account, Matrix.of(context).client) ||
         (_api != null && !_isCurrent(_api!))) {
-      controller.clear();
-      currentSearchTerm = '';
       _openRoom();
     }
   }
@@ -244,6 +296,8 @@ class InvitationSelectionController extends State<InvitationSelection> {
     _coolDown?.cancel();
     _searchEpoch++;
     _matches = const [];
+    _exact = null;
+    employeeCompanyChanged = false;
     loading = false;
   }
 
@@ -256,6 +310,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
 
   @override
   void dispose() {
+    _rolesVersion.removeListener(_checkAccount);
     _roomUpdates?.cancel();
     _reloadTimer?.cancel();
     _coolDown?.cancel();
@@ -268,7 +323,10 @@ class InvitationSelectionController extends State<InvitationSelection> {
     await _refreshScope();
   }
 
-  Future<_InviteScope?> _refreshScope({String? invitee}) async {
+  Future<_InviteScope?> _refreshScope({
+    String? invitee,
+    bool bot = false,
+  }) async {
     _reloadTimer?.cancel();
     setState(_resetScope);
     final matrix = Matrix.of(context);
@@ -283,12 +341,35 @@ class InvitationSelectionController extends State<InvitationSelection> {
     final service = matrix.federatedUserSearchService;
     var stage = CompanyLoadFailure.space;
     try {
-      final root = await service.resolveCompanyForRoom(room.id);
+      final target = await service.inviteTarget(
+        room.id,
+        userId: bot ? null : invitee,
+      );
       if (!_canPublish(api)) return null;
+      if (!target.canInvite || !room.canInvite) {
+        _failScope(CompanyLoadFailure.forbidden);
+        return null;
+      }
+      final root = target.spaceId;
       if (room.isSpace && root == null) {
         throw const CompanyScopeFetchException('Missing company root');
       }
       _watchedRoot = root;
+      if (!target.canSearchPeople) {
+        // Гость с правом приглашать в чате не получает справочник компании,
+        // роли сотрудников, быстрые контакты или данные каталога ботов.
+        final scope = _InviteScope(
+          room: room,
+          target: target,
+          members: const {},
+          agents: const {},
+          available: const [],
+          hidden: const {},
+        );
+        setState(() => _scope = scope);
+        if (currentSearchTerm.isNotEmpty) unawaited(_search());
+        return scope;
+      }
       stage = CompanyLoadFailure.members;
       final directory = root == null
           ? (members: const <String>{}, agents: const <String>{})
@@ -311,8 +392,10 @@ class InvitationSelectionController extends State<InvitationSelection> {
       if (!_canPublish(api)) return null;
       final scope = _InviteScope(
         room: room,
-        root: root,
-        members: directory.members,
+        target: target,
+        members: directory.members
+            .where((id) => sameUserDirectory(client.userID, id))
+            .toSet(),
         agents: directory.agents,
         available: available,
         hidden: hidden,
@@ -342,7 +425,9 @@ class InvitationSelectionController extends State<InvitationSelection> {
           ...?scope.botIds,
         ] else
           for (final r in client.rooms)
-            if (r.isDirectChat && r.directChatMatrixID != null)
+            if (r.isDirectChat &&
+                r.directChatMatrixID != null &&
+                scope.visibleInDirectory(matrix, r.directChatMatrixID!))
               r.directChatMatrixID!,
       };
       if (targets.isNotEmpty) {
@@ -485,7 +570,9 @@ class InvitationSelectionController extends State<InvitationSelection> {
   List<InviteContact> getContacts() {
     final matrix = Matrix.of(context);
     final scope = _scope;
-    if (scope == null || !_isCurrent(_api!)) return const [];
+    if (scope == null || !_isCurrent(_api!) || !scope.target.canSearchPeople) {
+      return const [];
+    }
 
     final contacts = inviteContactPeers(
       matrix.client.rooms,
@@ -496,13 +583,16 @@ class InvitationSelectionController extends State<InvitationSelection> {
       hiddenUserIds: scope.hidden,
     );
     final result = filterInviteContactsByScope(
-      contacts: contacts,
+      contacts: contacts
+          .where((c) => scope.visibleInDirectory(matrix, c.userId))
+          .toList(),
       mode: scope.mode,
       companyMemberIds: scope.members,
       companyAgentIds: scope.companyAgents,
       personalAvailableAgentIds: scope.personalAgents,
       existingRoomParticipants: {
         ...scope.activeParticipantIds,
+        ..._sent,
         for (final entry in _roomMemberships.entries)
           if (entry.value == Membership.join ||
               entry.value == Membership.invite ||
@@ -569,9 +659,22 @@ class InvitationSelectionController extends State<InvitationSelection> {
   /// не пришли. При переносе комнаты в другую компанию нужен новый выбор.
   Future<void> inviteAction(String id) async {
     final original = _scope;
-    if (original == null || inviting || !_isCurrent(_api!)) return;
+    if (original == null ||
+        inviting ||
+        !_isCurrent(_api!) ||
+        _sent.contains(id)) {
+      return;
+    }
+    final exact = verifiedInvitee;
+    if (exact != null) {
+      if (exact.userId == id && exact.membership == null) {
+        await _inviteExact(original, exact);
+      }
+      return;
+    }
     final matrix = Matrix.of(context);
     final room = original.room;
+    if (original.filter(matrix, [Profile(userId: id)]).isEmpty) return;
     final wasBot = original.isBot(matrix, id);
     final l10n = L10n.of(context);
     setState(() => inviting = true);
@@ -580,7 +683,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
           await showFutureLoadingDialog<({String text, AppToastTone tone})?>(
             context: context,
             future: () async {
-              final scope = await _refreshScope(invitee: id);
+              final scope = await _refreshScope(invitee: id, bot: wasBot);
               if (scope == null) {
                 return scopeError
                     ? null
@@ -590,9 +693,11 @@ class InvitationSelectionController extends State<InvitationSelection> {
                   mounted &&
                   identical(scope, _scope) &&
                   _isCurrent(_api!) &&
-                  original.root == scope.root &&
+                  original.target.sameDestination(scope.target) &&
                   room.membership == Membership.join &&
+                  room.canInvite &&
                   !room.isDirectChat &&
+                  !_sent.contains(id) &&
                   !scope.isParticipant(id) &&
                   scope.filter(matrix, [Profile(userId: id)]).isNotEmpty;
               if (!allowed()) {
@@ -630,7 +735,31 @@ class InvitationSelectionController extends State<InvitationSelection> {
                   );
                 }
               } else {
-                await room.inviteWithTimeout(id);
+                final recipient = scope.target.invitee;
+                if (recipient == null ||
+                    recipient.userId != id ||
+                    recipient.external) {
+                  return (
+                    text: l10n.contactInviteFailed,
+                    tone: AppToastTone.error,
+                  );
+                }
+                if (recipient.membership != null) {
+                  setState(() {
+                    _roomMemberships = {
+                      ..._roomMemberships,
+                      id: recipient.membership!,
+                    };
+                  });
+                  return (
+                    text: _membershipLabel(l10n, recipient.membership!),
+                    tone: AppToastTone.info,
+                  );
+                }
+                final failure = await _sendPerson(scope, id, l10n);
+                if (failure != null) {
+                  return (text: failure, tone: AppToastTone.error);
+                }
               }
               if (scope.mode == CompanyInviteMode.toCompany || room.isSpace) {
                 return (
@@ -658,6 +787,136 @@ class InvitationSelectionController extends State<InvitationSelection> {
     } finally {
       if (mounted) setState(() => inviting = false);
     }
+  }
+
+  String _membershipLabel(L10n l10n, Membership membership) =>
+      switch (membership) {
+        Membership.join => l10n.contactInviteJoined,
+        Membership.knock => l10n.knocking,
+        _ => l10n.contactInviteSent,
+      };
+
+  Future<String?> _sendPerson(_InviteScope scope, String id, L10n l10n) async {
+    final api = _api!;
+    final room = scope.room;
+    try {
+      await room.inviteWithTimeout(id);
+      if (_isCurrent(api)) setState(() => _sent.add(id));
+      return null;
+    } on InviteOutcomeUnknownException {
+      return l10n.inviteResultUnknown;
+    } catch (_) {
+      // Отказ может означать как скрытого адресата, так и потерю права
+      // после проверки. Не показываем сырой ответ Matrix с данными человека.
+      if (!_isCurrent(api)) return l10n.inviteScopeChanged;
+      try {
+        final latest = await Matrix.of(
+          context,
+        ).federatedUserSearchService.inviteTarget(room.id);
+        if (_isCurrent(api) && (!latest.canInvite || !room.canInvite)) {
+          _failScope(CompanyLoadFailure.forbidden);
+          return l10n.contactInvitePermissionsChanged;
+        }
+      } catch (e) {
+        if (_isCurrent(api)) {
+          _failScope(companyLoadFailure(e, CompanyLoadFailure.space));
+        }
+      }
+      if (_isCurrent(api)) setState(_clearSearch);
+      return l10n.contactInviteFailed;
+    }
+  }
+
+  Future<void> _inviteExact(
+    _InviteScope scope,
+    VerifiedInvitee original,
+  ) async {
+    final api = _api!;
+    final room = scope.room;
+    final l10n = L10n.of(context);
+    final id = original.userId;
+    bool current() =>
+        _isCurrent(api) &&
+        identical(_exact, original) &&
+        currentSearchTerm == id &&
+        identical(_scope, scope);
+    setState(() => inviting = true);
+    try {
+      final checked = await Matrix.of(
+        context,
+      ).federatedUserSearchService.inviteTarget(room.id, userId: id);
+      if (!current()) return;
+      if (!_checkTarget(scope, checked)) return;
+      final candidate = checked.invitee;
+      if (candidate == null ||
+          candidate.userId != id ||
+          candidate.external != original.external ||
+          candidate.personal != original.personal ||
+          scope.isBot(Matrix.of(context), id)) {
+        setState(_clearSearch);
+        showAppToast(
+          context,
+          l10n.contactInviteFailed,
+          tone: AppToastTone.error,
+        );
+        return;
+      }
+      if (candidate.accountCompanyName != original.accountCompanyName) {
+        setState(() {
+          _exact = candidate;
+          employeeCompanyChanged = true;
+        });
+        return;
+      }
+      if (candidate.membership != null ||
+          scope.isParticipant(id) ||
+          _sent.contains(id)) {
+        setState(() => _exact = candidate);
+        return;
+      }
+      final failure = await _sendPerson(scope, id, l10n);
+      if (!mounted ||
+          !identical(_account, room.client) ||
+          room.id != widget.roomId) {
+        return;
+      }
+      if (failure != null) {
+        if (!scopeError) {
+          showAppToast(context, failure, tone: AppToastTone.error);
+        }
+        return;
+      }
+      showAppToast(
+        context,
+        room.isSpace ? l10n.companyInvitationSent : l10n.contactInviteSent,
+        tone: AppToastTone.success,
+      );
+    } catch (e) {
+      if (current()) {
+        _failScope(companyLoadFailure(e, CompanyLoadFailure.search));
+      }
+    } finally {
+      if (mounted) setState(() => inviting = false);
+    }
+  }
+
+  bool _checkTarget(_InviteScope scope, InviteTarget checked) {
+    if (!scope.room.canInvite || !checked.canInvite) {
+      _failScope(CompanyLoadFailure.forbidden);
+      return false;
+    }
+    if (!scope.target.sameDestination(checked) ||
+        scope.target.canSearchPeople != checked.canSearchPeople ||
+        scope.room.isDirectChat) {
+      showAppToast(
+        context,
+        L10n.of(context).inviteScopeChanged,
+        tone: AppToastTone.error,
+      );
+      unawaited(reloadScope());
+      return false;
+    }
+    return true;
   }
 
   void searchUserWithCoolDown(String text) {
@@ -706,6 +965,47 @@ class InvitationSelectionController extends State<InvitationSelection> {
     final matrix = Matrix.of(context);
     final exclude = scope.mode == CompanyInviteMode.toCompany;
     try {
+      if (isAddressQuery(text)) {
+        if (!isFullUserAddress(text) ||
+            text == api.client.userID ||
+            isServiceBotMxid(text) ||
+            scope.hidden.contains(text)) {
+          setState(() => loading = false);
+          return;
+        }
+        if (scope.isBot(matrix, text)) {
+          final bot = scope.available?.where((b) => b.mxid == text).firstOrNull;
+          setState(() {
+            if (bot != null) {
+              _matches = scope.filter(matrix, [
+                Profile(userId: bot.mxid, displayName: bot.name),
+              ]);
+            }
+            loading = false;
+          });
+          return;
+        }
+        final checked = await matrix.federatedUserSearchService.inviteTarget(
+          scope.room.id,
+          userId: text,
+        );
+        if (!current() || !_checkTarget(scope, checked)) return;
+        final candidate = checked.invitee;
+        setState(() {
+          _exact =
+              candidate?.userId == text &&
+                  !scope.isBot(matrix, text) &&
+                  (!exclude || !scope.isParticipant(text))
+              ? candidate
+              : null;
+          loading = false;
+        });
+        return;
+      }
+      if (!scope.target.canSearchPeople) {
+        setState(() => loading = false);
+        return;
+      }
       final (local, federated, handles) = await (
         scope.root == null
             ? api.client
@@ -743,14 +1043,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
           }
         }
       }
-      if (text.isValidMatrixIdStrict() &&
-          text.sigil == '@' &&
-          merged.every((p) => p.userId != text)) {
-        merged.add(Profile(userId: text));
-      }
-
-      // Даже для полного MXID сначала проверяем границы компании, затем
-      // запрашиваем дополнительные данные. Чужой профиль не уходит в сеть.
+      // Чужой профиль не должен попасть даже в запросы гидратации и ролей.
       final scoped = scope.filter(matrix, merged);
       if (scoped.isNotEmpty) {
         final roles = matrix.userRoleService.fetchRoles(
@@ -775,16 +1068,7 @@ class InvitationSelectionController extends State<InvitationSelection> {
       });
     } catch (e) {
       if (!current()) return;
-      if (scope.root != null) {
-        _failScope(companyLoadFailure(e, CompanyLoadFailure.search));
-        return;
-      }
-      setState(() => loading = false);
-      showAppToast(
-        context,
-        e.toLocalizedString(context),
-        tone: AppToastTone.error,
-      );
+      _failScope(companyLoadFailure(e, CompanyLoadFailure.search));
     }
   }
 

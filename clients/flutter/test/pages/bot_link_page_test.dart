@@ -88,6 +88,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.text('Отозвать заявку'), findsNothing);
       await tester.tap(find.text('Вступить в чат'));
       await tester.pump();
       expect(joined, 1);
@@ -152,6 +153,13 @@ void main() {
       expect(find.text('Заявка на вступление'), findsOneWidget);
       expect(find.textContaining('Заявка отправлена'), findsOneWidget);
       expect(find.text('Пройти проверку бота'), findsNothing);
+      await tester.tap(find.text('Отозвать заявку'));
+      await tester.pumpAndSettle();
+      expect(find.text('Отозвать заявку на вступление?'), findsOneWidget);
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(find.text('Отозвать заявку'), findsOneWidget);
+      expect(find.text('Заявка отозвана'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
       final before = requests;
       await tester.pump(const Duration(seconds: 3));

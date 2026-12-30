@@ -52,6 +52,11 @@ const _maxKeychainLockedBoots = 3;
 const _keychainLockedBootCountKey = 'keychain_locked_boot_count';
 const _keychainLockedLastBootKey = 'keychain_locked_last_boot_ms';
 
+/// Состояние проверки наличия `.sqlite`-файлов БД на диске (LABA-3371).
+/// При [unknown] (ошибка чтения каталога) генерация нового пароля ЗАПРЕЩЕНА:
+/// иначе временная недоступность ФС была бы принята за первый запуск.
+enum DatabasePresence { exists, absent, unknown }
+
 /// What to do after attempting to read the database password.
 enum KeychainReadOutcome {
   /// A password was read — open the DB with it.
@@ -116,7 +121,22 @@ Future<String?> getDatabaseCipher({
 
     // Null read. Decide whether to preserve the existing DB (transient lock)
     // or regenerate the password (first run / permanently inaccessible item).
-    final databaseExists = !kIsWeb && await _databaseFileExists();
+    final presence = kIsWeb
+        ? DatabasePresence.absent
+        : await _databasePresence();
+    if (presence == DatabasePresence.unknown) {
+      Logs().w(
+        '[startup-recovery] phase=keychain reason=storage_check_failed '
+        'outcome=failed (cannot verify existing DB; refusing password regen)',
+      );
+      throw PlatformException(
+        code: 'KeychainStorageCheckFailed',
+        message:
+            'Unable to inspect database directory; preserving existing '
+            'storage instead of regenerating password.',
+      );
+    }
+    final databaseExists = presence == DatabasePresence.exists;
     final consecutiveNullBoots = databaseExists
         ? await _incrementKeychainLockedBootCount()
         : 0;
@@ -130,18 +150,19 @@ Future<String?> getDatabaseCipher({
     if (outcome == KeychainReadOutcome.retryLater) {
       // Before generating a new password, check if a database file already
       // exists on disk. If it does, a null read likely means the Keychain is
-      // temporarily locked (iOS returns null instead of throwing), NOT that
-      // this is a first run. Preserve the DB and retry on the next launch.
+      // temporarily locked (iOS returns null instead of throwing) or the item
+      // is missing while still within the safety budget. Preserve the DB and
+      // retry on the next attempt.
       Logs().w(
-        'Keychain returned null but database file exists — likely a transient '
-        'lock (boot $consecutiveNullBoots/$_maxKeychainLockedBoots), '
-        'preserving DB and retrying next launch.',
+        '[startup-recovery] phase=keychain reason=key_missing '
+        'boot=$consecutiveNullBoots/$_maxKeychainLockedBoots outcome=retrying',
       );
       throw PlatformException(
         code: 'KeychainLocked',
         message:
             'Keychain returned null for existing database password. '
             'Device may not be fully unlocked yet.',
+        details: 'key_missing_null',
       );
     }
 
@@ -157,7 +178,24 @@ Future<String?> getDatabaseCipher({
       );
     }
 
+    String? rekeyDirPath;
     if (databaseExists) {
+      // LABA-3371 P0-2: ДО записи нового пароля снимаем проверенную резервную
+      // копию БД+WAL и фиксируем долговечное состояние миграции. Если копия не
+      // создана — регенерация запрещена.
+      rekeyDirPath = await _databaseDirectoryPath();
+      final backedUp = await backupDatabasesBeforeRekey(rekeyDirPath);
+      if (!backedUp) {
+        Logs().e(
+          '[startup-recovery] phase=keychain reason=rekey_backup_failed '
+          'outcome=failed (refusing password regeneration without verified backup)',
+        );
+        throw PlatformException(
+          code: 'KeychainStorageCheckFailed',
+          message:
+              'Unable to back up existing database before password regeneration.',
+        );
+      }
       // Регенерация пароля при существующей БД необратима для локальных
       // E2EE-ключей: сообщаем в телеметрию до записи, а свидетель говорит,
       // был ли пароль на самом деле (сбой хранилища) или нет (первый запуск
@@ -168,6 +206,18 @@ Future<String?> getDatabaseCipher({
             ? DbStorageEvent.passwordRegeneratedWitnessed
             : DbStorageEvent.passwordRegenerated,
       );
+      final marked = await markDatabasesOrphaned(rekeyDirPath);
+      if (!marked) {
+        Logs().e(
+          '[startup-recovery] phase=keychain reason=rekey_marker_failed '
+          'outcome=failed (refusing password regeneration without durable marker)',
+        );
+        throw PlatformException(
+          code: 'KeychainStorageCheckFailed',
+          message:
+              'Unable to persist database migration marker before password regeneration.',
+        );
+      }
     }
 
     // Truly first run, or permanently inaccessible Keychain — generate and
@@ -176,15 +226,30 @@ Future<String?> getDatabaseCipher({
     final list = Uint8List(32);
     list.setAll(0, Iterable.generate(list.length, (i) => rng.nextInt(256)));
     final newPassword = base64UrlEncode(list);
-    await _writeWithRetry(newPassword);
+    var writeSucceeded = false;
+    var oldPasswordConfirmed = false;
+    try {
+      await _writeWithRetry(newPassword);
+      writeSucceeded = true;
 
-    // Verify the write succeeded.
-    password = await flutterSecureStorage.read(key: _passwordStorageKey);
-    if (password == null) throw MissingPluginException();
-    // Запись молча не прошла и читается прежний пароль: базы живые, метить
-    // их нельзя. Повтор на следующем запуске.
-    if (password != newPassword) {
-      throw PlatformException(code: 'KeychainWriteMismatch');
+      // Verify the write succeeded.
+      password = await flutterSecureStorage.read(key: _passwordStorageKey);
+      if (password == null) throw MissingPluginException();
+      // Запись молча не прошла и читается прежний пароль: базы живые, метить
+      // их нельзя. Откатываем маркеры и повторяем на следующем запуске.
+      if (password != newPassword) {
+        oldPasswordConfirmed = true;
+        throw PlatformException(code: 'KeychainWriteMismatch');
+      }
+    } catch (_) {
+      // LABA-3371 NEW-P1-3: откатываем orphaned-маркеры ТОЛЬКО если запись
+      // нового пароля точно не прошла или контрольное чтение подтвердило,
+      // что в Keychain остался прежний пароль. При транзиентном сбое
+      // контрольного чтения ПОСЛЕ успешной записи маркеры сохраняем!
+      if (rekeyDirPath != null && (!writeSucceeded || oldPasswordConfirmed)) {
+        await clearDatabasesOrphaned(rekeyDirPath);
+      }
+      rethrow;
     }
 
     if (useMacOsFirstUnlockMigration) {
@@ -208,16 +273,20 @@ Future<String?> getDatabaseCipher({
     // New password persisted — clear the streak so the next launch starts fresh.
     await _resetKeychainLockedBootCount();
     await _recordWitness(password);
-    // Только после проверенной записи: иначе прежний пароль ещё мог бы
-    // вернуться, и базу увели бы зря.
-    if (databaseExists) {
-      await markDatabasesOrphaned(await _databaseDirectoryPath());
-    }
   } on MissingPluginException catch (e) {
-    // Platform doesn't support secure storage — unrecoverable, delete orphaned
-    // password and proceed without encryption
-    flutterSecureStorage.delete(key: _passwordStorageKey).catchError((_) {});
-    Logs().w('Database encryption is not supported on this platform', e);
+    // Platform doesn't support secure storage — preserve password if a DB
+    // already exists or presence cannot be confirmed (LABA-3371 P1-2).
+    final presence = kIsWeb
+        ? DatabasePresence.absent
+        : await _databasePresence();
+    if (presence == DatabasePresence.absent) {
+      flutterSecureStorage.delete(key: _passwordStorageKey).catchError((_) {});
+    }
+    Logs().w(
+      'Database encryption is not supported on this platform '
+      '(dbPresence=${presence.name})',
+      e,
+    );
     _sendNoEncryptionWarning(e);
   } on PlatformException catch (e, s) {
     // Temporary error (e.g. Keychain locked on iOS) — do NOT delete the DB or
@@ -243,10 +312,22 @@ Future<String?> _readDatabasePassword() async {
   if (!useMacOsFirstUnlockMigration) {
     return _readWithRetry();
   }
-  final migrated = await _readWithRetry(
-    key: _macOsFirstUnlockPasswordKey,
-    mOptions: macOsFirstUnlockOptions,
-  );
+  String? migrated;
+  PlatformException? migratedError;
+  try {
+    migrated = await _readWithRetry(
+      key: _macOsFirstUnlockPasswordKey,
+      mOptions: macOsFirstUnlockOptions,
+    );
+  } on PlatformException catch (e) {
+    if (isExplicitKeychainLockedOsError(e)) rethrow;
+    migratedError = e;
+    Logs().w(
+      '[startup-recovery] phase=keychain stage=first_unlock '
+      'osStatus=${extractKeychainOsStatus(e) ?? 'none'} '
+      'fallback=legacy',
+    );
+  }
   if (migrated != null) return migrated;
 
   final legacy = await _readWithRetry(key: _passwordStorageKey);
@@ -266,12 +347,19 @@ Future<String?> _readDatabasePassword() async {
       );
       if (verified == legacy) {
         Logs().i('Migrated macOS database password to first_unlock keychain');
+      } else if (verified != null) {
+        Logs().w(
+          '[startup-recovery] phase=keychain stage=first_unlock '
+          'reason=mirror_mismatch (keeping verified legacy key)',
+        );
       }
     } catch (e, s) {
       Logs().w('macOS database password first_unlock migration failed', e, s);
     }
+    return legacy;
   }
-  return legacy;
+  if (migratedError != null) throw migratedError;
+  return null;
 }
 
 /// Read the database password with retries on [PlatformException].
@@ -283,15 +371,14 @@ Future<String?> _readWithRetry({
   for (var attempt = 1; attempt <= _maxRetries; attempt++) {
     try {
       return await flutterSecureStorage.read(key: key, mOptions: mOptions);
-    } on PlatformException catch (e, s) {
+    } on PlatformException catch (e) {
       final limit = isKeychainLockedError(e) ? _maxLockedRetries : _maxRetries;
-      final osStatus = _extractOsStatus(e);
+      final osStatus = extractKeychainOsStatus(e);
+      final kind = classifyKeychainError(e);
       Logs().w(
         'Secure storage read failed (stage=$stage attempt=$attempt/$limit '
-        'code=${e.code} osStatus=${osStatus ?? 'none'} '
+        'kind=${kind.name} code=${e.code} osStatus=${osStatus ?? 'none'} '
         'locked=${isKeychainLockedError(e)})',
-        e,
-        s,
       );
       if (attempt < limit) {
         // Exponential backoff: 500ms, 1s, 2s, 4s, 8s (при -25308 — короткий
@@ -305,13 +392,6 @@ Future<String?> _readWithRetry({
     }
   }
   return null;
-}
-
-/// Извлекает числовой OSStatus (например `-25308`) из [PlatformException]
-/// без утечки произвольного текста или ключей (P-14 #2326).
-String? _extractOsStatus(PlatformException e) {
-  final source = '${e.code} ${e.message ?? ''} ${e.details ?? ''}';
-  return RegExp(r'-\d{4,6}').firstMatch(source)?.group(0);
 }
 
 /// Write the database password with retries on [PlatformException].
@@ -421,15 +501,27 @@ Future<bool> _hasWitness() async {
   }
 }
 
-/// Check if any .sqlite database file exists on disk (returning user).
-Future<bool> _databaseFileExists() async {
+/// Переопределение проверки наличия БД для детерминированных host-тестов.
+@visibleForTesting
+Future<DatabasePresence> Function()? databasePresenceOverride;
+
+/// Check if any .sqlite database file exists on disk (returning user),
+/// distinguishing an empty directory ([DatabasePresence.absent]) from a
+/// directory read failure ([DatabasePresence.unknown]).
+Future<DatabasePresence> _databasePresence() async {
+  final override = databasePresenceOverride;
+  if (override != null) return override();
   try {
     final databaseDirectory = await _databaseDirectoryPath();
     final dir = Directory(databaseDirectory);
-    if (!await dir.exists()) return false;
-    return await dir.list().any((entity) => entity.path.endsWith('.sqlite'));
-  } catch (_) {
-    return false;
+    if (!await dir.exists()) return DatabasePresence.absent;
+    final hasSqlite = await dir.list().any(
+      (entity) => entity.path.endsWith('.sqlite'),
+    );
+    return hasSqlite ? DatabasePresence.exists : DatabasePresence.absent;
+  } catch (e) {
+    Logs().w('Unable to inspect database directory: ${e.runtimeType}');
+    return DatabasePresence.unknown;
   }
 }
 

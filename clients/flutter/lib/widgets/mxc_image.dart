@@ -17,6 +17,7 @@ import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/screen_lock_state.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
@@ -133,6 +134,27 @@ class MxcImage extends StatefulWidget {
     Duration(minutes: 2),
     Duration(minutes: 10),
   ];
+
+  /// Паузы авто-восстановления обычных плиток изображений после сбоя сети/таймаута
+  /// (LABA-3377): первая попытка быстро (10 с) по возврату сети, затем backoff.
+  static const tileRecoveryDelays = [
+    Duration(seconds: 10),
+    Duration(seconds: 30),
+    Duration(minutes: 2),
+    Duration(minutes: 10),
+  ];
+
+  /// Потолок авто-восстановлений для обычной плитки в ленте (аватарки
+  /// продолжают на последней паузе, см. RL-stories-bar-load-resilience/17).
+  static const int maxTileRecoveries = 6;
+
+  /// Постоянный HTTP-отказ сервера (`403`/`404`/`410`), который не лечится
+  /// сетевыми повторами и авто-восстановлением.
+  @visibleForTesting
+  static bool isPermanentMediaHttpFailure(Object error) {
+    final status = mediaFailureHttpStatus(error);
+    return status == '403' || status == '404' || status == '410';
+  }
 
   // Знаменатель для доли «залипшей буквы»: удачные показы фото. Пишем не
   // больше раза на mxc и не больше [_avatarPhotoPerRunMax] за запуск — общий
@@ -253,7 +275,13 @@ class MxcImage extends StatefulWidget {
   static bool attachmentIdentityChanged(MxcImage oldW, MxcImage newW) =>
       oldW.uri != newW.uri ||
       oldW.event?.eventId != newW.event?.eventId ||
-      oldW.cacheKey != newW.cacheKey;
+      oldW.event?.attachmentOrThumbnailMxcUrl(getThumbnail: oldW.isThumbnail) !=
+          newW.event?.attachmentOrThumbnailMxcUrl(
+            getThumbnail: newW.isThumbnail,
+          ) ||
+      oldW.cacheKey != newW.cacheKey ||
+      oldW.isThumbnail != newW.isThumbnail ||
+      oldW.client?.clientName != newW.client?.clientName;
 
   // Доступ к процессному LRU для стража RL-mxc-avatar-bad-bytes: живой Client
   // в widget-тесте вешает прогон, поэтому байты засеваются ДО монтирования.
@@ -348,6 +376,58 @@ class MediaStuckAggregator {
   }
 }
 
+/// Лёгкий локальный трекер ИТОГОВЫХ исходов видимых плиток [MxcImage]
+/// (LABA-3377 P1-13): каждое поколение плитки фиксирует ровно ОДИН финальный
+/// исход — `shown` (первый реально отрисованный кадр), `recovered` (отрисован
+/// после промежуточного сбоя, без двойного учёта в `failed`), `failed`
+/// (окончательный отказ без восстановления) или `leftViewport` (уход плитки со
+/// экрана / смена идентичности до отрисовки).
+class MxcImageTileTracker {
+  static int shown = 0;
+  static int recovered = 0;
+  static int failed = 0;
+  static int leftViewport = 0;
+
+  static void recordShown({required bool fromRecovery}) {
+    shown++;
+    if (fromRecovery) recovered++;
+  }
+
+  static void recordFailed() => failed++;
+
+  static void recordLeftViewport() => leftViewport++;
+
+  @visibleForTesting
+  static void reset() {
+    shown = 0;
+    recovered = 0;
+    failed = 0;
+    leftViewport = 0;
+  }
+}
+
+class _MxcBoundedRetryCache {
+  static const int _maxEntries = 256;
+  static const Duration _ttl = Duration(minutes: 10);
+  final Map<String, int> _entries = <String, int>{};
+
+  bool add(String key) {
+    final now = Journey.clock();
+    final cutoff = now - _ttl.inMilliseconds;
+    _entries.removeWhere((_, ts) => ts <= cutoff);
+    final existing = _entries[key];
+    if (existing != null && now - existing < _ttl.inMilliseconds) {
+      return false;
+    }
+    _entries.remove(key);
+    _entries[key] = now;
+    while (_entries.length > _maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+    return true;
+  }
+}
+
 class _MxcImageState extends State<MxcImage> {
   static const int _imageDataCacheMaxEntries = 50;
   static const int _maxRetries = 5;
@@ -375,11 +455,11 @@ class _MxcImageState extends State<MxcImage> {
   // переcтавляем ключ в хвост; при превышении лимита удаляем head.
   static final Map<String, Uint8List> _imageDataCache = {};
 
-  // mxc, для которых уже делали одноразовую перекачку при подозрении на битый
-  // дисковый файл-кэш SDK (см. self-heal в _load). Set живёт всю сессию: без
-  // него экзотический-но-валидный формат (не в списке magic) зациклил бы
-  // бесконечную перекачку на каждый рендер.
-  static final Set<String> _cachePoisonRetried = {};
+  // mxc, для которых недавно делали одноразовую перекачку при подозрении на
+  // битый дисковый файл-кэш SDK. Ограничено по размеру и TTL, чтобы временный
+  // сбой не запирал плитку на всю сессию.
+  static final _MxcBoundedRetryCache _cachePoisonRetried =
+      _MxcBoundedRetryCache();
 
   Uint8List? _imageDataNoCache;
 
@@ -397,8 +477,14 @@ class _MxcImageState extends State<MxcImage> {
     _ownKey = null;
   }
 
+  // Монотонный номер поколения загрузки для защиты от гонок при быстром
+  // скролле/переиспользовании виджета и ручном retry (LABA-3377).
+  int _loadGeneration = 0;
+
+  bool _isStale(int generation) => !mounted || generation != _loadGeneration;
+
   // true после исчерпания ретраев: рендерим tap-to-retry вместо вечного
-  // спиннера/блюра. Сбрасывается при ручном повторе.
+  // спиннера/блюра. Сбрасывается при ручном повторе или авто-восстановлении.
   bool _failed = false;
 
   // Сколько сбоев не засчитано как ретрай из-за сна процесса (см.
@@ -408,12 +494,47 @@ class _MxcImageState extends State<MxcImage> {
   // Начало первой загрузки — для load_ms в журнале «Эталона».
   int? _loadStartedMs;
 
+  // Учёт ИТОГОВОГО исхода плитки (ровно 1 раз на поколение — LABA-3377 P1-13):
+  // промежуточный сбой с активным авто-восстановлением НЕ записывается в
+  // `failed`, пока авто-восстановление не исчерпано либо плитка не размонтирована.
+  bool _tileFinalized = false;
+  bool _hadTransientFailure = false;
+  bool _fallbackToOriginalTried = false;
+
+  void _resetTileMetricsForGeneration() {
+    _tileFinalized = false;
+    _hadTransientFailure = false;
+    _fallbackToOriginalTried = false;
+  }
+
+  void _markFrameRendered(int generation) {
+    if (_isStale(generation) || _tileFinalized) return;
+    _tileFinalized = true;
+    MxcImageTileTracker.recordShown(fromRecovery: _hadTransientFailure);
+  }
+
+  void _markTilePermanentFailed(int generation) {
+    if (_isStale(generation) || _tileFinalized) return;
+    _tileFinalized = true;
+    MxcImageTileTracker.recordFailed();
+  }
+
+  void _finalizeLeavingTile() {
+    if (_tileFinalized || _loadStartedMs == null) return;
+    _tileFinalized = true;
+    if (_failed) {
+      MxcImageTileTracker.recordFailed();
+    } else {
+      MxcImageTileTracker.recordLeftViewport();
+    }
+  }
+
   // Последние сообщённые размеры картинки (чтобы не дёргать onImageDimensions
   // на каждом build).
   MediaDimensions? _reportedDimensions;
   Uint8List? _reportedDimensionsBytes;
 
-  void _reportDimensionsIfNeeded(Uint8List data) {
+  void _reportDimensionsIfNeeded(Uint8List data, int generation) {
     final cb = widget.onImageDimensions;
     if (cb == null) return;
     if (identical(_reportedDimensionsBytes, data)) return;
@@ -422,25 +543,43 @@ class _MxcImageState extends State<MxcImage> {
     if (dims == null || dims == _reportedDimensions) return;
     _reportedDimensions = dims;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.onImageDimensions?.call(dims);
+      if (!_isStale(generation)) widget.onImageDimensions?.call(dims);
     });
   }
 
-  // Тихое восстановление аватарки после окончательного сбоя: буква остаётся,
-  // повтор — на ближайшем sync (сеть жива) после паузы.
-  StreamSubscription<SyncUpdate>? _recovery;
+  // Тихое авто-восстановление видимых плиток и аватарок после сбоя сети или
+  // таймаута: срабатывает по подтверждённому сетевому sync (`SyncStatus.finished`
+  // или `SyncUpdate` с непустым `nextBatch`) и по пробуждению Mac.
+  StreamSubscription<SyncStatusUpdate>? _recoveryStatusSub;
+  StreamSubscription<SyncUpdate>? _recoverySyncSub;
+  VoidCallback? _wakeListener;
   int _recoveries = 0;
 
   void _stopRecovery() {
-    _recovery?.cancel();
-    _recovery = null;
+    _recoveryStatusSub?.cancel();
+    _recoveryStatusSub = null;
+    _recoverySyncSub?.cancel();
+    _recoverySyncSub = null;
+    final wake = _wakeListener;
+    if (wake != null) {
+      ScreenLockState.wakeCounter.removeListener(wake);
+      _wakeListener = null;
+    }
   }
 
-  void _scheduleRecovery(Object error) {
-    if (!widget.isAvatar || widget.uri == null) return;
-    // Нет файла или нет доступа — повтор вернёт то же самое.
-    final status = mediaFailureHttpStatus(error);
-    if (status == '403' || status == '404') return;
+  void _scheduleRecovery(Object error, int generation) {
+    if (_isStale(generation)) return;
+    if (widget.uri == null && widget.event == null) return;
+    if (MxcImage.isPermanentMediaHttpFailure(error) ||
+        (error is InvalidMxcUriException && error.isPermanent)) {
+      _markTilePermanentFailed(generation);
+      return;
+    }
+    if (!widget.isAvatar && _recoveries >= MxcImage.maxTileRecoveries) {
+      _markTilePermanentFailed(generation);
+      return;
+    }
+
     final Client client;
     try {
       client =
@@ -448,32 +587,63 @@ class _MxcImageState extends State<MxcImage> {
           widget.event?.room.client ??
           Matrix.of(context).client;
     } catch (_) {
+      _markTilePermanentFailed(generation);
       return; // клиента нет — повторять не на чем
     }
-    // Последняя пауза повторяется без конца: сбой медиасервера дольше суммы
-    // пауз не должен оставлять букву до перезапуска приложения.
-    final delays = MxcImage.avatarRecoveryDelays;
+
+    final delays = widget.isAvatar
+        ? MxcImage.avatarRecoveryDelays
+        : MxcImage.tileRecoveryDelays;
     final notBefore =
         Journey.clock() +
         delays[_recoveries < delays.length ? _recoveries : delays.length - 1]
             .inMilliseconds;
     _stopRecovery();
-    _recovery = client.onSync.stream.listen((_) async {
-      if (!mounted || Journey.clock() < notBefore) return;
+
+    var triggered = false;
+    Future<void> trigger({bool ignoreBackoff = false}) async {
+      if (triggered || _isStale(generation)) return;
+      if (!ignoreBackoff && Journey.clock() < notBefore) return;
+      triggered = true;
       _stopRecovery();
       _recoveries++;
       try {
-        await _load();
-        if (!mounted) return;
-        if (_imageData != null) setState(() => _failed = false);
+        await _load(generation);
+        if (_isStale(generation)) return;
+        if (_imageData != null) {
+          setState(() => _failed = false);
+        }
       } catch (e) {
-        if (mounted) _scheduleRecovery(e);
+        if (!_isStale(generation)) _scheduleRecovery(e, generation);
+      }
+    }
+
+    _recoveryStatusSub = client.onSyncStatus.stream.listen((update) {
+      if (update.status == SyncStatus.finished) {
+        unawaited(trigger());
       }
     });
+    // Для аватарок сохраняем совместимость с RL-stories-bar-load-resilience
+    // (фильтруя пустой nextBatch от fake sync); для обычных плиток используем
+    // единый подтверждённый сигнал `SyncStatus.finished` (LABA-3377 P1-13).
+    if (widget.isAvatar) {
+      _recoverySyncSub = client.onSync.stream.listen((update) {
+        if (update.nextBatch.isNotEmpty) {
+          unawaited(trigger());
+        }
+      });
+    }
+    if (PlatformInfos.isMacOS) {
+      void onWake() => unawaited(trigger(ignoreBackoff: true));
+      _wakeListener = onWake;
+      ScreenLockState.wakeCounter.addListener(onWake);
+    }
   }
 
   @override
   void dispose() {
+    _finalizeLeavingTile();
+    _loadGeneration++;
     _stopRecovery();
     super.dispose();
   }
@@ -555,17 +725,29 @@ class _MxcImageState extends State<MxcImage> {
         ?.host;
   }
 
-  Future<void> _load() async {
-    if (!mounted) return;
+  Future<void> _load(int generation) async {
+    if (_isStale(generation)) return;
     final client =
         widget.client ?? widget.event?.room.client ?? Matrix.of(context).client;
     final uri = widget.uri;
     final event = widget.event;
     final cacheKey = widget.cacheKey;
-    // Виджет переиспользовали под другого человека, пока шла загрузка: старые
-    // байты не должны лечь под новый ключ (чужая аватарка).
+    final isThumbnail = widget.isThumbnail;
+    final eventMxc = event?.attachmentOrThumbnailMxcUrl(
+      getThumbnail: isThumbnail,
+    );
+    // Виджет переиспользовали под другое вложение/человека, пока шла загрузка:
+    // старые байты не должны лечь под новый ключ или заменить другое фото.
     bool stale() =>
-        !mounted || uri != widget.uri || cacheKey != widget.cacheKey;
+        _isStale(generation) ||
+        uri != widget.uri ||
+        cacheKey != widget.cacheKey ||
+        event?.eventId != widget.event?.eventId ||
+        isThumbnail != widget.isThumbnail ||
+        eventMxc !=
+            widget.event?.attachmentOrThumbnailMxcUrl(
+              getThumbnail: widget.isThumbnail,
+            );
 
     if (uri != null && uri.host.isNotEmpty) {
       final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -580,7 +762,7 @@ class _MxcImageState extends State<MxcImage> {
             width: realWidth,
             height: realHeight,
             thumbnailMethod: widget.thumbnailMethod,
-            isThumbnail: widget.isThumbnail,
+            isThumbnail: isThumbnail,
             animated: widget.animated,
           )
           .timeout(_networkTimeout);
@@ -607,11 +789,11 @@ class _MxcImageState extends State<MxcImage> {
     if (event != null &&
         MxcImage.isSendingVideoThumbnail(
           isSending: event.status.isSending,
-          isThumbnail: widget.isThumbnail,
+          isThumbnail: isThumbnail,
           msgtype: event.messageType,
         )) {
       final thumbnail = event.room.pendingSendThumbnails[event.eventId];
-      if (thumbnail == null || !mounted) return;
+      if (thumbnail == null || stale()) return;
       setState(() {
         _imageData = thumbnail.bytes;
       });
@@ -620,11 +802,38 @@ class _MxcImageState extends State<MxcImage> {
 
     if (event != null) {
       final wasInLocalStore = await event.isAttachmentInLocalStore(
-        getThumbnail: widget.isThumbnail,
+        getThumbnail: isThumbnail,
       );
-      var data = await event
-          .downloadAndDecryptAttachment(getThumbnail: widget.isThumbnail)
-          .timeout(_networkTimeout);
+      if (stale()) return;
+      MatrixFile data;
+      try {
+        data = await event
+            .downloadAndDecryptAttachment(getThumbnail: isThumbnail)
+            .timeout(_networkTimeout);
+      } catch (e) {
+        // Контролируемый 1-кратный fallback на оригинал для миниатюры события
+        // (не видео, умеренный размер) ТОЛЬКО когда у события действительно
+        // есть отдельная миниатюра, отличная от оригинала (LABA-3377 P1-12).
+        // Иначе SDK уже запрашивал оригинал, и повтор на 404 был бы дублем.
+        final status = mediaFailureHttpStatus(e);
+        final thumbMxc = event.attachmentOrThumbnailMxcUrl(getThumbnail: true);
+        final fullMxc = event.attachmentMxcUrl;
+        final hasDistinctThumbnail =
+            thumbMxc != null && fullMxc != null && thumbMxc != fullMxc;
+        final canFallbackOriginal =
+            isThumbnail &&
+            !_fallbackToOriginalTried &&
+            hasDistinctThumbnail &&
+            event.messageType != MessageTypes.Video &&
+            (status == '400' || status == '404') &&
+            event.isAttachmentSmallEnough;
+        if (!canFallbackOriginal || stale()) rethrow;
+        _fallbackToOriginalTried = true;
+        data = await event
+            .downloadAndDecryptAttachment(getThumbnail: false)
+            .timeout(_networkTimeout);
+      }
+      if (stale()) return;
       // Self-heal отравленного файл-кэша. Во время переезда медиа (переключение
       // на MMR, 2026-07-26) сервер мог кратко отдать не-картинку с кодом 200, и
       // SDK записал её в дисковый файл-кэш БЕЗ валидации. storeFile НЕ
@@ -634,23 +843,25 @@ class _MxcImageState extends State<MxcImage> {
       // downloadMxcCached уже самолечится; здесь чиним второй путь (превью/файлы
       // из события). Если из кэша пришли байты, которые мы ЖДЁМ картинкой, но
       // они ей не являются (и это не видео) — сбрасываем запись и качаем свежее
-      // (аутентиф. v1) ОДИН раз за сессию на этот mxc.
+      // (аутентиф. v1) в пределах TTL на этот mxc.
       if (MxcImage.isPoisonedImageCache(
         wasInLocalStore: wasInLocalStore,
-        isThumbnail: widget.isThumbnail,
-        msgtype: widget.event?.content['msgtype']?.toString() ?? '',
+        isThumbnail: isThumbnail,
+        msgtype: event.content['msgtype']?.toString() ?? '',
         mimeType: data.mimeType,
         bytes: data.bytes,
       )) {
         final mxc = event.attachmentOrThumbnailMxcUrl(
-          getThumbnail: widget.isThumbnail,
+          getThumbnail: isThumbnail,
         );
         final key = mxc?.toString();
         if (mxc != null && key != null && _cachePoisonRetried.add(key)) {
           if (await client.database.deleteFile(mxc)) {
+            if (stale()) return;
             data = await event
-                .downloadAndDecryptAttachment(getThumbnail: widget.isThumbnail)
+                .downloadAndDecryptAttachment(getThumbnail: isThumbnail)
                 .timeout(_networkTimeout);
+            if (stale()) return;
           }
         }
       }
@@ -662,9 +873,9 @@ class _MxcImageState extends State<MxcImage> {
       // дополнительно нюхаем магические байты. Видео сюда не попадает — его
       // magic не матчит image, и гард по-прежнему не даёт грузить видео целиком.
       if (data.detectFileType is MatrixImageFile ||
-          widget.isThumbnail ||
+          isThumbnail ||
           MxcImage.looksLikeImageMagic(data.bytes)) {
-        if (!mounted) return;
+        if (stale()) return;
         // HEIC/HEIF от federation (Element/iMessage без серверного
         // transcode) — Skia на Android/Web/Linux/Windows не отрисует;
         // на iOS/macOS отрисует, но единый путь проще.
@@ -672,7 +883,7 @@ class _MxcImageState extends State<MxcImage> {
           data.bytes,
           mimeType: data.mimeType,
         );
-        if (!mounted) return;
+        if (stale()) return;
         setState(() {
           _imageData = transcoded;
         });
@@ -687,15 +898,15 @@ class _MxcImageState extends State<MxcImage> {
       // картинка отрисуется, реально битая уйдёт в errorBuilder (broken_image),
       // а не в бесконечный спиннер.
       final isVideo =
-          widget.event?.content['msgtype'] == 'm.video' ||
+          event.content['msgtype'] == 'm.video' ||
           (data.mimeType.startsWith('video/'));
       if (!isVideo) {
-        if (!mounted) return;
+        if (stale()) return;
         final transcoded = await _maybeTranscodeHeic(
           data.bytes,
           mimeType: data.mimeType,
         );
-        if (!mounted) return;
+        if (stale()) return;
         setState(() {
           _imageData = transcoded;
         });
@@ -766,20 +977,21 @@ class _MxcImageState extends State<MxcImage> {
     }
   }
 
-  void _tryLoad([int attempt = 0]) async {
-    if (_imageData != null) {
+  void _tryLoad([int attempt = 0, int? generation]) async {
+    final gen = generation ?? _loadGeneration;
+    if (_isStale(gen) || _imageData != null) {
       return;
     }
     _loadStartedMs ??= Journey.clock();
     try {
-      await _load();
-    } catch (e, s) {
-      if (!mounted) return;
+      await _load(gen);
+    } catch (e) {
+      if (_isStale(gen)) return;
       if (holdRetryForSuspension(e, _witness, _suspensionPasses)) {
         _suspensionPasses++;
         await _witness!.untilForeground();
-        if (!mounted) return;
-        _tryLoad(attempt);
+        if (_isStale(gen)) return;
+        _tryLoad(attempt, gen);
         return;
       }
       if (e is InvalidMxcUriException && e.isPermanent) {
@@ -788,29 +1000,47 @@ class _MxcImageState extends State<MxcImage> {
         );
         setState(() => _failed = true);
         widget.onFailed?.call();
+        _markTilePermanentFailed(gen);
         return;
       }
-      final permanentAvatarNotFound =
-          widget.isAvatar &&
-          e is MediaDownloadException &&
-          (e.statusCode == 404 || e.statusCode == 410);
-      final maxRetries = permanentAvatarNotFound ? 1 : _maxRetries;
-      if (attempt >= maxRetries) {
+      if (MxcImage.isPermanentMediaHttpFailure(e)) {
+        // Аватарки (RL-avatar-thumbnail-resolution) делают ровно 1 быстрый
+        // повтор через 2с на 404/410 перед пересверкой профиля; обычные плитки
+        // (LABA-3377) останавливаются сразу на 1-й попытке без повторов по sync.
+        final status = mediaFailureHttpStatus(e);
+        final allowSingleAvatarRetry =
+            widget.isAvatar &&
+            attempt == 0 &&
+            (status == '404' || status == '410');
+        if (!allowSingleAvatarRetry) {
+          final host = _attachmentHost();
+          Logs().w(
+            'MxcImage: permanent HTTP $status '
+            'host=${host == null ? 'none' : Monitoring.shortHost(host)}, skipping retries',
+          );
+          setState(() => _failed = true);
+          widget.onFailed?.call();
+          _journeyAvatarStuck(e);
+          _markTilePermanentFailed(gen);
+          return;
+        }
+      }
+      if (attempt >= _maxRetries) {
+        final host = _attachmentHost();
         Logs().w(
-          'MxcImage: giving up after ${attempt + 1} attempts for '
-          '${widget.uri ?? widget.cacheKey ?? widget.event?.eventId}',
-          e,
-          s,
+          'MxcImage: giving up after ${attempt + 1} attempts '
+          'host=${host == null ? 'none' : Monitoring.shortHost(host)} '
+          'kind=${mediaFailureKind(e)}',
         );
         // Авто-ретраи (5×/~60с) укладываются внутрь короткого обрыва сети;
-        // если обрыв длиннее — после возврата связи виджет уже не перезагрузит
-        // медиа сам, пока смонтирован. Показываем tap-to-retry вместо
-        // неотличимого от «грузится» спиннера/блюра.
+        // если обрыв длиннее — показываем tap-to-retry и ставим тихое
+        // авто-восстановление по возврату сети/пробуждению Mac.
+        _hadTransientFailure = true;
         setState(() => _failed = true);
         widget.onFailed?.call();
         _recordGiveUp(mediaStuckReasonFor(e), _attachmentHost(), e);
         _journeyAvatarStuck(e);
-        _scheduleRecovery(e);
+        _scheduleRecovery(e, gen);
         return;
       }
       // Exp backoff: 2s, 4s, 8s, 16s, 30s (capped)
@@ -819,71 +1049,99 @@ class _MxcImageState extends State<MxcImage> {
         milliseconds: delayMs.clamp(0, _maxBackoff.inMilliseconds),
       );
       await Future.delayed(delay);
-      if (!mounted) return;
-      _tryLoad(attempt + 1);
+      if (_isStale(gen)) return;
+      _tryLoad(attempt + 1, gen);
     }
   }
 
   void _retry() {
     if (_imageData != null) return;
+    _stopRecovery();
+    _loadGeneration++;
+    _suspensionPasses = 0;
+    _loadStartedMs = null;
+    _resetTileMetricsForGeneration();
     setState(() => _failed = false);
-    _tryLoad();
+    _tryLoad(0, _loadGeneration);
+  }
+
+  void _clearUndecodableAndFail(int generation, String? cacheKey) {
+    if (_isStale(generation)) return;
+    _imageDataNoCache = null;
+    _dropOwnData();
+    if (cacheKey != null) _imageDataCache.remove(cacheKey);
+    if (!_failed) {
+      setState(() => _failed = true);
+      widget.onFailed?.call();
+      _markTilePermanentFailed(generation);
+    } else {
+      setState(() {});
+    }
   }
 
   // Провал декода в Image.memory (errorBuilder) для байт, осевших в локальном
   // файл-кэше SDK: битый/усечённый blob с валидной сигнатурой проскакивает
-  // `isPoisonedImageCache` (тот сверяет только magic). Один раз за сессию на
-  // mxc сбрасываем файл и перекачиваем свежее. Бюджет общий с self-heal в
-  // `_load` (`_cachePoisonRetried`) — если сервер отдаёт те же битые байты,
-  // второго круга нет и виджет остаётся на placeholder/broken_image.
-  void _maybeHealOnDecodeFailure() {
+  // `isPoisonedImageCache` (тот сверяет только magic). Один раз за окно TTL на
+  // mxc сбрасываем файл и перекачиваем свежее. Если self-heal невозможен или
+  // не помог — сбрасываем битые байты и переводим плитку в `_failed = true`,
+  // чтобы разблокировать ручной `_retry()`.
+  void _maybeHealOnDecodeFailure(int generation) {
     final event = widget.event;
     if (event == null) {
-      _evictUndecodableUriImage();
+      _evictUndecodableUriImage(generation);
       return;
     }
+    final cacheKey = widget.cacheKey;
     final mxc = event.attachmentOrThumbnailMxcUrl(
       getThumbnail: widget.isThumbnail,
     );
     final key = mxc?.toString();
-    if (mxc == null || key == null) return;
-    if (!_cachePoisonRetried.add(key)) return;
+    if (mxc == null || key == null || !_cachePoisonRetried.add(key)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _clearUndecodableAndFail(generation, cacheKey);
+      });
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
+      if (_isStale(generation)) return;
       final client = widget.client ?? event.room.client;
       try {
-        if (!await client.database.deleteFile(mxc)) return;
-        if (!mounted) return;
+        if (!await client.database.deleteFile(mxc)) {
+          _clearUndecodableAndFail(generation, cacheKey);
+          return;
+        }
+        if (_isStale(generation)) return;
         _imageDataNoCache = null;
         _dropOwnData();
-        final cacheKey = widget.cacheKey;
         if (cacheKey != null) _imageDataCache.remove(cacheKey);
         setState(() {});
-        _tryLoad();
+        _tryLoad(0, generation);
       } catch (e, s) {
         Logs().w('MxcImage: heal-on-decode-failure failed', e, s);
+        _clearUndecodableAndFail(generation, cacheKey);
       }
     });
   }
 
   // uri-путь (аватарки): байты с валидным magic, но не декодируются (усечённые).
-  // Убираем запись из процессного LRU (ключ захвачен ДО отложенного вызова:
-  // innerSize/кольцо сторис меняют cacheKey) — следующий показ перекачает.
-  // Свою копию сбрасываем сразу (иначе битые байты держались бы до dispose), а
-  // этот State переводим в терминальный сбой: перекачка из того же дискового
-  // кэша вернула бы те же байты и зациклила декод. Повторный сброс в postframe:
-  // build между errorBuilder и этим кадром снова запомнил бы битые байты из LRU.
-  void _evictUndecodableUriImage() {
+  // Убираем запись из процессного LRU и очищаем локальные байты, переводя
+  // State в `_failed = true` (разблокируя tap-to-retry).
+  void _evictUndecodableUriImage(int generation) {
     final key = widget.cacheKey;
-    if (key == null || widget.uri == null) return;
-    if (_ownKey == key) _dropOwnData();
+    if (widget.uri == null) return;
+    _imageDataNoCache = null;
+    if (key != null && _ownKey == key) _dropOwnData();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _imageDataCache.remove(key);
-      if (_ownKey == key) _dropOwnData();
-      if (mounted && !_failed && widget.cacheKey == key) {
+      // Проверка поколения ДО модификации общего LRU (LABA-3377 P2).
+      if (_isStale(generation)) return;
+      if (key != null) _imageDataCache.remove(key);
+      if (key != null && _ownKey == key) _dropOwnData();
+      if (!_failed && widget.cacheKey == key) {
+        _imageDataNoCache = null;
         setState(() => _failed = true);
         widget.onFailed?.call();
         _journeyAvatarStuck(null);
+        _markTilePermanentFailed(generation);
       }
     });
   }
@@ -891,7 +1149,8 @@ class _MxcImageState extends State<MxcImage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _tryLoad());
+    final gen = _loadGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _tryLoad(0, gen));
   }
 
   @override
@@ -899,13 +1158,16 @@ class _MxcImageState extends State<MxcImage> {
     super.didUpdateWidget(oldWidget);
     // Identity вложения сменилась (пагинация таймлайна / edit сообщения): без
     // перезапуска _load старая картинка/спиннер залипают БЕЗ сетевой проблемы
-    // (класс γ), а watchdog ложно счёл бы это «media-stuck». Сбрасываем
-    // состояние и перезагружаем. Общий по cacheKey кэш НЕ трогаем — им владеют
-    // и другие виджеты; при смене cacheKey геттер _imageData сам вернёт запись
-    // нового ключа (или null → загрузка).
+    // (класс γ), а watchdog ложно счёл бы это «media-stuck». Финализируем
+    // наблюдение прежней плитки, инкрементируем поколение и перезагружаем.
     if (MxcImage.attachmentIdentityChanged(oldWidget, widget)) {
+      _finalizeLeavingTile();
       _stopRecovery();
+      _loadGeneration++;
       _recoveries = 0;
+      _suspensionPasses = 0;
+      _loadStartedMs = null;
+      _resetTileMetricsForGeneration();
       setState(() {
         _imageDataNoCache = null;
         _dropOwnData();
@@ -913,8 +1175,9 @@ class _MxcImageState extends State<MxcImage> {
         _reportedDimensions = null;
         _reportedDimensionsBytes = null;
       });
+      final gen = _loadGeneration;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _tryLoad();
+        if (!_isStale(gen)) _tryLoad(0, gen);
       });
     }
   }
@@ -956,7 +1219,8 @@ class _MxcImageState extends State<MxcImage> {
   Widget build(BuildContext context) {
     final data = _imageData;
     final hasData = data != null && data.isNotEmpty;
-    if (hasData) _reportDimensionsIfNeeded(data);
+    final gen = _loadGeneration;
+    if (hasData) _reportDimensionsIfNeeded(data, gen);
 
     return AnimatedSwitcher(
       duration: LizaThemes.animationDuration,
@@ -972,14 +1236,20 @@ class _MxcImageState extends State<MxcImage> {
                 filterQuality: widget.isThumbnail
                     ? FilterQuality.low
                     : FilterQuality.medium,
+                frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                  if (wasSynchronouslyLoaded || frame != null) {
+                    _markFrameRendered(gen);
+                  }
+                  return child;
+                },
                 errorBuilder: (context, e, s) {
                   Logs().d('Unable to render mxc image', e, s);
                   // Байты непустые, но не декодируются (усечённый/битый JPEG:
                   // напр. постер видео из батч-отправки или частичная заливка).
-                  // Если они из локального файл-кэша — ОДИН раз за сессию
-                  // сбрасываем кэш и перекачиваем свежие (расширение self-heal
-                  // с «не тот magic» на «не декодируется»).
-                  _maybeHealOnDecodeFailure();
+                  // Если они из локального файл-кэша — сбрасываем кэш и
+                  // перекачиваем свежие; иначе сбрасываем байты и переводим в
+                  // `_failed = true`, разблокируя ручной retry.
+                  _maybeHealOnDecodeFailure(gen);
                   // Превью (лента/галерея) не должно показывать мёртвую «битую
                   // картинку»: откатываемся на placeholder (BlurHash постера).
                   // Терминальную иконку оставляем только для полноэкранного.

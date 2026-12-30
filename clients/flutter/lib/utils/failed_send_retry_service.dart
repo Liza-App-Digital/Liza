@@ -11,23 +11,13 @@ import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/upload_stall_guard.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
-/// Досылает упавшие голосовые/медиа-сообщения, когда связь с сервером
-/// возвращается.
+/// Досылает упавшие текстовые, голосовые и медиа-сообщения, когда связь с
+/// сервером возвращается, после ухода в фон или после перезапуска (LABA-3373).
 ///
-/// Проблема (кейс Алексея, 28-авг): на флапающей сети без VPN домен Synapse то
-/// резолвится, то рвётся (`Failed host lookup errno=7`, `Connection attempt
-/// cancelled`). Голосовое/медиа падает в `EventStatus.error`, и сегодня
-/// пользователь вынужден вручную тыкать «отправить повторно» на каждом. Сервис
-/// делает досыл автоматически при восстановлении sync.
-///
-/// Живёт на уровне `MatrixState` (НЕ `ChatController`): целевой сценарий —
-/// «отправил голосовое → упало → УШЁЛ из чата → связь вернулась». Подписка,
-/// привязанная к экрану чата, умерла бы вместе с ним. Событие в `error` и его
-/// байты (`room.pendingSendFiles`) живут на `Room` независимо от
-/// открытости чата.
-///
-/// Логика инъектируема (поток статуса, поставщик комнат, флаг foreground,
-/// debounce) — тестируется без платформы, как `NetworkRecoveryTrigger`.
+/// Живёт на уровне `MatrixState` (НЕ `ChatController`): переживает уход из
+/// чата, фон и перезапуск приложения. Каждое событие повторяется с тем же
+/// `txid` (идемпотентность `PUT /send/{type}/{txnId}` в пределах 24 ч и
+/// текущего `deviceId`), без воскрешения явно отменённых операций.
 class FailedSendRetryService {
   FailedSendRetryService({
     required Stream<SyncStatusUpdate> syncStatus,
@@ -35,6 +25,7 @@ class FailedSendRetryService {
     Future<void> Function(Event)? resend,
     bool Function()? isForeground,
     Duration debounce = const Duration(seconds: 3),
+    Duration continuationDelay = const Duration(seconds: 10),
     Stream<StallAbort>? stallAborts,
   }) : _syncStatus = syncStatus,
        _stallAborts = stallAborts ?? UploadStallGuard.onStallAbort,
@@ -42,34 +33,75 @@ class FailedSendRetryService {
        _resend =
            resend ?? ((event) => FailedMediaResender.resendAndWait(event)),
        _isForeground = isForeground,
-       _debounce = debounce;
+       _debounce = debounce,
+       _continuationDelay = continuationDelay;
 
-  /// Production-обёртка: собрать упавшее медиа со всех комнат по ключам
-  /// `pendingSendFiles` (= txid'ы медиа с ЖИВЫМИ байтами) и по журналу
-  /// [PendingMediaLedger] (байты в кэше SDK после перезапуска — 17.12 голосовое
-  /// пропало, потому что после перезапуска сюда не попадало). Переживает
-  /// закрытие чата — данные на `Room`.
+  /// Production-обёртка: собрать упавшие медиа- и голосовые события по
+  /// `pendingSendFiles` и [PendingMediaLedger], а также упавшие/зависшие
+  /// текстовые сообщения из `database.getEventList(..., onlySending: true)`
+  /// строго для привязанного клиента (LABA-3373 P1-9).
   static Future<List<Event>> collectFailedMediaEvents(
-    List<Room> Function() rooms,
-  ) async {
+    List<Room> Function() rooms, {
+    String? clientName,
+    bool includeTextEvents = true,
+  }) async {
     await PendingMediaLedger.instance.load();
     final events = <Event>[];
+    final seen = <String>{};
     for (final room in rooms()) {
+      final effectiveClientName = clientName ?? room.client.clientName;
       final txids = {
         ...room.pendingSendFiles.keys,
-        ...PendingMediaLedger.instance.txidsForRoom(room.id),
+        ...PendingMediaLedger.instance.txidsForRoom(
+          room.id,
+          clientName: effectiveClientName,
+        ),
       };
       for (final txid in txids) {
+        if (PendingMediaLedger.instance.isCanceled(txid) || !seen.add(txid)) {
+          continue;
+        }
         // getEventById при отсутствии события в БД уходит в СЕТЬ
-        // (client.getOneRoomEvent) — а мы зовём его сразу на возврате связи,
-        // когда сеть ещё нестабильна. Необработанное исключение прервало бы
-        // сбор для ВСЕХ событий; глушим по одному (D-4).
+        // (client.getOneRoomEvent) — глушим по одному (D-4).
         try {
           final event = await room.getEventById(txid);
           if (event != null) events.add(event);
         } catch (_) {
           continue;
         }
+      }
+      if (includeTextEvents) {
+        try {
+          final sending = await room.client.database.getEventList(
+            room,
+            onlySending: true,
+          );
+          for (final event in sending) {
+            final txid = event.transactionId ?? event.eventId;
+            if (PendingMediaLedger.instance.isCanceled(event.eventId) ||
+                PendingMediaLedger.instance.isCanceled(txid)) {
+              continue;
+            }
+            if (!seen.add(event.eventId)) continue;
+            if (event.type != EventTypes.Message) continue;
+            if (event.status.isError) {
+              // Фиксируем текстовую отправку в журнале для соблюдения
+              // неизменяемого окна 24 ч и привязки к deviceId (LABA-3373 P1-3).
+              if (PendingMediaLedger.instance.startedMsFor(event.eventId) ==
+                  null) {
+                PendingMediaLedger.instance.track(
+                  room.id,
+                  event.eventId,
+                  clientName: effectiveClientName,
+                  deviceId: room.client.deviceID,
+                  kind: 'text',
+                  now: event.originServerTs,
+                );
+              }
+              events.add(event);
+            }
+          }
+        } catch (_) {}
       }
     }
     return events;
@@ -81,11 +113,14 @@ class FailedSendRetryService {
   final Future<void> Function(Event) _resend;
   final bool Function()? _isForeground;
   final Duration _debounce;
+  final Duration _continuationDelay;
 
   StreamSubscription<SyncStatusUpdate>? _sub;
   StreamSubscription<StallAbort>? _stallSub;
   Timer? _debounceTimer;
+  Timer? _continuationTimer;
   final Map<String, Timer> _stallTimers = {};
+  bool _disposed = false;
 
   /// Через сколько после обрыва сторожем пробовать досыл: SDK должен успеть
   /// перевести событие в error и отпустить удержание txid.
@@ -94,51 +129,87 @@ class FailedSendRetryService {
   /// Сколько раз ждать [stallRetryDelay], пока первая попытка не отпустит txid.
   static const stallRetryChecks = 10;
 
-  /// Была ли СЕТЕВАЯ ошибка sync с прошлого успешного цикла. Взводится ТОЛЬКО
-  /// на сетевой ошибке ([isSyncNetworkError]; не на 4xx-sync вроде `M_UNKNOWN_TOKEN`, где
-  /// возврат «связи» ретрай не оправдывает). Триггер досыла = переход
-  /// error→finished, а НЕ голый `finished` (он летит каждые ~30с в норме —
-  /// иначе шторм в штатном sync-цикле).
+  /// Была ли СЕТЕВАЯ ошибка sync с прошлого успешного цикла.
   bool _hadConnectionError = false;
 
+  /// Был ли хотя бы один успешный сетевой sync в этом запуске.
+  bool _syncHealthy = false;
+
+  /// Успешный sync пришёл раньше завершения `PendingMediaLedger.load()`.
+  bool _sawSyncFinishedBeforeLoad = false;
+
   /// Кап авто-досыла — в [PendingMediaLedger]: не больше
-  /// [PendingMediaLedger.maxAutoAttempts] на событие за всё время (перезапуск
-  /// его не обнуляет) и не старше [PendingMediaLedger.autoWindow]. Дальше —
-  /// только ручной тап. Ограничивает и дубли при флапе («PUT дошёл, ответ
-  /// потерян»), и orphaned MXC-объекты (каждый досыл = новый upload).
+  /// [PendingMediaLedger.maxAutoAttempts] на событие за всё время, не отменено,
+  /// в пределах 24 ч и текущего `deviceId`.
   static bool autoBudgetLeft(Event event) => PendingMediaLedger.instance
-      .autoBudgetLeft(event.eventId, event.originServerTs);
+      .autoBudgetLeft(
+        event.eventId,
+        event.originServerTs,
+        deviceId: event.room.client.deviceID,
+      );
 
   /// Не больше стольких событий за один проход: после долгого простоя очередь
-  /// упавших не должна разом заливать всё.
+  /// упавших не должна разом заливать всё. Остаток добирается продолжением.
   static const maxPerPass = 5;
 
   /// Первый успешный sync после старта досылает то, что журнал пережил с
-  /// прошлого запуска (сеть могла вернуться ещё до перезапуска — перехода
-  /// error→finished тогда не будет).
+  /// прошлого запуска.
   bool _restartPassPending = true;
 
-  /// txid'ы с in-flight авто-`sendAgain` (add перед вызовом, remove в
-  /// `whenComplete`) — против повторного входа на дребезге сети.
+  /// txid'ы с in-flight авто-`sendAgain` — против повторного входа.
   final Set<String> _retrying = {};
 
   void start() {
     _sub = _syncStatus.listen(_onStatus);
     _stallSub = _stallAborts.listen(_onStallAbort);
+    // Устраняем гонку `_restartPassPending` vs `PendingMediaLedger.load()`
+    // (LABA-3373): если sync успел завершиться до окончания чтения prefs,
+    // запускаем проход сразу после завершения `load()`.
+    if (!PendingMediaLedger.instance.loaded) {
+      unawaited(
+        PendingMediaLedger.instance.load().then((_) {
+          if (_disposed) return;
+          if (_sawSyncFinishedBeforeLoad &&
+              _restartPassPending &&
+              PendingMediaLedger.instance.hadEntriesAtLoad) {
+            _sawSyncFinishedBeforeLoad = false;
+            _restartPassPending = false;
+            _schedulePass(_debounce);
+          }
+        }),
+      );
+    }
   }
 
-  /// Заливку оборвал сторож простоя: если SDK не успел повторить сам (срок
-  /// `sendFileEvent` вышел), событие станет error — досылаем его один раз,
-  /// не дожидаясь возврата sync (sync мог и не падать: висел только сокет
-  /// заливки). Тап «начать заново» в обход лимита одного авто-досыла — это
-  /// явное действие человека.
+  /// Приложение вернулось на передний план (в т.ч. после фонового старта):
+  /// если sync уже здоров — планируем немедленный скан неотправленных
+  /// текстовых/медиа-сообщений, не дожидаясь нового цикла `error → finished`
+  /// (LABA-3373).
+  void onForegroundResumed() {
+    if (_disposed) return;
+    if (!_syncHealthy) return;
+    _restartPassPending = false;
+    _hadConnectionError = false;
+    _schedulePass(_debounce);
+  }
+
+  void _schedulePass(Duration delay) {
+    if (_disposed) return;
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(delay, _retryNow);
+  }
+
   void _onStallAbort(StallAbort abort) {
+    if (_disposed) return;
     _stallTimers[abort.txid]?.cancel();
     var checks = 0;
     void tick() {
+      if (_disposed) return;
       _stallTimers[abort.txid] = Timer(stallRetryDelay, () async {
+        if (_disposed) return;
         checks++;
         final outcome = await _retryTxid(abort.txid, manual: abort.manual);
+        if (_disposed) return;
         if (outcome == _StallRetry.wait && checks < stallRetryChecks) {
           tick();
         } else {
@@ -151,14 +222,23 @@ class FailedSendRetryService {
   }
 
   Future<_StallRetry> _retryTxid(String txid, {required bool manual}) async {
+    if (_disposed) return _StallRetry.done;
     final isForeground = _isForeground;
     if (isForeground != null && !isForeground()) return _StallRetry.done;
-    if (_retrying.contains(txid)) return _StallRetry.done;
+    if (_retrying.contains(txid) ||
+        PendingMediaLedger.instance.isCanceled(txid)) {
+      return _StallRetry.done;
+    }
     Event? event;
     for (final e in await _failedMediaEvents()) {
       if (e.eventId == txid) event = e;
     }
-    // SDK сам повторил заливку (срок не вышел) — первая попытка жива, ждём.
+    if (_disposed) return _StallRetry.done;
+    // Повторная проверка после await (LABA-3373 P1-8).
+    if (_retrying.contains(txid) ||
+        PendingMediaLedger.instance.isCanceled(txid)) {
+      return _StallRetry.done;
+    }
     if (event == null ||
         event.status.isSending ||
         event.room.isSendingTxidHeld(event.transactionId ?? txid)) {
@@ -173,49 +253,74 @@ class FailedSendRetryService {
   }
 
   void _onStatus(SyncStatusUpdate update) {
+    if (_disposed) return;
     if (update.status == SyncStatus.error && isSyncNetworkError(update)) {
       _hadConnectionError = true;
+      _syncHealthy = false;
       return;
     }
     if (update.status != SyncStatus.finished) return;
+    _syncHealthy = true;
+    if (_restartPassPending && !PendingMediaLedger.instance.loaded) {
+      // Не сбрасываем `_restartPassPending`, пока журнал не загрузился!
+      _sawSyncFinishedBeforeLoad = true;
+      if (!_hadConnectionError) return;
+    }
+    // Первый успешный сетевой sync после старта запускает ровно один проход,
+    // если в журнале (медиа или текст) остались незавершённые отправки с
+    // прошлого запуска (LABA-3373 P1-2 + RL-media-autoresend-on-reconnect/2).
     final restartPass =
-        _restartPassPending && PendingMediaLedger.instance.hadEntriesAtLoad;
-    _restartPassPending = false;
+        _restartPassPending &&
+        PendingMediaLedger.instance.loaded &&
+        PendingMediaLedger.instance.hadEntriesAtLoad;
+    if (PendingMediaLedger.instance.loaded) {
+      _restartPassPending = false;
+    }
     if (!_hadConnectionError && !restartPass) return;
     _hadConnectionError = false;
-    _debounceTimer?.cancel();
-    _debounceTimer = Timer(_debounce, _retryNow);
+    _schedulePass(_debounce);
   }
 
   Future<void> _retryNow() async {
+    if (_disposed) return;
     final isForeground = _isForeground;
-    // Не досылаем в фоне/на нестабильном cold-sync после возврата из
-    // background — только при resumed (mobile) / resumed|inactive (desktop),
-    // как lifecycle-гейт `_sendReadMarkerNow`.
     if (isForeground != null && !isForeground()) {
-      // Проход «должен» (после обрыва или перезапуска), но в фоне не идём —
-      // оставляем долг на следующий завершённый sync, иначе пуш/cold start в
-      // фоне теряет досыл насовсем.
       _hadConnectionError = true;
       return;
     }
+    final candidates = await _failedMediaEvents();
+    if (_disposed) return;
     var started = 0;
-    for (final event in await _failedMediaEvents()) {
-      if (started >= maxPerPass) break;
+    var remainingEligible = false;
+    for (final event in candidates) {
+      if (_disposed) return;
       final txid = event.eventId;
       if (_retrying.contains(txid)) continue;
-      // Синхронная проверка НЕПОСРЕДСТВЕННО перед sendAgain (не по кэшу).
+      if (PendingMediaLedger.instance.isCanceled(txid)) continue;
+      // Синхронная проверка НЕПОСРЕДСТВЕННО перед sendAgain.
       if (!canAutoResend(event)) continue;
       if (!autoBudgetLeft(event)) continue;
+      if (started >= maxPerPass) {
+        remainingEligible = true;
+        break;
+      }
       PendingMediaLedger.instance.countAutoAttempt(txid);
       started++;
       _retrying.add(txid);
       unawaited(_resend(event).whenComplete(() => _retrying.remove(txid)));
     }
+    // Если очередь превысила `maxPerPass`, планируем продолжение для остатка
+    // (LABA-3373 P1-8), не нарушая бюджет одного прохода.
+    if (remainingEligible && !_disposed) {
+      _continuationTimer?.cancel();
+      _continuationTimer = Timer(_continuationDelay, _retryNow);
+    }
   }
 
   void dispose() {
+    _disposed = true;
     _debounceTimer?.cancel();
+    _continuationTimer?.cancel();
     for (final t in _stallTimers.values) {
       t.cancel();
     }
@@ -227,23 +332,15 @@ class FailedSendRetryService {
 
 enum _StallRetry { wait, done }
 
-/// Пригодно ли событие к АВТО-досылу при возврате связи. Синхронно, проверять
-/// НЕПОСРЕДСТВЕННО перед `sendAgain` (не по кэшу — закрывает race-окно
-/// молчаливого удаления голосового, `RL-resend-missing-media-guard`).
-///
-/// - `status.isError` — только упавшее (не sending/sent);
-/// - `!isUnresendableMissingMedia` — байты на месте, иначе `sendAgain` вызвал
-///   бы `cancelSend` и УДАЛИЛ сообщение (LABA-2239, `RL-resend-missing-media-guard`);
-/// - причина НЕ `terminal` — 403/413/диск возврат связи не лечит
-///   (`RL-upload-terminal-error-no-retry`); отсутствие записи kind (сетевой
-///   обрыв ДО ответа сервера — самый частый кейс) трактуем как transient
-///   (ретраим);
-/// - txid НЕ во владении идущей серии отправки альбома — её упавших членов
-///   досылает сама серия (`AlbumSendSeries`), второй параллельный `sendAgain`
-///   дал бы вторую заливку того же файла;
-/// - txid НЕ удерживает живая отправка (`isSendingTxidHeld`).
+/// Пригодно ли событие (текст, голосовое или медиа) к АВТО-досылу при возврате
+/// связи. Синхронно, проверять НЕПОСРЕДСТВЕННО перед `sendAgain`.
 bool canAutoResend(Event event) {
   if (!event.status.isError) return false;
+  final txid = event.transactionId ?? event.eventId;
+  if (PendingMediaLedger.instance.isCanceled(event.eventId) ||
+      PendingMediaLedger.instance.isCanceled(txid)) {
+    return false;
+  }
   if (event.isUnresendableMissingMedia) return false;
   if (UploadProgressTracker.instance.isOwnedBySeries(event.eventId)) {
     return false;
@@ -251,8 +348,8 @@ bool canAutoResend(Event event) {
   // Ручной ↻ по этому событию уже идёт — второй параллельный повтор не нужен.
   if (FailedMediaResender.isInFlight(event.eventId)) return false;
   // Первая попытка ещё жива (ложный error SDK на долгой заливке) — вторая
-  // параллельная оставила бы пузырь-зомби с «!» рядом с доставленным.
-  if (event.room.isSendingTxidHeld(event.transactionId ?? event.eventId)) {
+  // параллельная оставила бы пузырь-зомби с «!».
+  if (event.room.isSendingTxidHeld(txid)) {
     return false;
   }
   final kind = UploadProgressTracker.instance.errorKindFor(event.eventId);

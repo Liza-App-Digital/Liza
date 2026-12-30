@@ -1,5 +1,6 @@
 // ignore_for_file: depend_on_referenced_packages
 // ledger:RL-bot-invite-as-user
+// ledger:RL-chat-invite-target
 import 'dart:async';
 import 'dart:convert';
 
@@ -11,20 +12,22 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/invitation_selection/invitation_selection.dart';
+import 'package:liza/pages/invitation_selection/invite_target_view.dart';
 import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/utils/company_scope.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/utils/user_handle_service.dart';
 import 'package:liza/widgets/search_people_bots_sections.dart';
 
 import '../../utils/search_sections_stubs.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 const _target = '!group:example.invalid';
 const _root = '!company:liza.cyber-agro.ru';
 const _member = '@anna:example.invalid';
-const _outside = '@boris:other.invalid';
+const _outside = '@boris:example.invalid';
 const _cup = '@cup:liza.cyber-agro.ru';
 const _unlisted = '@unlisted:liza.cyber-agro.ru';
 const _retry = ValueKey('invite_company_scope_retry');
@@ -74,6 +77,43 @@ class _Directory extends StubFederatedSearch {
   Completer<String?>? pendingRoot;
   String? failure;
   List<FederatedUserEntry> entries = const [];
+  final addresses = <String>[];
+  final exact = <String, VerifiedInvitee>{};
+  final pendingAddresses = <String, Completer<VerifiedInvitee?>>{};
+  bool canInvite = true;
+  bool canSearchPeople = true;
+
+  @override
+  Future<InviteTarget> inviteTarget(String roomId, {String? userId}) async {
+    final root = await resolveCompanyForRoom(roomId);
+    VerifiedInvitee? recipient;
+    if (userId != null) {
+      addresses.add(userId);
+      if (pendingAddresses.containsKey(userId)) {
+        recipient = await pendingAddresses[userId]!.future;
+      } else if (exact.containsKey(userId)) {
+        recipient = exact[userId];
+      } else if (sameUserDirectory(client.userID, userId) &&
+          (root == roomId) != members.contains(userId) &&
+          !agents.contains(userId)) {
+        recipient = VerifiedInvitee(
+          userId: userId,
+          displayName: null,
+          external: false,
+          personal: root == null,
+          membership: null,
+        );
+      }
+    }
+    return InviteTarget(
+      spaceId: root,
+      companyName: root == null ? null : 'Лаба',
+      canInvite: canInvite,
+      canSearchPeople: canSearchPeople,
+      personalAccount: root == null,
+      invitee: canInvite ? recipient : null,
+    );
+  }
 
   @override
   Future<String?> resolveCompanyForRoom(String roomId) async {
@@ -131,7 +171,10 @@ class _Matrix extends SearchTestMatrixState {
     : federatedUserSearchService = _Directory(client);
 
   @override
-  final _Directory federatedUserSearchService;
+  _Directory federatedUserSearchService;
+  Client? other;
+  @override
+  Client get client => other ?? super.client;
   @override
   final _Handles userHandleService = _Handles();
 }
@@ -148,7 +191,7 @@ void main() {
   late int globalLookups;
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient();
     room = _Group(client, _target);
     client.rooms
       ..clear()
@@ -267,6 +310,280 @@ void main() {
 
   L10n l10n(WidgetTester tester) =>
       L10n.of(tester.element(find.byType(InvitationSelection)));
+
+  const personal = '@maxim:personal.example';
+  const external = '@maxim:partner.example';
+  VerifiedInvitee contact(
+    String id, {
+    Membership? status,
+    bool guest = true,
+    String? company = 'Партнёр',
+  }) => VerifiedInvitee(
+    userId: id,
+    displayName: 'Максим',
+    external: guest,
+    personal: id == personal || !guest,
+    accountCompanyName: id == personal || !guest ? null : company,
+    membership: status,
+  );
+
+  testWidgets(
+    'А1–А3 скрытый адрес из старого DM отсутствует в подсказках и поиске [AC:RL-chat-invite-target/1]',
+    (tester) async {
+      directory.root = null;
+      addContacts([external, _member]);
+      directory.entries = const [
+        FederatedUserEntry(userId: external, displayName: 'Максим'),
+      ];
+      matrix.userHandleService.matches = const [
+        UserHandleMatch(handle: 'maxim', mxid: external),
+      ];
+      await open(tester);
+      expect(row(external), findsNothing);
+      expect(row(_member), findsOneWidget);
+      for (final query in [
+        'Максим',
+        '@maxim',
+        '+70000000000',
+        '  $external  ',
+      ]) {
+        await search(tester, query);
+        expect(row(external), findsNothing, reason: query);
+        expect(
+          find.byWidgetPredicate((w) => w is Text && w.data == 'Максим'),
+          findsNothing,
+          reason: query,
+        );
+      }
+      expect(directory.addresses, [external]);
+      expect(client.getRoomById('!dm0:example.invalid'), isNotNull);
+      await state(tester).inviteAction(external);
+      expect(room.invited, isEmpty);
+      expect(
+        FakeMatrixApi.calledEndpoints.keys.where(
+          (path) => path.contains('/profile/') && path.contains('maxim'),
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets(
+    'Б1–Б2 точный текущий ответ и независимость от каталога [AC:RL-chat-invite-target/2]',
+    (tester) async {
+      directory.pendingAddresses[external] = Completer<VerifiedInvitee?>();
+      directory.exact[personal] = contact(personal);
+      await open(tester);
+      expect(find.text('Лаба'), findsOneWidget);
+      await search(tester, '  $external  ');
+      expect(state(tester).loading, isTrue);
+      await search(tester, personal);
+      directory.pendingAddresses[external]!.complete(contact(external));
+      await tester.pump();
+      expect(row(external), findsNothing);
+      expect(row(personal), findsOneWidget);
+      expect(
+        find.text('Внешний пользователь · Личный аккаунт'),
+        findsOneWidget,
+      );
+      for (final query in [
+        '@maxim:',
+        '@m ax:wrong',
+        '@maxim:missing.example',
+      ]) {
+        await search(tester, query);
+        expect(find.byType(VerifiedInviteeCard), findsNothing, reason: query);
+        expect(
+          find.byKey(const ValueKey('invite_search_empty')),
+          findsOneWidget,
+        );
+      }
+      expect(directory.addresses, [
+        external,
+        personal,
+        '@maxim:missing.example',
+      ]);
+      expect(directory.searches, isEmpty);
+      expect(matrix.userHandleService.searches, isEmpty);
+      expect(globalLookups, 0);
+    },
+  );
+
+  testWidgets(
+    'Компания сотрудника отделена от чата и повторно сверяется [AC:RL-chat-invite-target/14]',
+    (tester) async {
+      directory.exact[external] = contact(external, company: null);
+      await open(tester);
+      await search(tester, external);
+      expect(find.text('Сервер сотрудника'), findsOneWidget);
+      expect(find.text('partner.example'), findsOneWidget);
+      expect(find.text('Компания сотрудника'), findsNothing);
+      final warning = find.textContaining('Компания сотрудника изменилась');
+      expect(warning, findsNothing);
+      for (final company in ['Партнёр', 'Вторая компания']) {
+        directory.exact[external] = contact(external, company: company);
+        await state(tester).inviteAction(external);
+        await tester.pump();
+        expect(find.text('Компания чата'), findsOneWidget);
+        expect(find.text('Лаба'), findsOneWidget);
+        expect(find.text('Компания сотрудника'), findsOneWidget);
+        expect(find.text(company), findsOneWidget);
+        expect(warning, findsOneWidget);
+        expect(find.text('Сервер сотрудника'), findsNothing);
+        expect(room.invited, isEmpty);
+      }
+      await state(tester).inviteAction(external);
+      await tester.pump(const Duration(seconds: 5));
+      expect(room.invited, [external]);
+      expect(warning, findsNothing);
+    },
+  );
+
+  for (final id in [external, personal, _member]) {
+    final own = id == _member;
+    testWidgets(
+      'А4 и Б3 контакт $id приглашается один раз [AC:RL-chat-invite-target/3]',
+      (tester) async {
+        if (own) directory.root = null;
+        directory.exact[id] = contact(id, guest: !own);
+        await open(tester);
+        await search(tester, id);
+        if (!own) {
+          expect(
+            find.text(
+              id == personal
+                  ? 'Внешний пользователь · Личный аккаунт'
+                  : 'Внешний пользователь',
+            ),
+            findsOneWidget,
+          );
+        }
+        expect(
+          find.text('Компания сотрудника'),
+          id == external ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.text('Партнёр'),
+          id == external ? findsOneWidget : findsNothing,
+        );
+        if (id == external) expect(find.text('Лаба'), findsOneWidget);
+        final action = find.text('Пригласить в чат');
+        await tester.tap(action);
+        await tester.tap(action);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(room.invited, [id]);
+        expect(directory.addresses, [id, id]);
+        expect(find.text('Приглашение отправлено'), findsWidgets);
+        expect(
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+          isNull,
+        );
+        await state(tester).inviteAction(id);
+        expect(room.invited, [id]);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+  }
+
+  testWidgets(
+    'Б4 повторное приглашение недоступно [AC:RL-chat-invite-target/4]',
+    (tester) async {
+      await open(tester);
+      for (final status in [Membership.join, Membership.invite]) {
+        directory.exact[external] = contact(external, status: status);
+        await search(tester, '');
+        await search(tester, external);
+        expect(
+          find.text(
+            status == Membership.join ? 'Уже в чате' : 'Приглашение отправлено',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+          isNull,
+        );
+        await state(tester).inviteAction(external);
+        expect(room.invited, isEmpty);
+      }
+    },
+  );
+
+  testWidgets('Б5 отзыв прав без sync [AC:RL-chat-invite-target/5]', (
+    tester,
+  ) async {
+    directory.exact[external] = contact(external);
+    await open(tester);
+    await search(tester, external);
+    directory.canInvite = false;
+    await tester.tap(find.text('Пригласить в чат'));
+    await tester.pump();
+    expect(room.invited, isEmpty);
+    expect(find.textContaining('Ваши права изменились'), findsOneWidget);
+    expect(row(external), findsNothing);
+    expect(find.text('Максим'), findsNothing);
+  });
+
+  testWidgets(
+    'Б6–Б7 гость без каталога до и после выдачи прав [AC:RL-chat-invite-target/6]',
+    (tester) async {
+      directory.canSearchPeople = directory.canInvite = false;
+      directory.exact[external] = contact(external);
+      addContacts([_member, external]);
+      await open(tester);
+      await search(tester, external);
+      expect(row(external), findsNothing);
+      expect(directory.addresses, isEmpty);
+      directory.canInvite = true;
+      await tester.tap(find.byKey(_retry));
+      await tester.pump();
+      expect(row(external), findsOneWidget);
+      await search(tester, 'Максим');
+      expect(row(_member), findsNothing);
+      expect(row(external), findsNothing);
+      await search(tester, '');
+      expect(row(_member), findsNothing);
+      await search(tester, external);
+      await tester.tap(find.text('Пригласить в чат'));
+      await tester.pump();
+      expect(room.invited, [external]);
+      expect(directory.lookups, isEmpty);
+      expect(directory.searches, isEmpty);
+      expect(botQueries, isEmpty);
+      expect(matrix.userHandleService.searches, isEmpty);
+      expect(globalLookups, 0);
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'смена аккаунта сбрасывает поиск и ожидающую отправку [AC:RL-chat-invite-target/7]',
+    (tester) async {
+      final other = await tester.runAsync(
+        () => directoryTestClient('other.example'),
+      );
+      addTearDown(() => other!.dispose(closeDatabase: true));
+      final otherRoom = _Group(other!, _target);
+      other.rooms.add(otherRoom);
+      directory.exact[external] = contact(external);
+      await open(tester);
+      await search(tester, external);
+      final delayed = directory.pendingAddresses[external] =
+          Completer<VerifiedInvitee?>();
+      await tester.tap(find.text('Пригласить в чат'));
+      matrix.other = other;
+      matrix.federatedUserSearchService = _Directory(other)..canInvite = false;
+      roles.rolesVersion.value++;
+      delayed.complete(contact(external));
+      await tester.pump();
+      expect(state(tester).controller.text, isEmpty);
+      expect(row(external), findsNothing);
+      expect(find.byKey(_error), findsOneWidget);
+      expect(room.invited, isEmpty);
+      expect(otherRoom.invited, isEmpty);
+    },
+  );
 
   testWidgets(
     'неполное дерево: нет контактов и поиска до ответа, затем только компания',
@@ -417,11 +734,13 @@ void main() {
           find.byKey(const ValueKey('invite_search_empty')),
           findsOneWidget,
         );
-        expect(directory.searches.last, (
-          text: text,
-          space: _root,
-          exclude: false,
-        ));
+        if (!text.contains(':')) {
+          expect(directory.searches.last, (
+            text: text,
+            space: _root,
+            exclude: false,
+          ));
+        }
         expect(matrix.userHandleService.searches.last, directory.searches.last);
       }
       expect(globalLookups, 0);
@@ -452,7 +771,7 @@ void main() {
     await open(tester, _root);
     expect(state(tester).inviteMode, CompanyInviteMode.toCompany);
     expect(find.text(l10n(tester).inviteToCompany), findsOneWidget);
-    for (final text in ['', 'все', _member, _cup]) {
+    for (final text in ['', 'все']) {
       if (text.isNotEmpty) await search(tester, text);
       expect(row(_outside), findsOneWidget);
       expect(row(client.userID!), findsNothing);
@@ -471,6 +790,7 @@ void main() {
     for (final id in [_member, _cup, _unlisted]) {
       await search(tester, id);
       expect(row(id), findsNothing);
+      expect(row(_outside), findsNothing);
     }
     expect(find.text(l10n(tester).noContactsToShow), findsOneWidget);
   });

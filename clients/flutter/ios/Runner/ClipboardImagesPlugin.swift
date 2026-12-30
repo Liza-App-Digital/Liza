@@ -46,7 +46,19 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
         case "images":
-            result(Self.encodeImages(Self.readClipboardUIImages()))
+            // Кодирование PNG/JPEG выполняется в фоне (LABA-3370): синхронное
+            // `pngData()` нескольких растров блокирует UIKit main thread.
+            let uiImages = Self.readClipboardUIImages()
+            guard !uiImages.isEmpty else {
+                result([FlutterStandardTypedData]())
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let encoded = Self.encodeImages(uiImages)
+                DispatchQueue.main.async {
+                    result(encoded)
+                }
+            }
         case "setNativeImagePasteEnabled":
             Self.nativeImagePasteEnabled = (call.arguments as? Bool) ?? false
             Self.pasteSessionGeneration &+= 1
@@ -110,7 +122,12 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
         swizzleInstalled = true
 
         // 1. canPerformAction(_:withSender:) — разрешаем системный «Вставить»
-        //    при наличии картинки в буфере (hasImages не вызывает алерт iOS 16+).
+        //    в открытом редактируемом чате БЕЗ синхронного XPC-запроса
+        //    `UIPasteboard.general.hasImages` на главном потоке (LABA-3370:
+        //    при Universal Clipboard / Handoff обращение к `pasted` в горячем
+        //    UIKit callback блокирует main thread на 5+ секунд). Фактическая
+        //    проверка и чтение происходят только при явном нажатии «Вставить»
+        //    внутри авторизованного `paste(_:)`.
         typealias CanPerformIMP = @convention(c) (AnyObject, Selector, Selector, AnyObject?) -> ObjCBool
         let origCanPerform = unsafeBitCast(
             method_getImplementation(canPerformMethod),
@@ -121,9 +138,7 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
             if origCanPerform(target, canPerformSel, action, sender).boolValue {
                 return ObjCBool(true)
             }
-            if action == pasteSel,
-               Self.nativeImagePasteEnabled,
-               UIPasteboard.general.hasImages {
+            if action == pasteSel, Self.nativeImagePasteEnabled {
                 return ObjCBool(true)
             }
             return ObjCBool(false)

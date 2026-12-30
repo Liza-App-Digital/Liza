@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
@@ -8,7 +9,9 @@ import 'package:flutter/widgets.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'package:liza/utils/file_logger.dart';
 import 'package:liza/utils/platform_infos.dart';
+import 'package:liza/utils/ui_responsiveness_monitor.dart';
 import 'app_exit_tracker.dart';
 import 'minidump.dart';
 
@@ -83,14 +86,31 @@ Future<void> beginAppExitTracking() async {
     AppExitTracker.instance = tracker;
     AppLifecycleListener(
       // На десктопе окно без фокуса (`inactive`) остаётся на экране.
-      onStateChange: (state) => tracker.foreground(
-        state == AppLifecycleState.resumed ||
-            (PlatformInfos.isDesktop && state == AppLifecycleState.inactive),
-        resumed: state == AppLifecycleState.resumed,
-      ),
-      onDetach: tracker.clean,
+      onStateChange: (state) {
+        tracker.foreground(
+          state == AppLifecycleState.resumed ||
+              (PlatformInfos.isDesktop && state == AppLifecycleState.inactive),
+          resumed: state == AppLifecycleState.resumed,
+        );
+        if (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden) {
+          unawaited(FileLogger.instance.flush());
+          unawaited(UiResponsivenessMonitor.instance.persistMetrics());
+        }
+      },
+      onDetach: () {
+        tracker.clean();
+        unawaited(FileLogger.instance.flush());
+        unawaited(UiResponsivenessMonitor.instance.persistMetrics());
+      },
       onExitRequested: () async {
         tracker.clean();
+        try {
+          await Future.wait([
+            FileLogger.instance.flush(),
+            UiResponsivenessMonitor.instance.persistMetrics(),
+          ]).timeout(const Duration(milliseconds: 500));
+        } catch (_) {}
         return AppExitResponse.exit;
       },
     );

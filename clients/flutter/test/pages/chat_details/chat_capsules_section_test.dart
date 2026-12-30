@@ -261,6 +261,35 @@ void main() {
     },
   );
 
+  testWidgets(
+    'отступ после кнопки загрузки отделяет только непустой список '
+    '[AC:RL-chat-details-capsules/23]',
+    (tester) async {
+      for (final status in [null, 'ready', 'processing', 'error']) {
+        final data = capsules([
+          if (status != null) {...row('1'), 'status': status},
+        ]);
+        await tester.pumpWidget(wrap((_) async => data));
+        await tester.pumpAndSettle();
+        final button = tester.getRect(find.bySubtype<FilledButton>());
+        if (status == null) {
+          final panel = tester.getRect(find.byType(ChatCapsulesSection));
+          expect(panel.bottom - button.bottom, 4);
+        } else {
+          final first = find.widgetWithText(ListTile, 'Капсула 1');
+          expect(tester.getRect(first).top - button.bottom, 16, reason: status);
+        }
+        await tester.pumpWidget(const SizedBox());
+      }
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
   for (final direct in [false, true]) {
     for (final empty in [true, false]) {
       testWidgets(

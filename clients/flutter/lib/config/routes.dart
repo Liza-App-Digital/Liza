@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/invite_link_parser.dart';
+import 'package:liza/utils/pending_invite_code.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/pages/bot_link/bot_link_page.dart';
 import 'package:liza/pages/bot_link/join_request_page.dart';
@@ -22,7 +24,7 @@ import 'package:liza/utils/stories/open_user_stories.dart';
 import 'package:liza/utils/stories/story_link_service.dart';
 import 'package:liza/pages/archive/archive.dart';
 import 'package:liza/pages/invite/invite_page.dart';
-import 'package:liza/pages/opening/opening_page.dart';
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/wait_for_room_in_sync.dart';
 import 'package:liza/pages/bootstrap/bootstrap_dialog.dart';
@@ -120,11 +122,14 @@ abstract class AppRoutes {
   static final List<RouteBase> routes = [
     GoRoute(
       path: '/',
-      redirect: (context, state) {
+      redirect: (context, state) async {
         final hasLoggedInClient = Matrix.of(
           context,
         ).widget.clients.any((client) => client.isLogged());
-        if (hasLoggedInClient) return '/rooms';
+        if (hasLoggedInClient) {
+          final pending = await PendingInviteCode.restore();
+          return pending == null ? '/rooms' : '/opening/${Uri.encodeComponent(pending)}';
+        }
         // If no client is logged in AND initialization failed, show error
         // page instead of the homeserver picker to prevent a confusing
         // gray/black screen.
@@ -227,40 +232,21 @@ abstract class AppRoutes {
     ),
     GoRoute(
       path: '/opening/:code',
-      // Достижим напрямую (адресная строка, история, перезагрузка вкладки в
-      // вебе), а не только редиректом из _handleInviteCode — своя проверка
-      // логина обязательна. Без неё firstWhere в resolve() кидает StateError
-      // на пустом списке клиентов, и пользователь упирался в тупик экрана
-      // ошибки без предложения войти.
+      // Адресная строка и перезагрузка вкладки обходят короткий маршрут.
+      // Сохраняем только код. Даже после перезапуска нужен новый просмотр.
       redirect: (context, state) {
-        final isLogged = Matrix.of(
-          context,
-        ).widget.clients.any((client) => client.isLogged());
-        if (isLogged) return null;
         final code = state.pathParameters['code']!;
-        PendingDeepLinkStore.set(DeepLinkKind.invite, code);
-        return '/home';
+        if (!isSafeInviteCode(code)) return '/';
+        if (PendingInviteCode.current != code) PendingInviteCode.set(code);
+        return Matrix.of(context).widget.clients.any((c) => c.isLogged())
+            ? null : '/home';
       },
       pageBuilder: (context, state) => noTransitionPageBuilder(
         context,
         state,
-        OpeningPage(
+        InvitationPage(
           code: state.pathParameters['code']!,
-          resolve: () async {
-            final client = Matrix.of(
-              context,
-            ).widget.clients.firstWhere((client) => client.isLogged());
-            final target = await resolveInviteTarget(
-              client: client,
-              service: AuthProxyService(),
-              code: state.pathParameters['code']!,
-            );
-            // Путь не несёт информации о цели (user-инвайт → нейтральный
-            // /rooms + карточка поверх), поэтому побочный эффект — отдельно,
-            // как у /u/<ник>. Post-frame внутри переживёт навигацию.
-            _runDeepLinkSideEffect(client, target);
-            return deepLinkRoutePath(target);
-          },
+          onResolved: _runDeepLinkSideEffect,
         ),
       ),
     ),
@@ -960,6 +946,7 @@ class _ChatRoute<T> extends PageRoute<T> with MaterialRouteTransitionMixin<T> {
 /// открывался пустой экран.
 // ignore: use_build_context_synchronously
 Future<String> _handleInviteCode(BuildContext context, String code) async {
+  if (!isSafeInviteCode(code)) return '/';
   final isLogged = Matrix.of(
     context,
   ).widget.clients.any((client) => client.isLogged());

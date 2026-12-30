@@ -52,6 +52,8 @@ class NewPrivateChatView extends StatelessWidget {
               ),
               child: TextField(
                 controller: controller.controller,
+                enableSuggestions: false,
+                autocorrect: false,
                 onChanged: controller.searchUsers,
                 decoration: InputDecoration(
                   hintText: L10n.of(context).searchForUsers,
@@ -246,6 +248,12 @@ class NewPrivateChatView extends StatelessWidget {
                     : FutureBuilder(
                         future: searchResponse,
                         builder: (context, snapshot) {
+                          if (snapshot.connectionState !=
+                              ConnectionState.done) {
+                            return const Center(
+                              child: CircularProgressIndicator.adaptive(),
+                            );
+                          }
                           final result = snapshot.data;
                           final error = snapshot.error;
                           if (error != null) {

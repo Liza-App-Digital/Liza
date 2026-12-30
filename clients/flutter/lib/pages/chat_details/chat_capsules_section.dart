@@ -1141,7 +1141,7 @@ class _ChatCapsulesSectionState extends State<ChatCapsulesSection> {
               : null,
         ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          padding: EdgeInsets.fromLTRB(16, 4, 16, data.items.isEmpty ? 4 : 16),
           child: SizedBox(
             width: double.infinity,
             child: FilledButton.tonalIcon(

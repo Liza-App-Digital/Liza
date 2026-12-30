@@ -14,7 +14,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/stories/stories_bar.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/matrix.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 class _MatrixWithClient extends MatrixState {
   _MatrixWithClient(this.testClient, this.prefs);
@@ -100,7 +100,7 @@ void main() {
     await tester.runAsync(() async {
       SharedPreferences.setMockInitialValues({});
       prefs = await SharedPreferences.getInstance();
-      client = await prepareTestClient(loggedIn: true);
+      client = await directoryTestClient();
       await client.abortSync();
       client.rooms.clear();
       client.accountData.remove('m.direct');

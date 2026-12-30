@@ -22,6 +22,7 @@
 import abc
 import logging
 import random
+from collections.abc import Mapping
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Iterable
 
@@ -978,6 +979,28 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
 
         is_host_in_room = await self._is_host_in_room(partial_state_before_join)
 
+        # Validate the exact request again under the membership lock, including
+        # the out-of-band case where we have no room state on this server.
+        approval = content.pop(EventContentFields.APPROVE_KNOCK, None)
+        withdrawal = content.get(EventContentFields.WITHDRAW_KNOCK)
+        expected_knock = approval or withdrawal
+        if expected_knock:
+            if is_host_in_room:
+                current_id = partial_state_before_join.get(
+                    (EventTypes.Member, target.to_string())
+                )
+                current = await self.store.get_event(current_id) if current_id else None
+                current_type = current.membership if current else None
+            else:
+                current_type, current_id = (
+                    await self.store.get_local_current_membership_for_user_in_room(
+                        target.to_string(), room_id
+                    )
+                )
+            if (current_id != expected_knock or current_type != Membership.KNOCK
+                    or (approval and not is_host_in_room)):
+                raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
+
         # if we are not in the room, we won't have the current state
         if is_host_in_room:
             # TODO: Refactor into dictionary of explicitly allowed transitions
@@ -1136,6 +1159,13 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                 ) = await self.store.get_local_current_membership_for_user_in_room(
                     target.to_string(), room_id
                 )
+                # A federated invite may have arrived after the first lookup.
+                # A withdrawal must never reach the invite rejection path.
+                if withdrawal and (
+                    current_membership_type != Membership.KNOCK
+                    or current_membership_event_id != withdrawal
+                ):
+                    raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
                 if not current_membership_type or not current_membership_event_id:
                     logger.info(
                         "%s sent a leave request to %s, but that is not an active room "
@@ -2070,16 +2100,42 @@ class RoomMemberMasterHandler(RoomMemberHandler):
 
         Implements RoomMemberHandler.remote_rescind_knock
         """
-        # TODO: We don't yet support rescinding knocks over federation
-        # as we don't know which homeserver to send it to. An obvious
-        # candidate is the remote homeserver we originally knocked through,
-        # however we don't currently store that information.
-
-        # Just rescind the knock locally
         knock_event = await self.store.get_event(knock_event_id)
-        return await self._generate_local_out_of_band_leave(
-            knock_event, txn_id, requester, content
+        if (knock_event.membership != Membership.KNOCK
+                or knock_event.state_key != requester.user.to_string()):
+            raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
+        via = knock_event.unsigned.get(EventContentFields.KNOCK_VIA)
+        # Older rooms may have pending requests from before we stored via.
+        if not via and ":" in knock_event.room_id:
+            via = get_domain_from_id(knock_event.room_id)
+        if not via:
+            # A pre-upgrade v12 knock has no domain in its room ID. Only
+            # try the creator's server if it is an explicitly trusted peer.
+            allowed = self.config.federation.federation_domain_whitelist or {}
+            stripped = knock_event.unsigned.get("knock_room_state")
+            if not isinstance(stripped, (list, tuple)):
+                stripped = ()
+            for item in stripped:
+                if (
+                    not isinstance(item, Mapping)
+                    or item.get("type") != EventTypes.Create
+                    or item.get("state_key") != ""
+                ):
+                    continue
+                sender = item.get("sender")
+                if isinstance(sender, str) and UserID.is_valid(sender):
+                    creator_server = get_domain_from_id(sender)
+                    if creator_server in allowed:
+                        via = creator_server
+                break
+        if not via or self.hs.is_mine_server_name(via):
+            raise SynapseError(503, "Cannot locate join request", errcode="M_UNAVAILABLE")
+        # Persist our out-of-band leave only after send_leave succeeds.
+        event, stream_id = await self.federation_handler.do_remotely_reject_invite(
+            [via], knock_event.room_id, knock_event.state_key,
+            content={**content, EventContentFields.WITHDRAW_KNOCK: knock_event_id},
         )
+        return event.event_id, stream_id
 
     async def _generate_local_out_of_band_leave(
         self,

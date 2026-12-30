@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -15,7 +16,10 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/foreground_witness.dart';
+import 'package:liza/utils/idle_timeout_stream.dart';
 import 'package:liza/utils/media_download_journey.dart';
+import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/size_string.dart';
 import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -42,11 +46,18 @@ Future<FileActionResult> openDownloadedFile(
   void Function(String stage)? onStage,
   Directory? tmpRoot,
   Future<String?> Function(String path)? opener,
+  bool Function()? isStillActive,
 }) async {
   var phase = 'write';
   try {
+    if (!(isStillActive?.call() ?? true)) {
+      return const FileActionResult.canceled();
+    }
     onStage?.call(phase);
     final root = tmpRoot ?? await getTemporaryDirectory();
+    if (!(isStillActive?.call() ?? true)) {
+      return const FileActionResult.canceled();
+    }
     // safeSaveFileName отрезает путь из имени отправителя и чистит «:» и прочее,
     // чего не принимают Windows и Android.
     final safeName = safeSaveFileName(file);
@@ -59,6 +70,12 @@ Future<FileActionResult> openDownloadedFile(
       ),
     );
     await writeFileAtomically(tmpFile, file.bytes);
+    // Проверка непосредственно перед handoff (LABA-3376 P1-10): если
+    // приложение свернули во время записи файла на диск, системный просмотрщик
+    // в фоне НЕ вызываем.
+    if (!(isStillActive?.call() ?? true)) {
+      return const FileActionResult.canceled();
+    }
     phase = 'handoff';
     // Не `dialog`: человек тут ничего не выбирает, гибель приложения — сбой.
     onStage?.call('handoff');
@@ -134,6 +151,9 @@ bool isHealableDecryptFailure(Object error) =>
 String mediaFailureKind(Object error) {
   if (isHealableDecryptFailure(error)) return 'decrypt';
   if (error is MediaDownloadException) return 'http';
+  if (error is MatrixException && error.response?.statusCode != null) {
+    return 'http';
+  }
   if (error is TimeoutException) return 'timeout';
   // `TlsException` — НАДКЛАСС `HandshakeException`/`CertificateException`: берём
   // его, иначе голый TLS-сбой (captive-portal, смена сети, недоверенный
@@ -177,21 +197,55 @@ String mediaFailureErrorType(Object error) {
 /// пришли как `kind=http` без кода — 404 (файла нет / не докачан по федерации),
 /// 403/401 и 5xx лечатся по-разному, а статус оставался только в `[MediaDiag]`
 /// на устройстве. `200` здесь означает error-page (HTML/JSON вместо медиа).
-String? mediaFailureHttpStatus(Object error) =>
-    error is MediaDownloadException ? '${error.statusCode ?? 'none'}' : null;
+String? mediaFailureHttpStatus(Object error) {
+  if (error is MediaDownloadException) {
+    return '${error.statusCode ?? 'none'}';
+  }
+  if (error is MatrixException) {
+    final status = error.response?.statusCode;
+    if (status != null) return '$status';
+  }
+  return null;
+}
 
-/// mxc, для которых в этой сессии уже пытались вылечить отравленный дисковый
-/// файл-кэш SDK. Живёт всю сессию: без него упорно-битый на сервере файл
-/// зациклил бы перекачку на каждый тап. Ключ — mxc с учётом `getThumbnail`
-/// (превью и полноразмер — разные mxc). Аналог `_cachePoisonRetried` в
-/// `MxcImage`, но для decrypt-пути аудио/видео/файлов.
-final Set<String> _decryptHealRetried = {};
+/// Ограниченный по размеру и TTL реестр попыток self-heal (LABA-3376 / 3377):
+/// предотвращает бесконечный цикл перекачки битого файла и одновременно не
+/// запирает mxc на всю многодневную сессию при временном сбое.
+class _BoundedRetryCache {
+  static const int _maxEntries = 256;
+  static const Duration _ttl = Duration(minutes: 10);
+  final Map<String, int> _entries = <String, int>{};
 
-/// mxc, для которых в этой сессии уже лечили ОТРАВЛЕННЫЙ кэш медиа (кэш-хит
-/// вернул error-body вместо файла). Отдельно от [_decryptHealRetried]: там
-/// decrypt-fail (шифрованное), здесь — нешифрованное медиа, где sha-гейта SDK
-/// нет и мусор возвращается БЕЗ исключения. LABA-2361.
-final Set<String> _mediaCachePoisonRetried = {};
+  bool add(String key) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cutoff = now - _ttl.inMilliseconds;
+    _entries.removeWhere((_, ts) => ts <= cutoff);
+    final existing = _entries[key];
+    if (existing != null && now - existing < _ttl.inMilliseconds) {
+      return false;
+    }
+    _entries.remove(key);
+    _entries[key] = now;
+    while (_entries.length > _maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+    return true;
+  }
+
+  void remove(String key) => _entries.remove(key);
+}
+
+/// mxc, для которых в пределах TTL уже пытались вылечить отравленный дисковый
+/// файл-кэш SDK. Ключ — mxc с учётом `getThumbnail`.
+final _BoundedRetryCache _decryptHealRetried = _BoundedRetryCache();
+
+/// mxc, для которых в пределах TTL уже лечили ОТРАВЛЕННЫЙ кэш медиа (кэш-хит
+/// вернул error-body вместо файла). LABA-2361.
+final _BoundedRetryCache _mediaCachePoisonRetried = _BoundedRetryCache();
+
+/// Сериализация одновременных открытий одного и того же `_attachmentTmpKey`,
+/// чтобы двойной тап не создавал гонку записи temp-файла и системного handoff.
+final Set<String> _inFlightAttachmentOpens = <String>{};
 
 /// Сервер отдал НЕ медиа, а ошибку (HTTP≥400) или error-page (200 c
 /// JSON/HTML-телом) на download воспроизводимого вложения. Бросается ДО того,
@@ -422,38 +476,44 @@ bool isResumableDownloadError(Object error) =>
         error is TlsException ||
         error is TimeoutException);
 
+/// Полный разбор `Content-Range: bytes <start>-<end>/<total>` с валидацией
+/// границ (`end >= start` и, при известном `total`, `end < total` и `total > 0`).
+({int start, int end, int? total})? parseContentRangeFull(String? header) {
+  if (header == null) return null;
+  final m = RegExp(r'^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$').firstMatch(header);
+  if (m == null) return null;
+  final start = int.tryParse(m.group(1)!);
+  final end = int.tryParse(m.group(2)!);
+  final totalStr = m.group(3)!;
+  final total = totalStr == '*' ? null : int.tryParse(totalStr);
+  if (start == null || end == null || end < start) return null;
+  if (totalStr != '*' && (total == null || total <= 0 || end >= total)) {
+    return null;
+  }
+  return (start: start, end: end, total: total);
+}
+
 /// `Content-Range: bytes <start>-<end>/<total>` → (start, total). `total` = `*`
 /// → null. Невалидный заголовок → null целиком.
 ({int start, int? total})? parseContentRange(String? header) {
-  if (header == null) return null;
-  final m = RegExp(r'^\s*bytes\s+(\d+)-\d+/(\d+|\*)\s*$').firstMatch(header);
-  if (m == null) return null;
-  return (start: int.parse(m.group(1)!), total: int.tryParse(m.group(2)!));
+  final full = parseContentRangeFull(header);
+  if (full == null) return null;
+  return (start: full.start, total: full.total);
 }
 
 /// GET вложения с докачкой по Range от фактически полученного байта.
 ///
-/// Зачем (заявка №56, 2026-10-23): matrix-media-repo v1.3.8 держит отдачу под
-/// контекстом `BlockForReadUntil` (20 с, ≤60 с) и рвёт её посреди тела —
-/// `Connection closed while receiving data`. Файл 255 МБ на 200 КБ/с так не
-/// скачать никогда. Видео это переживает через `E2eeMediaProxy._resumableUpstream`,
-/// файлы — нет. Здесь та же формула «прогресс, а не часы»: счётчик неудач
-/// сбрасывается на каждом полученном байте, терминал — [maxRetriesWithoutProgress]
-/// обрывов ПОДРЯД без единого байта.
-///
-/// Ловушки MMR, под которые писано:
-/// - на `bytes=N-` он отдаёт 206 КУСКОМ (`defaultRangeChunkSizeBytes`, 10 МБ), а не
-///   хвостом — качаем до `total`, а не до конца одного 206;
-/// - не сумев seek, отдаёт 200 с полным телом — дописывать его нельзя, начинаем
-///   с нуля;
-/// - при `Content-Encoding` смещения не совпадают с распакованными байтами —
-///   такой ответ не докачиваем;
-/// - паникуя посреди отдачи, MMR ДОПИСЫВАЕТ в уже идущий 200-ответ свой JSON
-///   (`{"errcode":"M_UNKNOWN","error":"unexpected error",…}`, 75 байт) и только
-///   потом рвёт соединение. Докачка «с полученного байта» вклеила бы его в файл
-///   (размер сходится, sha — нет; пойман живым прогоном 2026-10-23). Поэтому на
-///   каждом обрыве откатываемся на [resumeRewindBytes] назад: мусор только в
-///   хвосте и много меньше отката, Range перезапишет его верными байтами.
+/// Зачем (заявка №56, 2026-10-23, LABA-3376):
+/// - matrix-media-repo держит отдачу под `BlockForReadUntil` и рвёт её посреди
+///   тела — докачиваем по Range с откатом на [resumeRewindBytes] (защита от
+///   мусорного JSON-хвоста MMR, LABA-3234).
+/// - Небольшие файлы и обрыв ДО первых заголовков (сеть/фон на iPhone) или
+///   обрыв незавозобновляемого 200-ответа (chunked / Content-Encoding) делают
+///   ограниченный повтор с нуля вместо мгновенного падения или частичного тела.
+/// - Per-attempt [http.AbortableRequest] физически отменяет зависший сокет при
+///   истечении [headerTimeout] и при внешнем [abort].
+/// - Проверяет строгое соответствие `Content-Range`, `etag`/`last-modified`,
+///   отсутствие переполнения (`length == total`) и idle-таймаут тела.
 ///
 /// Статус и заголовки ПЕРВОГО ответа отдаются в [onFirstResponse] (гейт
 /// доставки и `[MediaDiag]` смотрят именно их). Не-200 первый ответ читается как
@@ -465,10 +525,13 @@ Future<Uint8List> downloadWithRangeResume({
   void Function(http.StreamedResponse response)? onFirstResponse,
   void Function(int received)? onProgress,
   int maxRetriesWithoutProgress = 6,
+  int maxInitialRetries = 2,
   int resumeRewindBytes = 4 * 1024,
   Duration Function(int retry)? backoff,
   Duration headerTimeout = const Duration(seconds: 60),
+  Duration bodyIdleTimeout = const Duration(seconds: 60),
   Stream<List<int>> Function(Stream<List<int>> body)? watchBody,
+  ForegroundWitness? witness,
   Completer<void>? abort,
 }) async {
   // Куски держим списком, а не в BytesBuilder: откат хвоста на обрыве не должен
@@ -476,10 +539,15 @@ Future<Uint8List> downloadWithRangeResume({
   final chunks = <Uint8List>[];
   var length = 0;
   int? total;
+  String? resourceValidator;
   var resumable = false;
+  var retryableFullRestart = false;
   var isFirst = true;
   var retries = 0;
   var reported = 0;
+
+  void Function()? abortCurrentAttempt;
+  abort?.future.then((_) => abortCurrentAttempt?.call());
 
   void addChunk(List<int> chunk) {
     final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
@@ -508,58 +576,203 @@ Future<Uint8List> downloadWithRangeResume({
     }
   }
 
+  void resetForFullRestart() {
+    truncateTo(0);
+    total = null;
+    resourceValidator = null;
+    resumable = false;
+    retryableFullRestart = false;
+    isFirst = true;
+  }
+
+  String? validatorOf(http.StreamedResponse response) {
+    final etag = response.headers['etag']?.trim();
+    if (etag != null && etag.isNotEmpty) return 'etag:$etag';
+    final lm = response.headers['last-modified']?.trim();
+    if (lm != null && lm.isNotEmpty) return 'lm:$lm';
+    return null;
+  }
+
   while (true) {
     if (abort?.isCompleted == true) throw http.RequestAbortedException(url);
-    final request = abort == null
-        ? http.Request('GET', url)
-        : http.AbortableRequest('GET', url, abortTrigger: abort.future);
+    final attemptAbort = Completer<void>();
+    var headerTimedOut = false;
+    abortCurrentAttempt = () {
+      if (!attemptAbort.isCompleted) attemptAbort.complete();
+    };
+    final request = http.AbortableRequest(
+      'GET',
+      url,
+      abortTrigger: attemptAbort.future,
+    );
     if (accessToken != null) {
       request.headers['authorization'] = 'Bearer $accessToken';
     }
     final received = length;
     if (!isFirst) request.headers['range'] = 'bytes=$received-';
+
+    Timer? headerTimer;
+    var attemptSettledWithoutBody = false;
     try {
-      // Тишину в теле ограничивает клиент, ожидание заголовков — никто: молчащий
-      // сервер держал бы прогресс-диалог вечно. На докачке таймаут — повтор.
-      final response = await client.send(request).timeout(headerTimeout);
+      headerTimer = Timer(headerTimeout, () {
+        headerTimedOut = true;
+        attemptSettledWithoutBody = true;
+        if (!attemptAbort.isCompleted) attemptAbort.complete();
+      });
+      // Тишину в теле ограничивает idle-сторож, ожидание заголовков —
+      // per-attempt AbortableRequest + headerTimer, чтобы зависший запрос
+      // физически закрывался на уровне сокета. Если транспорт проигнорировал
+      // отмену и прислал ответ позже (LABA-3376 P1-11), немедленно отменяем
+      // подписку на поток (не висим на бесконечном drain), освобождая счётчик
+      // `_running` в `GracefulCloseClient`.
+      final sendFuture = client.send(request);
+      unawaited(
+        sendFuture.then(
+          (lateResp) {
+            if (attemptSettledWithoutBody) {
+              unawaited(lateResp.stream.listen((_) {}).cancel());
+            }
+          },
+          onError: (_) {},
+        ),
+      );
+      final response = await sendFuture.timeout(headerTimeout);
+      headerTimer.cancel();
+      headerTimer = null;
+
+      int? expectedSegmentLen;
       if (isFirst) {
         isFirst = false;
         onFirstResponse?.call(response);
         final encoding = response.headers['content-encoding'];
-        resumable =
-            response.statusCode == 200 &&
-            response.contentLength != null &&
-            (encoding == null || encoding.isEmpty || encoding == 'identity');
-        if (resumable) total = response.contentLength;
+        final unencoded =
+            encoding == null || encoding.isEmpty || encoding == 'identity';
+        if (response.statusCode == 206) {
+          // LABA-3376 P0-6: первый ответ 206 НЕЛЬЗЯ принимать за целый файл.
+          // Если диапазон валиден от 0 с известным total — продолжаем докачку
+          // до полного размера; иначе отклоняем как невалидный ответ.
+          final range = parseContentRangeFull(response.headers['content-range']);
+          if (range == null ||
+              range.start != 0 ||
+              range.total == null ||
+              !unencoded) {
+            unawaited(response.stream.drain<void>().catchError((_) {}));
+            throw http.ClientException(
+              'Unexpected initial 206 Content-Range '
+              '${response.headers['content-range']}',
+              url,
+            );
+          }
+          resumable = true;
+          retryableFullRestart = false;
+          total = range.total;
+          resourceValidator = validatorOf(response);
+          expectedSegmentLen = range.end - range.start + 1;
+        } else {
+          resumable =
+              response.statusCode == 200 &&
+              response.contentLength != null &&
+              unencoded;
+          retryableFullRestart = response.statusCode == 200 && !resumable;
+          if (resumable) {
+            total = response.contentLength;
+            resourceValidator = validatorOf(response);
+          }
+        }
       } else if (response.statusCode == 206) {
-        final range = parseContentRange(response.headers['content-range']);
+        final range = parseContentRangeFull(response.headers['content-range']);
         if (range == null ||
             (range.total != null && range.total != total) ||
             range.start != received) {
+          unawaited(response.stream.drain<void>().catchError((_) {}));
           throw http.ClientException(
             'Unexpected Content-Range ${response.headers['content-range']} '
             'for resume at $received/$total',
             url,
           );
         }
+        final nextValidator = validatorOf(response);
+        if (resourceValidator != null &&
+            nextValidator != null &&
+            nextValidator != resourceValidator) {
+          unawaited(response.stream.drain<void>().catchError((_) {}));
+          if (++retries > maxRetriesWithoutProgress) {
+            throw http.ClientException(
+              'Resource validator changed during resume ($resourceValidator → $nextValidator)',
+              url,
+            );
+          }
+          Logs().w(
+            '[Download] изменился валидатор ресурса на докачке — перезапуск с нуля (попытка $retries)',
+          );
+          resetForFullRestart();
+          await Future<void>.delayed(
+            backoff?.call(retries) ?? Duration(milliseconds: 300 * retries),
+          );
+          continue;
+        }
+        expectedSegmentLen = range.end - range.start + 1;
       } else if (response.statusCode == 200) {
         Logs().w('[Download] сервер проигнорировал Range — качаю заново');
         truncateTo(0);
         if (response.contentLength != null) total = response.contentLength;
-      } else if (response.statusCode == 416 && received == total) {
+        resourceValidator = validatorOf(response);
+      } else if (response.statusCode == 416 &&
+          total != null &&
+          received == total) {
+        unawaited(response.stream.drain<void>().catchError((_) {}));
         break;
       } else {
+        unawaited(response.stream.drain<void>().catchError((_) {}));
         throw MediaDownloadException(
           statusCode: response.statusCode,
           contentType: response.headers['content-type'],
         );
       }
+
       final before = reported;
-      await for (final chunk
-          in watchBody?.call(response.stream) ?? response.stream) {
+      var segmentBytes = 0;
+      final bodyStream =
+          watchBody?.call(response.stream) ??
+          (bodyIdleTimeout > Duration.zero
+              ? watchIdle(
+                  response.stream,
+                  idleTimeout: bodyIdleTimeout,
+                  witness: witness,
+                )
+              : response.stream);
+      await for (final chunk in bodyStream) {
+        segmentBytes += chunk.length;
+        if (expectedSegmentLen != null && segmentBytes > expectedSegmentLen) {
+          throw http.ClientException(
+            '206 segment overflow: received $segmentBytes > expected $expectedSegmentLen',
+            url,
+          );
+        }
         addChunk(chunk);
+        if (resumable && total != null && length > total!) {
+          throw http.ClientException(
+            'Download overflow: received $length > expected $total',
+            url,
+          );
+        }
       }
-      if (!resumable || length >= total!) break;
+      if (expectedSegmentLen != null && segmentBytes < expectedSegmentLen) {
+        // Усечённый 206-сегмент — считаем обрывом для отката и докачки
+        // (LABA-3376 P0-6).
+        throw http.ClientException(
+          'Truncated 206 segment: received $segmentBytes < expected $expectedSegmentLen',
+          url,
+        );
+      }
+      if (!resumable) break;
+      if (length == total!) break;
+      if (length > total!) {
+        throw http.ClientException(
+          'Download overflow: received $length > expected $total',
+          url,
+        );
+      }
       // 206-кусок кончился раньше файла — штатно, просим следующий. Но кусок без
       // единого нового байта (пустой 206, поток закрылся сразу) — та же неудача, что
       // обрыв: иначе вечный цикл Range-запросов.
@@ -570,20 +783,59 @@ Future<Uint8List> downloadWithRangeResume({
         );
       }
     } catch (e) {
-      if (abort?.isCompleted == true ||
-          !resumable ||
-          !isResumableDownloadError(e)) {
-        rethrow;
+      attemptSettledWithoutBody = true;
+      headerTimer?.cancel();
+      if (e is TimeoutException && !attemptAbort.isCompleted) {
+        headerTimedOut = true;
+        attemptAbort.complete();
       }
-      if (++retries > maxRetriesWithoutProgress) rethrow;
+      final effectiveError =
+          headerTimedOut &&
+              abort?.isCompleted != true &&
+              e is http.RequestAbortedException
+          ? TimeoutException(
+              'Download header timeout after ${headerTimeout.inMilliseconds}ms',
+            )
+          : e;
+      if (abort?.isCompleted == true) {
+        if (e is http.RequestAbortedException) rethrow;
+        throw http.RequestAbortedException(url);
+      }
+      if (!isResumableDownloadError(effectiveError)) {
+        Error.throwWithStackTrace(
+          effectiveError,
+          e is Error ? e.stackTrace ?? StackTrace.current : StackTrace.current,
+        );
+      }
+      if (isFirst || retryableFullRestart) {
+        final limit = min(maxInitialRetries, maxRetriesWithoutProgress);
+        if (++retries > limit) {
+          throw effectiveError;
+        }
+        Logs().w(
+          '[Download] обрыв ${isFirst ? 'до заголовков' : 'невозобновляемого ответа'} '
+          '— повтор с нуля (попытка $retries/$limit)',
+          effectiveError,
+        );
+        resetForFullRestart();
+        await Future<void>.delayed(
+          backoff?.call(retries) ?? Duration(milliseconds: 300 * retries),
+        );
+        continue;
+      }
+      if (!resumable) throw effectiveError;
+      if (++retries > maxRetriesWithoutProgress) throw effectiveError;
       Logs().w(
         '[Download] обрыв на $length/$total, докачка (попытка $retries)',
-        e,
+        effectiveError,
       );
       truncateTo(length > resumeRewindBytes ? length - resumeRewindBytes : 0);
       await Future<void>.delayed(
         backoff?.call(retries) ?? Duration(milliseconds: 300 * retries),
       );
+    } finally {
+      headerTimer?.cancel();
+      abortCurrentAttempt = null;
     }
   }
   final result = Uint8List(length);
@@ -637,6 +889,7 @@ extension LocalizedBody on Event {
     bool fromLocalStoreOnly = false,
     void Function(int)? onDownloadProgress,
     Completer<void>? downloadAbort,
+    ForegroundWitness? witness,
   }) async {
     // Неотправленное (`sending`/`error`) и вложение без `url`: байты отдаём
     // сами из реестра отправки / файлового кэша SDK (#2080 — упавшему SDK
@@ -676,6 +929,8 @@ extension LocalizedBody on Event {
         onDownloadProgress,
         meta,
         downloadAbort,
+        getThumbnail: getThumbnail,
+        witness: witness,
       );
     }
 
@@ -812,14 +1067,17 @@ extension LocalizedBody on Event {
     Uri url,
     void Function(int)? onDownloadProgress,
     _MediaDiagMeta meta,
-    Completer<void>? abort,
-  ) async {
+    Completer<void>? abort, {
+    required bool getThumbnail,
+    ForegroundWitness? witness,
+  }) async {
     meta.callbackInvoked = true;
     final bytes = await downloadWithRangeResume(
       client: room.client.httpClient,
       url: url,
       accessToken: room.client.accessToken,
       abort: abort,
+      witness: witness,
       onFirstResponse: (response) => meta
         ..statusCode = response.statusCode
         ..contentLength = response.contentLength
@@ -837,12 +1095,52 @@ extension LocalizedBody on Event {
     // error-page (200 c JSON/HTML). Бросаем ЗДЕСЬ, ДО возврата в SDK, поэтому
     // `storeFile` не вызовется — кэш не отравится телом ошибки, а обёртка
     // залогирует `[MediaDiag]`.
+    final msgtype = content.tryGet<String>('msgtype');
     final gate = mediaDownloadGate(
-      msgtype: content.tryGet<String>('msgtype'),
+      msgtype: msgtype,
       statusCode: meta.statusCode,
       contentType: meta.contentType,
     );
     if (gate != null) throw gate;
+    // Проверка целостности до записи в файл-кэш SDK (LABA-3376 P0-6):
+    // 1) пустой ответ при положительном объявленном размере;
+    // 2) усечённый незашифрованный ответ без Content-Encoding (chunked обрыв);
+    // 3) для воспроизводимых медиа — error-body в 200 даже при нестандартном
+    //    content-type (легитимные JSON-документы m.file не затрагиваем).
+    final info = getThumbnail ? thumbnailInfoMap : infoMap;
+    final declaredSize = info['size'] is int ? info['size'] as int : null;
+    if (declaredSize != null && declaredSize > 0 && bytes.isEmpty) {
+      throw http.ClientException(
+        'Empty attachment body (declared $declaredSize bytes)',
+        url,
+      );
+    }
+    final isEncrypted = content['file'] != null;
+    final unencoded =
+        meta.contentEncoding == null ||
+        meta.contentEncoding!.isEmpty ||
+        meta.contentEncoding == 'identity';
+    final okDownloadStatus =
+        meta.statusCode == 200 || meta.statusCode == 206;
+    if (!isEncrypted &&
+        okDownloadStatus &&
+        unencoded &&
+        declaredSize != null &&
+        declaredSize > 0 &&
+        bytes.length != declaredSize) {
+      throw http.ClientException(
+        'Attachment size mismatch: received ${bytes.length}, declared $declaredSize',
+        url,
+      );
+    }
+    if (meta.statusCode == 200 &&
+        _isPlayableMediaMsgtype(msgtype) &&
+        looksLikeMediaErrorBody(bytes)) {
+      throw MediaDownloadException(
+        statusCode: meta.statusCode,
+        contentType: meta.contentType,
+      );
+    }
     return bytes;
   }
 
@@ -898,23 +1196,60 @@ extension LocalizedBody on Event {
     }
   }
 
-  Future<async.Result<MatrixFile?>> _getFile(BuildContext context) =>
-      showFutureLoadingDialog(
+  Future<async.Result<MatrixFile?>> _getFile(
+    BuildContext context, {
+    ForegroundWitness? witness,
+  }) async {
+    final ownWitness = witness == null && PlatformInfos.isMobile
+        ? ForegroundWitness.attach()
+        : null;
+    final activeWitness = witness ?? ownWitness;
+    final userCanceled = Completer<void>();
+    var attemptAbort = Completer<void>();
+
+    void cancelActive() {
+      if (!userCanceled.isCompleted) userCanceled.complete();
+      if (!attemptAbort.isCompleted) attemptAbort.complete();
+    }
+
+    try {
+      return await showFutureLoadingDialog<MatrixFile?>(
         context: context,
+        onCancel: cancelActive,
+        allowRetry: true,
         futureWithProgress: (onProgress) {
           final fileSize = infoMap['size'] is int
               ? infoMap['size'] as int
               : null;
-          // `size <= 0` (некоторые клиенты шлют 0/некорректный размер) дал бы
-          // `bytes / 0` = Infinity/NaN в индикаторе прогресса — тогда прогресс
-          // не считаем (индетерминантный диалог).
-          return downloadAndDecryptAttachmentHealed(
+          attemptAbort = Completer<void>();
+          Future<MatrixFile> runOnce() => downloadAndDecryptAttachmentHealed(
+            downloadAbort: attemptAbort,
+            witness: activeWitness,
+            // `size <= 0` (некоторые клиенты шлют 0/некорректный размер) дал бы
+            // `bytes / 0` = Infinity/NaN в индикаторе прогресса — тогда прогресс
+            // не считаем (индетерминантный диалог).
             onDownloadProgress: fileSize == null || fileSize <= 0
                 ? null
                 : (bytes) => onProgress(bytes / fileSize),
           );
+          return retryOnceAfterSuspension(
+            runOnce,
+            activeWitness,
+            abandoned: () =>
+                userCanceled.isCompleted ||
+                attemptAbort.isCompleted ||
+                !context.mounted,
+            onRetry: (_) {
+              onProgress(null);
+              attemptAbort = Completer<void>();
+            },
+          );
         },
       );
+    } finally {
+      ownWitness?.dispose();
+    }
+  }
 
   MediaDownloadAttempt _downloadAttempt(String action) => MediaDownloadAttempt(
     action: action,
@@ -926,16 +1261,19 @@ extension LocalizedBody on Event {
   /// Скачать под диалогом и закрыть попытку, если файла так и нет.
   Future<MatrixFile?> _getFileFor(
     BuildContext context,
-    MediaDownloadAttempt attempt,
-  ) async {
-    final result = await _getFile(context);
+    MediaDownloadAttempt attempt, {
+    ForegroundWitness? witness,
+  }) async {
+    final result = await _getFile(context, witness: witness);
     final file = result.result;
     if (file != null) {
       attempt.downloaded();
       return file;
     }
     final error = result.asError?.error;
-    if (error == null || '$error'.contains('FutureDialog canceled')) {
+    if (error == null ||
+        error is http.RequestAbortedException ||
+        '$error'.contains('FutureDialog canceled')) {
       attempt.canceled();
     } else {
       attempt.failed(
@@ -952,16 +1290,28 @@ extension LocalizedBody on Event {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final l10n = L10n.of(context);
     final attempt = _downloadAttempt('save');
-    final file = await _getFileFor(context, attempt);
-    if (file == null) return;
-    attempt.complete(
-      await file.saveWith(
-        messenger,
-        l10n,
-        onStage: attempt.stage,
-        overlay: overlay,
-      ),
-    );
+    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    try {
+      final file = await _getFileFor(context, attempt, witness: witness);
+      if (file == null) return;
+      if (witness != null && witness.suspended) {
+        await witness.untilForeground();
+      }
+      if (!context.mounted) {
+        attempt.canceled();
+        return;
+      }
+      attempt.complete(
+        await file.saveWith(
+          messenger,
+          l10n,
+          onStage: attempt.stage,
+          overlay: overlay,
+        ),
+      );
+    } finally {
+      witness?.dispose();
+    }
   }
 
   void shareFile(BuildContext context) async {
@@ -970,12 +1320,24 @@ extension LocalizedBody on Event {
     final l10n = L10n.of(context);
     final origin = sharePositionOrigin(context);
     final attempt = _downloadAttempt('share');
-    final file = await _getFileFor(context, attempt);
-    if (file == null) return;
-    attempt.stage('dialog');
-    attempt.complete(
-      await file.shareWith(messenger, l10n, origin, overlay: overlay),
-    );
+    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    try {
+      final file = await _getFileFor(context, attempt, witness: witness);
+      if (file == null) return;
+      if (witness != null && witness.suspended) {
+        await witness.untilForeground();
+      }
+      if (!context.mounted) {
+        attempt.canceled();
+        return;
+      }
+      attempt.stage('dialog');
+      attempt.complete(
+        await file.shareWith(messenger, l10n, origin, overlay: overlay),
+      );
+    } finally {
+      witness?.dispose();
+    }
   }
 
   /// Стабильный уникальный сегмент пути под вложение в temp-каталоге.
@@ -999,20 +1361,39 @@ extension LocalizedBody on Event {
       saveFile(context);
       return;
     }
+    final tmpKey = _attachmentTmpKey;
+    if (!_inFlightAttachmentOpens.add(tmpKey)) {
+      return;
+    }
     final toast = AppToastMessenger.of(context);
     final l10n = L10n.of(context);
     final attempt = _downloadAttempt('open');
-    final file = await _getFileFor(context, attempt);
-    if (file == null) return;
-    attempt.complete(
-      await openDownloadedFile(
-        file,
-        _attachmentTmpKey,
-        onStage: attempt.stage,
-        onError: () =>
-            toast.show(l10n.couldNotOpenFile, tone: AppToastTone.error),
-      ),
-    );
+    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    try {
+      final file = await _getFileFor(context, attempt, witness: witness);
+      if (file == null) return;
+      if (witness != null && witness.suspended) {
+        await witness.untilForeground();
+      }
+      if (!context.mounted) {
+        attempt.canceled();
+        return;
+      }
+      attempt.complete(
+        await openDownloadedFile(
+          file,
+          tmpKey,
+          onStage: attempt.stage,
+          isStillActive: () =>
+              context.mounted && !(witness?.suspended ?? false),
+          onError: () =>
+              toast.show(l10n.couldNotOpenFile, tone: AppToastTone.error),
+        ),
+      );
+    } finally {
+      witness?.dispose();
+      _inFlightAttachmentOpens.remove(tmpKey);
+    }
   }
 
   bool get isAttachmentSmallEnough {

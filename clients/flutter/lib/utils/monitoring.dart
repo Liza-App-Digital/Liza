@@ -23,6 +23,7 @@ import 'package:liza/utils/push_report_outbox.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/push_incident_exporter.dart';
 import 'package:liza/utils/notification_health.dart';
+import 'package:liza/utils/ui_responsiveness_monitor.dart';
 
 /// Мониторинг ошибок клиента Liza поверх Sentry-совместимого бэкенда (GlitchTip).
 ///
@@ -126,6 +127,16 @@ abstract final class Monitoring {
       options.beforeBreadcrumb = filterBreadcrumb;
     });
     _active = true;
+    if (PlatformInfos.isIOS || PlatformInfos.isMacOS) {
+      UiResponsivenessMonitor.instance
+        ..onPauseRecorded = (record) {
+          breadcrumb(
+            'app.lifecycle',
+            'ui_pause:${record.classification.name}:${record.durationMs}ms',
+          );
+        }
+        ..start(desktop: PlatformInfos.isMacOS);
+    }
     AvatarStats.instance.onBurst = (reason) =>
         reportAvatarIssue(reason: reason);
     try {
@@ -784,6 +795,7 @@ abstract final class Monitoring {
       // Счётчики шифрования — тегами, не в title: title — ключ группировки,
       // числа в нём размножили бы heartbeat на тысячи issue.
       final e2ee = await SessionHealthMetrics.take(prefs);
+      final ui = await UiResponsivenessMonitor.takePersisted(prefs);
       Sentry.captureMessage(
         '$healthPrefix build=$currentBuild env=${AppConfig.monitoringEnv}',
         level: SentryLevel.info,
@@ -791,6 +803,13 @@ abstract final class Monitoring {
           scope.setTag('liza.category', 'health');
           scope.setTag('liza.e2ee_received', '${e2ee.received}');
           scope.setTag('liza.e2ee_utd', '${e2ee.utd}');
+          scope.setTag('liza.ui_active_ms', '${ui.activeUsageMs}');
+          scope.setTag('liza.ui_active_hangs', '${ui.activeHangCount}');
+          scope.setTag('liza.ui_max_active_pause_ms', '${ui.maxActivePauseMs}');
+          scope.setTag(
+            'liza.ui_sleep_bg_pauses',
+            '${ui.sleepOrBackgroundCount}',
+          );
         },
       );
       await prefs.setInt(_healthLastBuildKey, currentBuild);

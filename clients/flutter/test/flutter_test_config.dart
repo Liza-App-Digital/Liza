@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:alchemist/alchemist.dart';
 import 'package:liza/pages/chat/events/audio_prefetch.dart';
 import 'package:liza/utils/http_stack.dart';
+import 'package:liza/utils/network_recovery_trigger.dart';
+import 'package:liza/utils/pending_outbox_store.dart';
+import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/unseen_messages.dart';
 import 'package:liza/widgets/user_avatar.dart';
 
@@ -15,6 +18,9 @@ import 'package:liza/widgets/user_avatar.dart';
 // по ОС) отключены: они хрупки к версии ОС/рендера и дают ложные падения.
 Future<void> testExecutable(FutureOr<void> Function() testMain) {
   UnseenProjectionSubscription.initialHydration = false;
+  ReadReceiptOutbox.enableDueTimer = false;
+  NetworkRecoveryTrigger.desktopEnabledOverride = false;
+  PendingOutboxStore.enabledInTests = false;
   AudioPrefetch.enabled = false;
   UserAvatar.autoResolveProfiles = false;
   // Хост-тесты — на Dart-стеке: его сеть TestWidgetsFlutterBinding глушит,

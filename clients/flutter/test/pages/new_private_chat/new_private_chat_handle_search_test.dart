@@ -28,7 +28,7 @@ import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/user_handle_service.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
 
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 const _sasha = '@user_f86a7e57:user.liza.ru';
 const _sashaRoute = '/client/v3/profile/%40user_f86a7e57%3Auser.liza.ru';
@@ -105,7 +105,7 @@ void main() {
   late Client client;
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient('user.liza.ru');
     // Локальный directory про человека с другого инстанса не знает.
     _api(client).api['POST']!['/client/v3/user_directory/search'] = (_) => {
       'results': <Map<String, Object?>>[],

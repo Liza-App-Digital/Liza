@@ -11,7 +11,7 @@ import 'package:liza/pages/new_private_chat/new_private_chat_view.dart';
 import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/pages/new_private_chat/qr_scanner_modal.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
-import 'package:liza/utils/channel_handle.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/platform_infos.dart';
@@ -41,53 +41,73 @@ class NewPrivateChatController extends State<NewPrivateChat> {
 
   static const Duration _coolDown = Duration(milliseconds: 500);
 
+  late Client _account;
+  late ValueNotifier<int> _rolesVersion;
+
+  @override
+  void initState() {
+    super.initState();
+    final matrix = Matrix.of(context);
+    _account = matrix.client;
+    _rolesVersion = matrix.userRoleService.rolesVersion
+      ..addListener(_checkAccount);
+  }
+
+  void _checkAccount() {
+    if (!mounted || identical(_account, Matrix.of(context).client)) return;
+    _account = Matrix.of(context).client;
+    controller.clear();
+    searchUsers();
+  }
+
   @override
   void dispose() {
+    _rolesVersion.removeListener(_checkAccount);
     _searchCoolDown?.cancel();
     controller.dispose();
     textFieldFocus.dispose();
     super.dispose();
   }
 
-  void searchUsers([String? input]) async {
-    final searchTerm = input ?? controller.text;
+  void searchUsers([String? input]) {
+    final searchTerm = (input ?? controller.text).trim();
+    final seq = ++_searchSeq;
+    _searchCoolDown?.cancel();
     if (searchTerm.isEmpty) {
-      _searchCoolDown?.cancel();
-      _searchSeq++;
-      setState(() {
-        searchResponse = _searchCoolDown = null;
-      });
+      setState(() => searchResponse = null);
       return;
     }
-
-    _searchCoolDown?.cancel();
+    final pending = Completer<PeopleAndBots>();
+    setState(() {
+      searchResponse = pending.future;
+    });
     _searchCoolDown = Timer(_coolDown, () {
-      final seq = ++_searchSeq;
-      setState(() {
-        searchResponse = _searchUser(searchTerm, seq);
-      });
+      pending.complete(_searchUser(searchTerm, seq));
     });
   }
 
   Future<PeopleAndBots> _searchUser(String searchTerm, int seq) async {
     final matrix = Matrix.of(context);
     final client = matrix.client;
+    bool current() =>
+        mounted && seq == _searchSeq && identical(matrix.client, client);
+    final addressQuery = isAddressQuery(searchTerm);
+    if (addressQuery && !isFullUserAddress(searchTerm)) {
+      return const PeopleAndBots();
+    }
 
-    // Поиск по ПРЕФИКСУ @-ника — третий источник наравне с directory и
-    // федерацией, как на главном экране и в приглашении в группу: без него
-    // этот экран находил человека по нику только точным `@ник` (ветка
-    // resolve ниже), а набор по буквам не давал ничего (LABA-2552 /
-    // RL-user-handles AC-33). Стартует параллельно, сервис сам отдаёт
-    // пустой список на короткий запрос и любую ошибку.
+    // Публичный resolve ника служит для ссылок. В каталоге выдачу определяет
+    // только авторизованный поиск, включая точный ввод и вставку из буфера.
     final handleFuture = matrix.userHandleService.searchHandles(searchTerm);
     final local = await client.searchUserDirectory(searchTerm);
-    // Федеративный поиск по остальным инстансам — только от 2 символов
-    // (короче — слишком много шума/нагрузки на федерацию); локальный
-    // directory продолжает работать с 1 символа, как раньше.
+    if (!current()) return const PeopleAndBots();
+    // Расширенный поиск внутри своего справочника работает от двух символов,
+    // локальный directory — от одного.
     final federated = searchTerm.length >= 2
         ? await matrix.federatedUserSearchService.searchUsers(searchTerm)
         : const <FederatedUserEntry>[];
     final handleMatches = await handleFuture;
+    if (!current()) return const PeopleAndBots();
     final profiles = mergeSearchResults(
       local: local.results,
       federated: [
@@ -98,32 +118,15 @@ class NewPrivateChatController extends State<NewPrivateChat> {
       ],
     );
 
-    if (searchTerm.isValidMatrixIdStrict() &&
-        searchTerm.sigil == '@' &&
-        !profiles.any((profile) => profile.userId == searchTerm)) {
-      profiles.add(Profile(userId: searchTerm));
-    } else if (searchTerm.startsWith('@') && !searchTerm.contains(':')) {
-      // Вставленный @-ник (скопирован из диалога/списка участников — см.
-      // userIdentifier) без `:server` НЕ проходит isValidMatrixId выше и
-      // без этой ветки молча пропадал бы из результатов — регресс
-      // «скопировал → вставил → не нашлось». Точный резолв дополняет
-      // префиксный поиск выше: тот может быть недоступен (401 без токена,
-      // короткий запрос), а резолв — публичный.
-      final candidate = normalizeChannelHandle(searchTerm.substring(1));
-      if (validateChannelHandle(candidate) == null) {
-        final mxid = await matrix.userHandleService.resolve(candidate);
-        if (mxid != null &&
-            !profiles.any((profile) => profile.userId == mxid)) {
-          matrix.userHandleService.rememberHandle(mxid, candidate);
-          profiles.add(Profile(userId: mxid));
-        }
-      }
-    }
-
-    // Имя и аватар для находок без профиля (ник / MXID) — общим хелпером с
-    // коротким таймаутом; раньше точный резолв ждал getProfileFromUserId с
-    // дефолтными 30 с, а префиксные находки не гидратировались вовсе.
-    final hydrated = await hydrateProfilesWithoutDisplayName(client, profiles);
+    final scoped = profiles.where((profile) {
+      final id = profile.userId;
+      return (!addressQuery || id == searchTerm) &&
+          (sameUserDirectory(client.userID, id) ||
+              isAgentAddress(id) ||
+              matrix.isAiUser(id));
+    }).toList();
+    final hydrated = await hydrateProfilesWithoutDisplayName(client, scoped);
+    if (!current()) return const PeopleAndBots();
 
     PeopleAndBots partition() => partitionPeopleAndBots(
       hydrated,
@@ -139,7 +142,7 @@ class NewPrivateChatController extends State<NewPrivateChat> {
     await waitForRolesBounded(
       matrix.userRoleService.fetchRoles(hydrated.map((p) => p.userId)),
       onLate: () {
-        if (!mounted || seq != _searchSeq) return;
+        if (!current()) return;
         // Блочное тело: стрелка вернула бы Future, а setState такое запрещает.
         setState(() {
           searchResponse = Future.value(partition());
@@ -147,7 +150,7 @@ class NewPrivateChatController extends State<NewPrivateChat> {
       },
     );
 
-    return partition();
+    return current() ? partition() : const PeopleAndBots();
   }
 
   void inviteAction() => LizaShare.shareInviteLink(context);

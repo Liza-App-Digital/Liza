@@ -11,7 +11,8 @@ import 'package:liza/utils/unread_count_fetch.dart';
 /// Проекция покрытия preview. UNKNOWN сохраняет прежний SDK fallback, но не
 /// становится доказательством прочтения для ACK или мониторинга.
 extension UnseenMessages on Room {
-  List<String> get _ownReadEventIds {
+  /// Собственные курсоры, уже дошедшие до SDK через `/sync`.
+  List<String> get _sdkOwnReadEventIds {
     final receipts = receiptState.global;
     final ids = <String>{
       if (receipts.ownPrivate != null) receipts.ownPrivate!.eventId,
@@ -24,6 +25,20 @@ extension UnseenMessages on Room {
     }
     if (ids.isEmpty && fullyRead.isNotEmpty) ids.add(fullyRead);
     return ids.toList();
+  }
+
+  /// Единый набор собственных доказанных курсоров чтения (SDK + HTTP 200 ACK).
+  /// Позволяет не проваливаться в `own_empty` при `sync_stall`, при этом
+  /// полное обнуление на `lastEvent` остаётся строго под `ConfirmedReadState.covers`.
+  List<String> get _ownReadEventIds {
+    final ids = _sdkOwnReadEventIds;
+    final acked = ConfirmedReadState.existing(client)?.acknowledgedCursorFor(
+      this,
+    );
+    if (acked != null && acked.isNotEmpty && !ids.contains(acked)) {
+      ids.add(acked);
+    }
+    return ids;
   }
 
   /// Какая ветка [unseenWithOverlay] держит «непрочитано» — для датчика точки
@@ -40,9 +55,12 @@ extension UnseenMessages on Room {
       return 'none';
     }
     if (last.senderId == client.userID) return 'none';
+    final sdkOwn = _sdkOwnReadEventIds;
     final own = _ownReadEventIds;
     if (own.isEmpty) return 'own_empty';
-    if (own.contains(last.eventId) || fullyRead == last.eventId) return 'none';
+    if (sdkOwn.contains(last.eventId) || fullyRead == last.eventId) {
+      return 'none';
+    }
     return UnseenOrderCache.lookup(this) == null ? 'sdk_fallback' : 'ordinal';
   }
 
@@ -50,10 +68,24 @@ extension UnseenMessages on Room {
       unseenWithOverlay(ConfirmedReadState.forClient(client));
 
   /// Своя квитанция, от которой сервер досчитывает число в строке списка.
+  ///
+  /// Если локальный HTTP 200 ACK новее застрявшего SDK-снимка (например,
+  /// пользователь прочитал `m1`, получил HTTP 200, а за время `sync_stall`
+  /// пришли `m2..m4` без эха квитанции), выбираем ACK `m1` — иначе серверный
+  /// дочёт стартовал бы от старого `m0` и завышал счётчик (4 вместо 3).
   String? get unreadCountAnchor {
+    final local = ConfirmedReadState.existing(client);
+    final acked = local?.acknowledgedCursorFor(this);
+    if (acked != null &&
+        acked.isNotEmpty &&
+        local!.isAcknowledgedNewerThanSdk(this)) {
+      return acked;
+    }
     final id = receiptState.global.latestOwnReceipt?.eventId;
     if (id != null && id.isNotEmpty) return id;
-    return fullyRead.isEmpty ? null : fullyRead;
+    if (fullyRead.isNotEmpty) return fullyRead;
+    if (acked != null && acked.isNotEmpty) return acked;
+    return null;
   }
 
   bool unseenWithOverlay(ConfirmedReadState? localRead) {
@@ -67,13 +99,19 @@ extension UnseenMessages on Room {
       return false;
     }
     if (last.senderId == client.userID) return false;
+    final sdkOwn = _sdkOwnReadEventIds;
     final own = _ownReadEventIds;
     if (own.isEmpty) return true;
-    if (own.contains(last.eventId) || fullyRead == last.eventId) return false;
+    if (sdkOwn.contains(last.eventId) || fullyRead == last.eventId) {
+      return false;
+    }
     return UnseenOrderCache.lookup(this) ?? hasNewMessages;
   }
 
   _OrderInput? get _orderInput {
+    if (ConfirmedReadState.existing(client)?.covers(this) == true) {
+      return null;
+    }
     final last = lastEvent;
     if (last == null ||
         !client.roomPreviewLastEvents.contains(last.type) ||
@@ -81,10 +119,14 @@ extension UnseenMessages on Room {
         last.isHiddenByNewsAudience) {
       return null;
     }
-    final own = _ownReadEventIds;
-    if (own.isEmpty ||
-        own.contains(last.eventId) ||
-        fullyRead == last.eventId) {
+    final sdkOwn = _sdkOwnReadEventIds;
+    final acked = ConfirmedReadState.existing(client)?.acknowledgedCursorFor(
+      this,
+    );
+    if ((sdkOwn.isEmpty && (acked == null || acked.isEmpty)) ||
+        sdkOwn.contains(last.eventId) ||
+        fullyRead == last.eventId ||
+        acked == last.eventId) {
       return null;
     }
     final receipts = receiptState.global;
@@ -98,6 +140,7 @@ extension UnseenMessages on Room {
           ? receipts.latestOwnReceipt?.eventId
           : null,
       fully: fullyRead,
+      acked: acked,
       preview: last.eventId,
       sender: last.senderId,
       type: last.type,
@@ -114,6 +157,7 @@ typedef _OrderInput = ({
   int? latestTs,
   String? legacy,
   String fully,
+  String? acked,
   String preview,
   String sender,
   String type,
@@ -159,10 +203,19 @@ abstract final class UnseenOrderCache {
     return entry.unseen;
   }
 
+  static bool _sameReceiptAnchors(_OrderInput a, _OrderInput b) =>
+      a.private == b.private &&
+      a.public == b.public &&
+      a.legacy == b.legacy &&
+      a.fully == b.fully &&
+      a.acked == b.acked;
+
   /// Число непрочитанных по локальной ленте. `known` — чтение для текущей
   /// квитанции и последнего события завершилось; `count == null` при `known` —
   /// квитанции в локальной ленте нет, нужен дочёт с сервера. До завершения
-  /// отдаётся прошлое число: новое сообщение не мигает точкой.
+  /// отдаётся прошлое число только если якоря квитанции не сдвинулись (новое
+  /// сообщение не мигает точкой, а после прочтения старое завышенное число не
+  /// всплывает).
   static ({bool known, int? count}) countFor(Room room) {
     final scope = _clients[room.client];
     if (scope == null || !scope.active || scope.user != room.client.userID) {
@@ -175,12 +228,24 @@ abstract final class UnseenOrderCache {
     final entry = state.request;
     final known =
         entry != null && entry.current && entry.settled && !entry.expired;
-    return (known: known, count: state.count);
+    if (known) return (known: true, count: state.count);
+    final currentInput = room._orderInput;
+    if (currentInput == null ||
+        entry == null ||
+        !_sameReceiptAnchors(entry.input, currentInput)) {
+      return (known: false, count: null);
+    }
+    return (known: false, count: state.count);
   }
 
   /// Самая новая своя квитанция, лежащая в локальной ленте.
   static String? _anchor(List<String> ids, _OrderInput input) {
-    final receipts = <String>{?input.private, ?input.public, ?input.legacy};
+    final receipts = <String>{
+      ?input.private,
+      ?input.public,
+      ?input.legacy,
+      ?input.acked,
+    };
     if (receipts.isEmpty && input.fully.isNotEmpty) receipts.add(input.fully);
     String? best;
     var bestIdx = -1;
@@ -235,7 +300,12 @@ abstract final class UnseenOrderCache {
   }
 
   static bool? _coverage(List<String> ids, _OrderInput input) {
-    final receipts = <String>{?input.private, ?input.public, ?input.legacy};
+    final receipts = <String>{
+      ?input.private,
+      ?input.public,
+      ?input.legacy,
+      ?input.acked,
+    };
     if (receipts.isEmpty && input.fully.isNotEmpty) receipts.add(input.fully);
     var unknown = false;
     for (final receipt in receipts) {
@@ -261,6 +331,10 @@ abstract final class UnseenOrderCache {
       return Future.value();
     }
     final previous = state.request;
+    if (previous != null && !_sameReceiptAnchors(previous.input, input)) {
+      // Сдвинулась собственная квитанция — старое завышенное число больше невалидно.
+      state.count = null;
+    }
     if (previous != null && previous.current) {
       if (room.notificationCount > 0 &&
           previous.countZero &&

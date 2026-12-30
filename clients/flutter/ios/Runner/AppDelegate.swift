@@ -214,20 +214,27 @@ private final class LifecycleMutedRegistrar: NSObject {
           let url = (rawPath != nil && !rawPath!.isEmpty)
             ? URL(fileURLWithPath: rawPath!)
             : FileManager.default.temporaryDirectory
-          do {
-            let values = try url.resourceValues(forKeys: [
-              .volumeAvailableCapacityForImportantUsageKey,
-              .volumeAvailableCapacityKey,
-            ])
-            if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
-              result(NSNumber(value: important))
-            } else if let avail = values.volumeAvailableCapacity, avail >= 0 {
-              result(NSNumber(value: avail))
-            } else {
-              result(nil)
+          // Дисковый statfs/resourceValues выносим с UIKit main thread (LABA-3370).
+          DispatchQueue.global(qos: .utility).async {
+            let freeBytes: NSNumber?
+            do {
+              let values = try url.resourceValues(forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey,
+              ])
+              if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
+                freeBytes = NSNumber(value: important)
+              } else if let avail = values.volumeAvailableCapacity, avail >= 0 {
+                freeBytes = NSNumber(value: avail)
+              } else {
+                freeBytes = nil
+              }
+            } catch {
+              freeBytes = nil
             }
-          } catch {
-            result(nil)
+            DispatchQueue.main.async {
+              result(freeBytes)
+            }
           }
         }
     }

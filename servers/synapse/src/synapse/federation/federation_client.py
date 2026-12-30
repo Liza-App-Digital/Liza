@@ -1464,7 +1464,9 @@ class FederationClient(FederationBase):
         """
 
         async def send_request(destination: str) -> JsonDict:
-            return await self._do_send_knock(destination, pdu)
+            result = await self._do_send_knock(destination, pdu)
+            # The successful send destination may differ from the make_knock host.
+            return {**result, EventContentFields.KNOCK_VIA: destination}
 
         return await self._try_destination_list(
             "send_knock", destinations, send_request

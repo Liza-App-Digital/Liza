@@ -16,6 +16,8 @@ import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_diagnostics.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/invite_target.dart' show isAgentAddress;
+import 'package:liza/utils/invite_with_timeout.dart';
 import 'package:liza/utils/mcp_connections.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/init_with_restore.dart';
@@ -174,6 +176,7 @@ abstract class ClientManager {
       clientName,
       httpClient: CustomHttpClient.createHTTPClient(
         androidSdkVersion: androidSdk,
+        clientTag: clientName,
       ),
       customImageResizer: safeResizeImage,
       verificationMethods: {
@@ -306,6 +309,23 @@ abstract class ClientManager {
       client.addCommand('invite', (args, stdout) async {
         if (args.room?.isDirectChat == true) {
           throw CommandException('Cannot invite users to a direct chat');
+        }
+        final room = args.room;
+        final userId = args.msg.split(' ').first;
+        if (room != null && !isAgentAddress(userId)) {
+          final locale = PlatformDispatcher.instance.locale;
+          final l10n = await lookupL10n(
+            L10n.delegate.isSupported(locale)
+                ? locale
+                : L10n.supportedLocales.first,
+          );
+          final reason = await room.invitationBlockReason(userId, l10n);
+          if (reason != null) throw CommandException(reason);
+          try {
+            return await originalInvite(args, stdout);
+          } on MatrixException {
+            throw CommandException(l10n.contactInviteFailed);
+          }
         }
         return originalInvite(args, stdout);
       });

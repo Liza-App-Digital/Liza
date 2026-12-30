@@ -33,47 +33,95 @@ class ScheduledMessagesPage extends StatefulWidget {
   State<ScheduledMessagesPage> createState() => _ScheduledMessagesPageState();
 }
 
-class _ScheduledMessagesPageState extends State<ScheduledMessagesPage> {
+class _ScheduledMessagesPageState extends State<ScheduledMessagesPage>
+    with WidgetsBindingObserver {
   late final _service = widget.service ?? ScheduledMessages(widget.room);
   List<ScheduledMessage>? _items;
   final _busy = <String>{};
   Timer? _timer;
   bool _loading = false;
+  bool _refreshQueued = false;
   bool _error = false;
+
+  static bool _isHidden(AppLifecycleState? state) =>
+      state == AppLifecycleState.paused ||
+      state == AppLifecycleState.hidden ||
+      state == AppLifecycleState.detached;
+
+  void _startPolling() {
+    if (_timer != null) return;
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
+  }
+
+  void _stopPolling() {
+    _timer?.cancel();
+    _timer = null;
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_refresh());
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
+    if (!_isHidden(WidgetsBinding.instance.lifecycleState)) {
+      _startPolling();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_isHidden(state)) {
+      _stopPolling();
+    } else if (state == AppLifecycleState.resumed) {
+      _startPolling();
+      unawaited(_refresh());
+    }
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _stopPolling();
     super.dispose();
   }
 
   Future<void> _refresh() async {
-    if (_loading) return;
+    if (_loading) {
+      _refreshQueued = true;
+      return;
+    }
     _loading = true;
+    final capturedService = _service;
+    final capturedRoomId = widget.room.id;
     try {
-      final items = await _service.list();
+      final items = await capturedService.list();
       items.sort(
         (a, b) => (a.sendAt ?? 9007199254740991).compareTo(
           b.sendAt ?? 9007199254740991,
         ),
       );
-      if (mounted) {
+      if (mounted &&
+          identical(capturedService, _service) &&
+          widget.room.id == capturedRoomId) {
         setState(() {
           _items = items;
           _error = false;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _error = true);
+      if (mounted &&
+          identical(capturedService, _service) &&
+          widget.room.id == capturedRoomId) {
+        setState(() => _error = true);
+      }
     } finally {
       _loading = false;
+      if (_refreshQueued && mounted) {
+        _refreshQueued = false;
+        if (!_isHidden(WidgetsBinding.instance.lifecycleState)) {
+          unawaited(_refresh());
+        }
+      }
     }
   }
 
@@ -456,37 +504,96 @@ class ScheduledQueueButton extends StatefulWidget {
   State<ScheduledQueueButton> createState() => _ScheduledQueueButtonState();
 }
 
-class _ScheduledQueueButtonState extends State<ScheduledQueueButton> {
-  late final _service = widget.service ?? ScheduledMessages(widget.room);
+class _ScheduledQueueButtonState extends State<ScheduledQueueButton>
+    with WidgetsBindingObserver {
+  late ScheduledMessages _service =
+      widget.service ?? ScheduledMessages(widget.room);
   int _count = 0;
   bool _loading = false;
+  bool _refreshQueued = false;
+  bool _pageOpen = false;
   Timer? _timer;
+
+  static bool _isHidden(AppLifecycleState? state) =>
+      state == AppLifecycleState.paused ||
+      state == AppLifecycleState.hidden ||
+      state == AppLifecycleState.detached;
+
+  void _startPolling() {
+    if (_timer != null || _pageOpen) return;
+    _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
+  }
+
+  void _stopPolling() {
+    _timer?.cancel();
+    _timer = null;
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     ScheduledMessages.changes.addListener(_refresh);
     unawaited(_refresh());
-    _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
+    if (!_isHidden(WidgetsBinding.instance.lifecycleState)) {
+      _startPolling();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScheduledQueueButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.room.id != widget.room.id ||
+        oldWidget.service != widget.service) {
+      _service = widget.service ?? ScheduledMessages(widget.room);
+      unawaited(_refresh());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_isHidden(state)) {
+      _stopPolling();
+    } else if (state == AppLifecycleState.resumed && !_pageOpen) {
+      _startPolling();
+      unawaited(_refresh());
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     ScheduledMessages.changes.removeListener(_refresh);
-    _timer?.cancel();
+    _stopPolling();
     super.dispose();
   }
 
   Future<void> _refresh() async {
-    if (_loading) return;
+    if (_loading) {
+      _refreshQueued = true;
+      return;
+    }
     _loading = true;
+    final capturedService = _service;
+    final capturedRoomId = widget.room.id;
     try {
-      final count = await _service.count();
-      if (mounted && count != _count) setState(() => _count = count);
+      final count = await capturedService.count();
+      if (mounted &&
+          identical(capturedService, _service) &&
+          widget.room.id == capturedRoomId &&
+          count != _count) {
+        setState(() => _count = count);
+      }
     } catch (_) {
       // Значок необязателен: при сбое сети остаётся прежнее значение.
     } finally {
       _loading = false;
+      if (_refreshQueued && mounted) {
+        _refreshQueued = false;
+        if (!_pageOpen && !_isHidden(WidgetsBinding.instance.lifecycleState)) {
+          unawaited(_refresh());
+        }
+      }
     }
   }
 
@@ -501,12 +608,23 @@ class _ScheduledQueueButtonState extends State<ScheduledQueueButton> {
         child: const Icon(Icons.schedule_outlined),
       ),
       onPressed: () async {
-        await openScheduledMessagesForRoom(
-          context,
-          widget.room,
-          service: widget.service,
-        );
-        unawaited(_refresh());
+        _pageOpen = true;
+        _stopPolling();
+        try {
+          await openScheduledMessagesForRoom(
+            context,
+            widget.room,
+            service: widget.service,
+          );
+        } finally {
+          _pageOpen = false;
+          if (mounted) {
+            if (!_isHidden(WidgetsBinding.instance.lifecycleState)) {
+              _startPolling();
+            }
+            unawaited(_refresh());
+          }
+        }
       },
     );
   }

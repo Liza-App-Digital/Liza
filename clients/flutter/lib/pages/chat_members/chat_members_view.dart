@@ -9,6 +9,7 @@ import 'package:liza/utils/access_admin_service.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
+import 'package:liza/utils/member_list_state.dart';
 import '../../widgets/layouts/max_width_body.dart';
 import '../../widgets/matrix.dart';
 import '../chat_details/participant_list_item.dart';
@@ -71,18 +72,16 @@ class ChatMembersView extends StatelessWidget {
     // Вычитаем ТОЛЬКО тех скрытых, кто РЕАЛЬНО состоит в комнате: room state
     // hidden_members не чистится при kick/leave — stale id скрытого, которого
     // потом кикнули, занижал бы счётчик (mJoinedMemberCount уже без него).
-    final myId = Matrix.of(context).client.userID ?? '';
     final hiddenIds = room.hiddenMemberIds;
-    final currentMemberIds = room.getParticipants().map((u) => u.id).toSet();
-    final hiddenForViewer = controller.showHiddenMembers
-        ? 0
-        : hiddenIds
-              .where((id) => id != myId && currentMemberIds.contains(id))
-              .length;
-    final rawRoomCount =
-        (room.summary.mJoinedMemberCount ?? 0) +
-        (room.summary.mInvitedMemberCount ?? 0);
-    final roomCount = (rawRoomCount - hiddenForViewer).clamp(0, rawRoomCount);
+    final roomCount = visibleJoinedCount(
+      joinedCount: room.summary.mJoinedMemberCount,
+      joinedIds: room
+          .getParticipants([Membership.join])
+          .map((u) => u.id)
+          .toSet(),
+      hiddenIds: controller.showHiddenMembers ? const [] : hiddenIds,
+      viewer: room.client.userID,
+    );
 
     final error = controller.error;
     final theme = Theme.of(context);
@@ -226,7 +225,7 @@ class ChatMembersView extends StatelessWidget {
                                       ),
                                     Membership.knock => L10n.of(
                                       context,
-                                    ).knocking,
+                                    ).chatJoinRequests,
                                     Membership.leave =>
                                       controller.isCompanyRoom
                                           ? L10n.of(context).leftTheCompany

@@ -5,7 +5,7 @@
 //
 // Покрываемые AC (tests/registry/RL-search-people-vs-bots-sections.md):
 //   AC-1 два раздела в одном списке на этом экране.
-//   AC-2 человек / федеративный человек — «Люди»; бот по роли ai, бот
+//   AC-2 люди из своего каталога — «Люди»; бот по роли ai, бот
 //        liza-bot-api по домену, ИИ — «Агенты».
 //   AC-3 только люди → заголовка «Агенты» нет.
 //   AC-4 роли пришли позже 1,5 с → бот переезжает в «Агенты».
@@ -25,7 +25,7 @@ import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/widgets/search_people_bots_sections.dart';
 
 import '../../utils/search_sections_stubs.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 // Групповой чат: в личном экран приглашения закрыт (defa8482c), а комнаты
 // фейкового клиента — личные.
@@ -33,9 +33,9 @@ const _roomId = '!invite-group:example.com';
 
 const _directory = {
   '@anna:example.com': 'Анна kot',
-  '@ivan:nadezhda.liza.ru': 'Иван kot',
+  '@ivan:example.com': 'Иван kot',
   '@shop_bot:bots.liza.ru': 'Магазин kot',
-  '@cup_bot:liza.cyber-agro.ru': 'Кубок kot',
+  '@cup_bot:example.com': 'Кубок kot',
   '@zed:example.com': 'Зед zed',
 };
 
@@ -43,7 +43,7 @@ void main() {
   late Client client;
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient('example.com');
     client.rooms.add(Room(id: _roomId, client: client));
     stubUserDirectory(client, _directory);
     // В личной группе при недоступном списке агентов раздел определяет
@@ -97,10 +97,7 @@ void main() {
     // AC:RL-search-people-vs-bots-sections/2
     'приглашение: люди под «Люди», боты и ИИ под «Агенты»',
     (tester) async {
-      final roles = StubRoleService(
-        client,
-        serverAi: {'@cup_bot:liza.cyber-agro.ru'},
-      );
+      final roles = StubRoleService(client, serverAi: {'@cup_bot:example.com'});
       await tester.runAsync(() => search(tester, roles, 'kot'));
 
       expect(find.text('Люди'), findsOneWidget);
@@ -133,10 +130,8 @@ void main() {
     // AC:RL-search-people-vs-bots-sections/4
     'приглашение: роли пришли позже таймаута → бот переезжает к ботам',
     (tester) async {
-      final roles = StubRoleService(
-        client,
-        serverAi: {'@cup_bot:liza.cyber-agro.ru'},
-      )..hold = true;
+      final roles = StubRoleService(client, serverAi: {'@cup_bot:example.com'})
+        ..hold = true;
       await tester.runAsync(() => search(tester, roles, 'kot', waitMs: 2400));
 
       // Выдача показана по таймауту, роль ещё в пути — бот пока среди людей.

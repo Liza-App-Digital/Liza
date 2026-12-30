@@ -115,10 +115,12 @@ class DemoAuthService {
   /// повторить вызов с выбранным [serverName].
   Future<DemoAuthCompleteResult> complete({
     required String ticket,
+    String? inviteCode,
     String? serverName,
   }) async {
     final body = await _post('/complete', {
       'ticket': ticket,
+      if (inviteCode != null) 'invite_code': inviteCode,
       if (serverName != null && serverName.isNotEmpty)
         'server_name': serverName,
     });

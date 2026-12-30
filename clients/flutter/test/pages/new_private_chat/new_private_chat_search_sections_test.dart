@@ -1,3 +1,4 @@
+// ledger:RL-chat-invite-target
 // ledger:RL-search-people-vs-bots-sections
 //
 // Экран «Новый личный чат» на РЕАЛЬНОМ виджете (NewPrivateChat →
@@ -7,7 +8,7 @@
 //
 // Покрываемые AC (tests/registry/RL-search-people-vs-bots-sections.md):
 //   AC-1 два раздела в одном списке на этом экране.
-//   AC-2 человек / федеративный человек — под «Люди»; бот liza-bot-api,
+//   AC-2 люди из своего каталога — под «Люди»; бот liza-bot-api,
 //        бот по роли ai, ИИ liza, BotFather — под «Агенты», Лиза первая.
 //   AC-3 только люди → заголовка «Агенты» нет.
 //   AC-4 роли пришли позже 1,5 с → бот переезжает в «Агенты»; ответ
@@ -27,13 +28,14 @@ import 'package:liza/pages/new_private_chat/new_private_chat.dart';
 import 'package:liza/widgets/search_people_bots_sections.dart';
 
 import '../../utils/search_sections_stubs.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 const _directory = {
   '@anna:example.com': 'Анна kot',
-  '@ivan:nadezhda.liza.ru': 'Иван kot',
+  '@ivan:example.com': 'Иван kot',
+  '@ivan:external.example': 'Внешний kot',
   '@shop_bot:bots.liza.ru': 'Магазин kot',
-  '@cup_bot:liza.cyber-agro.ru': 'Кубок kot',
+  '@cup_bot:example.com': 'Кубок kot',
   '@botfather:bots.liza.ru': 'BotFather kot',
   '@liza:bots.liza.ru': 'Лиза kot',
   '@zed:example.com': 'Зед zed',
@@ -43,7 +45,7 @@ void main() {
   late Client client;
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient('example.com');
     stubUserDirectory(client, _directory);
   });
 
@@ -95,7 +97,7 @@ void main() {
       (tester) async {
     final roles = StubRoleService(
       client,
-      serverAi: {'@cup_bot:liza.cyber-agro.ru'},
+      serverAi: {'@cup_bot:example.com'},
     );
     await tester.runAsync(() async {
       await pumpScreen(tester, roles);
@@ -111,6 +113,7 @@ void main() {
       lessThan(topOf(tester, find.byKey(botsAndAiSectionKey))),
       reason: '«Люди» — первым разделом',
     );
+    expect(find.text('Внешний kot'), findsNothing);
     for (final human in ['Анна kot', 'Иван kot']) {
       expectInSection(tester, human, peopleSectionKey);
     }
@@ -148,7 +151,7 @@ void main() {
       (tester) async {
     final roles = StubRoleService(
       client,
-      serverAi: {'@cup_bot:liza.cyber-agro.ru'},
+      serverAi: {'@cup_bot:example.com'},
     )..hold = true;
     await tester.runAsync(() async {
       await pumpScreen(tester, roles);
@@ -158,7 +161,7 @@ void main() {
       await settle(tester, 1700);
     });
 
-    // Роль ещё не пришла: бот на чужом домене временно среди людей, но
+    // Роль ещё не пришла: бот на домене компании временно среди людей, но
     // выдача уже показана — поиск не висит на медленном каталоге ролей.
     expect(find.text('Кубок kot'), findsOneWidget);
     expectInSection(tester, 'Кубок kot', peopleSectionKey);
@@ -178,7 +181,7 @@ void main() {
       (tester) async {
     final roles = StubRoleService(
       client,
-      serverAi: {'@cup_bot:liza.cyber-agro.ru'},
+      serverAi: {'@cup_bot:example.com'},
     )..hold = true;
     await tester.runAsync(() async {
       await pumpScreen(tester, roles);
@@ -212,4 +215,24 @@ void main() {
     expect(find.text('Зед zed'), findsOneWidget);
     expect(find.text('Анна kot'), findsNothing);
   });
+
+  testWidgets(
+    'А1 сервер без ответа или чужой адрес не создают карточку [AC:RL-chat-invite-target/11]',
+    (tester) async {
+      final roles = StubRoleService(client);
+      await tester.runAsync(() async {
+        await pumpScreen(tester, roles);
+        for (final query in [
+          '@ivan:external.example',
+          '@missing:example.com',
+        ]) {
+          await tester.enterText(find.byType(TextField), query);
+          await settle(tester, 850);
+          await settle(tester, 250);
+          expect(find.byKey(ValueKey(query)), findsNothing);
+          expect(find.byKey(peopleSectionKey), findsNothing);
+        }
+      });
+    },
+  );
 }

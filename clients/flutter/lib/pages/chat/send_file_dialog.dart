@@ -127,6 +127,10 @@ class SendFileDialog extends StatefulWidget {
   /// ни один файл (композер чата).
   final ValueChanged<String>? onUnsentText;
 
+  /// Необязательный обработчик повторного выбора файлов при потере доступа
+  /// к Blob/временному файлу (LABA-3374 P1-8).
+  final VoidCallback? onRePickFiles;
+
   /// Открыть ленту превью у КОНЦА (плитка «+» видна) — ставит `_addMore`
   /// (LABA-2631).
   final bool scrollToEndOnOpen;
@@ -160,6 +164,7 @@ class SendFileDialog extends StatefulWidget {
     this.compress = true,
     this.initialCaption,
     this.onUnsentText,
+    this.onRePickFiles,
     this.scrollToEndOnOpen = false,
     this.pasteboardReader = const SystemPasteboardReader(),
     this.moreImagesPicker = selectMoreImages,
@@ -619,10 +624,43 @@ class SendFileDialogState extends State<SendFileDialog> {
       if (mounted) {
         Navigator.of(context, rootNavigator: false).pop();
       }
+      final outerContext = widget.outerContext;
+      final room = widget.room;
+      final inReplyTo = widget.inReplyTo;
+      final threadLastEventId = widget.threadLastEventId;
+      final threadRootEventId = widget.threadRootEventId;
+      final compress = _compress;
+      final onUnsentText = widget.onUnsentText;
+      final moreFilesPicker = widget.moreFilesPicker;
+      final rePickCallback =
+          widget.onRePickFiles ??
+          () async {
+            if (!outerContext.mounted) return;
+            final picked = await moreFilesPicker(
+              outerContext,
+              AppConfig.maxAttachmentsPerSend,
+            );
+            if (picked.isEmpty || !outerContext.mounted) return;
+            await showAdaptiveDialog(
+              context: outerContext,
+              builder: (_) => SendFileDialog(
+                files: picked,
+                room: room,
+                inReplyTo: inReplyTo,
+                outerContext: outerContext,
+                threadLastEventId: threadLastEventId,
+                threadRootEventId: threadRootEventId,
+                compress: compress,
+                initialCaption: captionText.isEmpty ? null : captionText,
+                onUnsentText: onUnsentText,
+              ),
+            );
+          };
       await executeAttachmentSend(
         room: widget.room,
         files: filesSnapshot,
         compress: _compress,
+        onRePickFiles: rePickCallback,
         groupMedia: _groupMedia,
         captionText: captionText,
         scaffoldMessenger: scaffoldMessenger,
@@ -645,8 +683,8 @@ class SendFileDialogState extends State<SendFileDialog> {
         host: host,
         error: e,
       );
-      final trailingText = splitCaption(captionText).trailingText;
-      if (trailingText != null) widget.onUnsentText?.call(trailingText);
+      final fullCaption = captionText.trim();
+      if (fullCaption.isNotEmpty) widget.onUnsentText?.call(fullCaption);
       dismissActiveAppToast();
       showAppToastFromHost(
         overlay: toastOverlay,
@@ -821,6 +859,7 @@ Future<void> executeAttachmentSend({
   String? threadRootEventId,
   String? threadLastEventId,
   ValueChanged<String>? onUnsentText,
+  VoidCallback? onRePickFiles,
   Map<int, MatrixImageFile?> videoThumbnails = const {},
   Map<int, VideoSendMeta> videoMetas = const {},
 }) async {
@@ -926,8 +965,16 @@ Future<void> executeAttachmentSend({
 
     UploadProgressTracker.instance.claimForSeries(txids);
 
-    final clientConfig = await client.getConfig();
-    final maxUploadSize = clientConfig.mUploadSize ?? 100 * 1000 * 1000;
+    var maxUploadSize = 100 * 1000 * 1000;
+    try {
+      final clientConfig = await client.getConfig();
+      maxUploadSize = clientConfig.mUploadSize ?? maxUploadSize;
+    } catch (e) {
+      Logs().w(
+        '[send-file] getConfig недоступен, использую лимит по умолчанию: '
+        '${e.runtimeType}',
+      );
+    }
 
     var preparedSources = await convertHeicFiles(sources);
     if (compress) {
@@ -947,7 +994,29 @@ Future<void> executeAttachmentSend({
       final txid = txids[index];
       MatrixFile file;
       MatrixImageFile? thumbnail;
-      final length = await xfile.length();
+      late final int length;
+      try {
+        length = await xfile.length();
+      } catch (e) {
+        if (!isFileAccessLostError(e)) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          try {
+            length = await xfile.length();
+          } catch (e2) {
+            throw AttachmentStageException(
+              stage: AttachmentSendStage.read,
+              cause: e2,
+              accessLost: isFileAccessLostError(e2),
+            );
+          }
+        } else {
+          throw AttachmentStageException(
+            stage: AttachmentSendStage.read,
+            cause: e,
+            accessLost: true,
+          );
+        }
+      }
       final mimeType = resolveXFileMime(xfile);
       final isVideo = mimeType != null && mimeType.startsWith('video');
       final isGif = !isVideo && isGifXFile(xfile);
@@ -1003,7 +1072,36 @@ Future<void> executeAttachmentSend({
         if (length > maxUploadSize) {
           throw FileTooBigMatrixException(length, maxUploadSize);
         }
-        final bytes = await xfile.readAsBytes();
+        late final Uint8List bytes;
+        try {
+          bytes = await xfile.readAsBytes();
+        } catch (e) {
+          if (!isFileAccessLostError(e)) {
+            await Future<void>.delayed(const Duration(milliseconds: 150));
+            try {
+              bytes = await xfile.readAsBytes();
+            } catch (e2) {
+              throw AttachmentStageException(
+                stage: AttachmentSendStage.read,
+                cause: e2,
+                accessLost: isFileAccessLostError(e2),
+              );
+            }
+          } else {
+            throw AttachmentStageException(
+              stage: AttachmentSendStage.read,
+              cause: e,
+              accessLost: true,
+            );
+          }
+        }
+        if (bytes.isEmpty && length > 0) {
+          throw AttachmentStageException(
+            stage: AttachmentSendStage.read,
+            cause: EmptyMediaBytesException(length),
+            accessLost: true,
+          );
+        }
         if (isGif) {
           final gif = await prepareGifForSending(bytes, name: xfile.name);
           file = gif.file;
@@ -1141,36 +1239,54 @@ Future<void> executeAttachmentSend({
       }
     }
 
+    final settledIndices = <int>{};
     final result = await AlbumSendSeries<_PreparedAttachment>(
       count: preparedSources.length,
       prepare: prepare,
       upload: upload,
       sizeOf: (p) => p.file.bytes.length,
       isCancelled: (i) => UploadProgressTracker.instance.isCancelled(txids[i]),
-      waitForReconnect: () => _waitForReconnect(client),
-      onSent: (i) => UploadProgressTracker.instance
-        ..reportSent(txids[i])
-        ..unregister(txids[i]),
+      waitForReconnect: () => _waitForReconnect(
+        client,
+        // Проверяем отмену только среди НЕзавершённых элементов альбома, чтобы
+        // уже отправленные файлы не удерживали ожидание на 5 минут (LABA-3374 P2).
+        allCancelled: () => Iterable<int>.generate(txids.length)
+            .where((i) => !settledIndices.contains(i))
+            .every((i) => UploadProgressTracker.instance.isCancelled(txids[i])),
+      ),
+      onSent: (i) {
+        settledIndices.add(i);
+        UploadProgressTracker.instance
+          ..reportSent(txids[i])
+          ..unregister(txids[i]);
+      },
       onPrepareFailed: (i, e) {
+        settledIndices.add(i);
         prepareFailures.add(e);
+        final stage = e is AttachmentStageException
+            ? e.stage.name
+            : 'prepare';
         Monitoring.breadcrumb(
           'send',
-          'prepare-fail kind=${classifySendErrorCause(e).name}',
+          '$stage-fail kind=${classifySendErrorCause(e).name}',
         );
         UploadProgressTracker.instance
-          ..reportFailed(txids[i], 'prepare')
+          ..reportFailed(txids[i], stage)
           ..unregister(txids[i]);
       },
       onUploadFailed: (i, e, kind) {
         UploadProgressTracker.instance
           ..reportError(txids[i], _uploadErrorReason(e, l10n))
-          ..reportErrorKind(txids[i], kind)
-          ..reportFailed(txids[i], kind.name);
+          ..reportErrorKind(txids[i], kind);
         uploadFailures.add(e);
         Monitoring.breadcrumb(
           'send',
           'upload-fail kind=${classifySendErrorCause(e).name}',
         );
+      },
+      onUploadFinalFailed: (i, e, kind) {
+        settledIndices.add(i);
+        UploadProgressTracker.instance.reportFailed(txids[i], kind.name);
       },
       onWaiting: (indices) {
         for (final i in indices) {
@@ -1182,6 +1298,7 @@ Future<void> executeAttachmentSend({
         banner?.update(l10n.uploadWaitingForNetwork);
       },
       onCancelled: (i) async {
+        settledIndices.add(i);
         final txid = txids[i];
         if (!notHandedToSdk.contains(txid)) {
           final pending = await room.getEventById(txid);
@@ -1193,9 +1310,9 @@ Future<void> executeAttachmentSend({
     ).run();
     banner?.dismiss();
 
+    final anySent = result.outcomes.contains(SeriesItemOutcome.sent);
     final text = trailingText;
     if (text != null) {
-      final anySent = result.outcomes.contains(SeriesItemOutcome.sent);
       if (anySent) {
         await room.sendTextEvent(
           text,
@@ -1208,6 +1325,10 @@ Future<void> executeAttachmentSend({
         onUnsentText?.call(text);
       }
       trailingText = null;
+    } else if (!anySent && caption.isNotEmpty && result.notSent > 0) {
+      // Если ни один файл не ушёл (например, утрачен доступ к файлу при чтении
+      // в Web/iPhone), возвращаем полную подпись в композер (LABA-3374 AC #2).
+      onUnsentText?.call(caption);
     }
 
     if (result.notSent > 0) {
@@ -1216,8 +1337,13 @@ Future<void> executeAttachmentSend({
           : prepareFailures.isNotEmpty
           ? prepareFailures.first
           : null;
+      final failureReason = uploadFailures.isNotEmpty
+          ? 'upload'
+          : (firstError is AttachmentStageException
+                ? firstError.stage.name
+                : 'prepare');
       Monitoring.reportMediaSendFailure(
-        reason: uploadFailures.isNotEmpty ? 'upload' : 'prepare',
+        reason: failureReason,
         kind: firstError == null
             ? 'unknown'
             : classifySendErrorCause(firstError).name,
@@ -1242,12 +1368,17 @@ Future<void> executeAttachmentSend({
             '${result.retryable > 0 ? ' ${l10n.albumNotSentRetryHint}' : ''}'
             '$reason';
       }
+      final hasAccessLost = prepareFailures.any(
+        (e) => e is AttachmentStageException && e.accessLost,
+      );
       showAppToastFromHost(
         overlay: overlay,
         fallbackMessenger: scaffoldMessenger,
         message: message,
         tone: AppToastTone.error,
         duration: const Duration(seconds: 6),
+        actionLabel: hasAccessLost && onRePickFiles != null ? l10n.retry : null,
+        onAction: hasAccessLost ? onRePickFiles : null,
       );
     }
   } catch (e) {
@@ -1258,8 +1389,8 @@ Future<void> executeAttachmentSend({
       host: host,
       error: e,
     );
-    final text = trailingText;
-    if (text != null) onUnsentText?.call(text);
+    final restoredCaption = trailingText ?? captionText.trim();
+    if (restoredCaption.isNotEmpty) onUnsentText?.call(restoredCaption);
     banner?.dismiss();
     showAppToastFromHost(
       overlay: overlay,
@@ -1601,12 +1732,27 @@ class _PreparedAttachment {
   });
 }
 
-Future<bool> _waitForReconnect(Client client) async {
+Future<bool> _waitForReconnect(
+  Client client, {
+  bool Function()? allCancelled,
+  Duration maxWait = const Duration(minutes: 5),
+}) async {
   if (!client.isLogged()) return false;
+  if (allCancelled?.call() ?? false) return false;
   final result = Completer<bool>();
+  final deadline = Timer(maxWait, () {
+    if (!result.isCompleted) result.complete(false);
+  });
+  final cancelPoll = allCancelled == null
+      ? null
+      : Timer.periodic(const Duration(seconds: 2), (_) {
+          if (allCancelled() && !result.isCompleted) {
+            result.complete(false);
+          }
+        });
   final syncSub = client.onSyncStatus.stream.listen((update) {
     if (update.status == SyncStatus.finished && !result.isCompleted) {
-      result.complete(true);
+      result.complete(!(allCancelled?.call() ?? false));
     }
   });
   final loginSub = client.onLoginStateChanged.stream.listen((state) {
@@ -1617,21 +1763,26 @@ Future<bool> _waitForReconnect(Client client) async {
   try {
     return await result.future;
   } finally {
+    deadline.cancel();
+    cancelPoll?.cancel();
     await syncSub.cancel();
     await loginSub.cancel();
   }
 }
 
 String _uploadErrorReason(Object e, L10n l10n) {
-  if (e is EmptyMediaBytesException) {
+  final inner = e is AttachmentStageException ? e.cause : e;
+  if (inner is EmptyMediaBytesException) {
     return l10n.couldNotReadFileTooLargeForBrowser;
   }
-  if (e is FileTooBigMatrixException) return l10n.uploadFileTooLargeForServer;
-  if (e is MatrixException) {
-    if (e.error == MatrixError.M_TOO_LARGE) {
+  if (inner is FileTooBigMatrixException) {
+    return l10n.uploadFileTooLargeForServer;
+  }
+  if (inner is MatrixException) {
+    if (inner.error == MatrixError.M_TOO_LARGE) {
       return l10n.uploadFileTooLargeForServer;
     }
-    final message = e.errorMessage;
+    final message = inner.errorMessage;
     return message.isNotEmpty ? message : l10n.couldNotSendMessage;
   }
   return l10n.couldNotSendMessage;

@@ -396,12 +396,22 @@ void main() {
         httpClient: MockClient(
           (_) async => http.Response(
             jsonEncode({
+              'status': 'already_joined',
+              'room_id': room.id,
+              'room_name': isSpace ? 'Лаба' : 'Проект',
+              'account_type': 'company',
+              'account_mxid': client.userID,
+              'company_id': mainId(),
+              'company_name': 'Лаба',
+              'target_kind': isSpace ? 'space' : 'group',
+              'action': isSpace ? 'join_company' : 'join_chat',
               'code': 'abc',
               'url': 'https://x.test/i/abc',
               'created_at': '2026-12-22T00:00:00Z',
               'created_by_mxid': client.userID,
             }),
             200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
           ),
         ),
       );
@@ -421,7 +431,7 @@ void main() {
       expect(find.text('https://x.test/i/abc'), findsOneWidget);
       expect(
         find.textContaining(
-          isSpace ? 'может вступить в компанию' : 'может вступить в чат',
+          isSpace ? 'сможет вступить в компанию' : 'сможет вступить только в этот чат',
         ),
         findsOneWidget,
       );

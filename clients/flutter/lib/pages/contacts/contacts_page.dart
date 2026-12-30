@@ -11,6 +11,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -78,10 +79,16 @@ class _ContactsPageState extends State<ContactsPage> {
   List<_ContactEntry> _onLiza = const [];
   List<_ContactEntry> _toInvite = const [];
   CancelableOperation<Map<String, String>>? _lookupOp;
+  late Client _account;
+  late ValueNotifier<int> _rolesVersion;
 
   @override
   void initState() {
     super.initState();
+    final matrix = Matrix.of(context);
+    _account = matrix.client;
+    _rolesVersion = matrix.userRoleService.rolesVersion
+      ..addListener(_checkAccount);
     // Разрешение спрашиваем ЛЕНИВО — при открытии экрана, а не на ремаунт
     // ChatList (иначе системный диалог всплывал бы на каждый ремаунт).
     if (widget.useDeviceContacts) {
@@ -91,20 +98,35 @@ class _ContactsPageState extends State<ContactsPage> {
 
   @override
   void dispose() {
+    _rolesVersion.removeListener(_checkAccount);
     _lookupOp?.cancel();
     super.dispose();
   }
 
+  void _checkAccount() {
+    if (!mounted || identical(_account, Matrix.of(context).client)) return;
+    _lookupOp?.cancel();
+    setState(() {
+      _account = Matrix.of(context).client;
+      _stage = _Stage.loading;
+      _onLiza = _toInvite = const [];
+    });
+    if (widget.useDeviceContacts) _load();
+  }
+
   Future<void> _load() async {
-    final granted = await FlutterContacts.requestPermission(readonly: true);
     if (!mounted) return;
+    final client = _account;
+    bool current() => mounted && identical(_account, client);
+    final granted = await FlutterContacts.requestPermission(readonly: true);
+    if (!current()) return;
     if (!granted) {
       setState(() => _stage = _Stage.denied);
       return;
     }
     try {
       final contacts = await FlutterContacts.getContacts(withProperties: true);
-      if (!mounted) return;
+      if (!current()) return;
 
       final entries = <_ContactEntry>[];
       final allPhones = <String>{};
@@ -119,7 +141,6 @@ class _ContactsPageState extends State<ContactsPage> {
         allPhones.addAll(phones);
       }
 
-      final client = Matrix.of(context).client;
       final accessToken = client.accessToken ?? '';
       final phoneList = allPhones.toList();
       // Сервер ограничивает батч 500 номерами (anti-enumeration) — большую книгу
@@ -137,7 +158,7 @@ class _ContactsPageState extends State<ContactsPage> {
               .timeout(const Duration(seconds: 10)),
         );
         final part = await _lookupOp!.valueOrCancellation(null);
-        if (!mounted || part == null) return; // размонтировано/отменено
+        if (part == null || !current()) return;
         matches.addAll(part);
       }
 
@@ -146,7 +167,7 @@ class _ContactsPageState extends State<ContactsPage> {
       for (final e in entries) {
         for (final phone in e.phones) {
           final mxid = matches[phone];
-          if (mxid != null) {
+          if (mxid != null && sameUserDirectory(client.userID, mxid)) {
             e.mxid = mxid;
             break;
           }
@@ -162,22 +183,28 @@ class _ContactsPageState extends State<ContactsPage> {
       });
     } catch (e, s) {
       Logs().w('[Contacts] load failed', e, s);
-      if (mounted) setState(() => _stage = _Stage.error);
+      if (current()) setState(() => _stage = _Stage.error);
     }
   }
 
   void _write(String mxid) {
+    if (!sameUserDirectory(Matrix.of(context).client.userID, mxid)) return;
     // Чат/приглашение — только с первым сообщением: существующий DM открываем
     // сразу, иначе ведём в черновик (комната родится при отправке). Федерация
     // между нашими HS не полная — отказ startDirectChat теперь всплывёт при
     // первой отправке из черновика, не при тапе «Написать».
-    openDirectChatOrDraft(GoRouter.of(context), Matrix.of(context).client, mxid);
+    openDirectChatOrDraft(
+      GoRouter.of(context),
+      Matrix.of(context).client,
+      mxid,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = L10n.of(context);
     return Scaffold(
+      key: ObjectKey(_account),
       appBar: AppBar(title: Text(l10n.contactsTitle)),
       body: !widget.useDeviceContacts
           ? const DmContactsView()
@@ -199,8 +226,7 @@ class _ContactsPageState extends State<ContactsPage> {
       return Center(child: Text(l10n.noContactsToShow));
     }
     final children = <Widget>[
-      if (_onLiza.isNotEmpty)
-        _SectionHeader(title: l10n.contactsOnLiza),
+      if (_onLiza.isNotEmpty) _SectionHeader(title: l10n.contactsOnLiza),
       ..._onLiza.map(
         (e) => ContactListTile(
           displayName: e.displayName,
@@ -210,8 +236,7 @@ class _ContactsPageState extends State<ContactsPage> {
           onInvite: () => LizaShare.shareInvitePeople(context),
         ),
       ),
-      if (_toInvite.isNotEmpty)
-        _SectionHeader(title: l10n.contactsInviteHint),
+      if (_toInvite.isNotEmpty) _SectionHeader(title: l10n.contactsInviteHint),
       ..._toInvite.map(
         (e) => ContactListTile(
           displayName: e.displayName,

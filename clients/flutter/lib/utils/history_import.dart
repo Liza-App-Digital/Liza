@@ -1360,6 +1360,9 @@ class HistoryImportService {
         ),
         url: uri,
         accessToken: token,
+        // У импорта собственный внешний цикл повтора (до 2 попыток на файл);
+        // внутренние повторы до заголовков умножали бы число GET-запросов.
+        maxInitialRetries: 0,
         headerTimeout: _sourceMediaIdleTimeout,
         onFirstResponse: (response) =>
             contentType = response.headers['content-type'],

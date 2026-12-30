@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show HttpException, SocketException, TlsException;
 
 import 'package:flutter/foundation.dart';
@@ -420,13 +421,29 @@ abstract final class FailoverState {
     } catch (_) {}
   }
 
+  /// Ответ `/_matrix/client/versions` подтверждает живой Matrix-хост, а не
+  /// страницу-заглушку прокси/captive-portal или невалидный JSON (LABA-3372 P1-6).
+  static bool isValidVersionsResponse(http.Response response) {
+    if (response.statusCode != 200) return false;
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) return false;
+      final versions = decoded['versions'];
+      return versions is List &&
+          versions.isNotEmpty &&
+          versions.every((v) => v is String && v.isNotEmpty);
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> _probePrimary(String host) async {
     final client = CustomHttpClient.probeTransport();
     try {
       final response = await client
           .get(Uri.https(host, '/_matrix/client/versions'))
           .timeout(probeTimeout);
-      return response.statusCode < 500;
+      return isValidVersionsResponse(response);
     } catch (_) {
       return false;
     } finally {
@@ -440,7 +457,7 @@ abstract final class FailoverState {
       final response = await client
           .get(Uri.https(aliasHost, '/_matrix/client/versions'))
           .timeout(staggerProbeTimeout);
-      return response.statusCode < 500;
+      return isValidVersionsResponse(response);
     } catch (_) {
       return false;
     } finally {
@@ -574,16 +591,16 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     var lastError = primaryError;
     StackTrace? lastStack;
     for (final candidate in candidates) {
+      final switchDecisionMs = FailoverState.clock() - startedAt;
       try {
         final resp = await _inner.send(
           _copy(request, candidate.host, body.attempt()),
         );
-        final elapsed = FailoverState.clock() - startedAt;
         FailoverState.stick(
           host,
           contourId: candidate.contourId,
           reason: 'connect_fail',
-          switchMs: elapsed,
+          switchMs: switchDecisionMs,
           errClass: netErrorClass(primaryError),
         );
         FailoverState.answered(host);
@@ -636,22 +653,34 @@ class FailoverRoutingHttpClient extends http.BaseClient {
       if (primaryDone || result.isCompleted) return;
       if (!_safeForStaggerAbort(request, body)) return;
 
+      // Штатный long-poll `/sync?timeout=30000&since=...` законно ждёт
+      // события до 30 с при полностью здоровом primary (LABA-3372). Прежде чем
+      // рвать такой запрос и уводить весь клиент на зеркало, проверяем сам
+      // primary: если он отвечает `/versions` — long-poll жив, не трогаем.
+      if (isLongPollSyncRequest(request)) {
+        var primaryAlive = false;
+        try {
+          primaryAlive = await FailoverState.probePrimary(host);
+        } catch (_) {}
+        if (primaryAlive || primaryDone || result.isCompleted) return;
+      }
+
       final alive = await FailoverState.findAliveCandidate(candidates);
       if (alive == null || primaryDone || result.isCompleted) return;
       if (!_safeForStaggerAbort(request, body)) return;
 
       switchedByStagger = true;
+      final switchDecisionMs = FailoverState.clock() - startedAt;
       if (!primaryAbort.isCompleted) primaryAbort.complete();
       try {
         final resp = await _inner.send(
           _copy(request, alive.host, body.attempt()),
         );
-        final elapsed = FailoverState.clock() - startedAt;
         FailoverState.stick(
           host,
           contourId: alive.contourId,
           reason: 'staggered_probe',
-          switchMs: elapsed,
+          switchMs: switchDecisionMs,
           errClass: 'timeout',
         );
         FailoverState.answered(host);
@@ -702,6 +731,17 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     );
 
     return result.future;
+  }
+
+  /// Является ли запрос штатным long-poll `/sync` (с `timeout > 0` и `since`),
+  /// который законно держит соединение открытым до 30 с на здоровом primary.
+  @visibleForTesting
+  static bool isLongPollSyncRequest(http.BaseRequest request) {
+    if (request.method != 'GET') return false;
+    if (!request.url.path.endsWith('/sync')) return false;
+    final timeout = int.tryParse(request.url.queryParameters['timeout'] ?? '');
+    final since = request.url.queryParameters['since'];
+    return timeout != null && timeout > 0 && since != null && since.isNotEmpty;
   }
 
   /// Можно ли безопасно оборвать зависший primary и переотправить на зеркало

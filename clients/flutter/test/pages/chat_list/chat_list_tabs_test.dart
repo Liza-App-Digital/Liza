@@ -1,5 +1,6 @@
 // ignore_for_file: depend_on_referenced_packages
 // ledger:RL-chat-list-agents-people-tabs
+// ledger:RL-chat-invite-target
 //
 // Вкладки списка чатов «Агенты» / «Люди» и строка «+ Новый запрос»
 // (задание Надежды 18.10, newInterface/2026-10-19/05). Фильтр — РЕАЛЬНЫЙ
@@ -96,6 +97,23 @@ void main() {
       r,
       ActiveFilter.people,
       isBotOrAi: matrix.isBotOrAiUser,
+    );
+
+    test(
+      'приглашение без сообщений видно во «Все» и «Новые» [AC:RL-chat-invite-target/12]',
+      () {
+        final room = Room(
+          id: '!guest:external.example',
+          client: client,
+          membership: Membership.invite,
+        );
+        for (final filter in [ActiveFilter.allChats, ActiveFilter.unread]) {
+          expect(
+            roomMatchesFilter(room, filter, isBotOrAi: matrix.isBotOrAiUser),
+            isTrue,
+          );
+        }
+      },
     );
 
     test('AC-1: ∀ DM с ботом/ИИ — в «Агентах», не в «Людях» '

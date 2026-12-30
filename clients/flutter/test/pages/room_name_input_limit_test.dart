@@ -31,6 +31,7 @@ import 'package:liza/utils/room_name_limit.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../utils/test_client.dart';
+import '../utils/invite_test_data.dart';
 
 Finder get _field => find.byType(EditableText);
 
@@ -450,6 +451,8 @@ void main() {
       // Фоновый sync держит таймер живым и роняет тест на «A Timer is still
       // pending even after the widget tree was disposed».
       client.backgroundSync = false;
+      final api = (client.httpClient as dynamic).inner as FakeMatrixApi;
+      api.api['GET']![inviteTargetPath] = (_) => inviteTargetResponse();
       store = await SharedPreferences.getInstance();
     });
 
@@ -470,6 +473,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 1));
+      await pumpInviteResponse(tester);
     }
 
     for (final type in CreateGroupType.values) {
@@ -494,7 +498,7 @@ void main() {
     /// («Создать канал»/«Создать компанию»), и find.text даёт два виджета.
     Future<void> tapCreate(WidgetTester tester) async {
       await tester.tap(find.byType(ElevatedButton));
-      await tester.pump();
+      await pumpInviteResponse(tester);
     }
 
     Future<void> teardownScreen(WidgetTester tester) async {
@@ -548,8 +552,13 @@ void main() {
     // LABA-2630: безымянная группа создавалась «Пустым чатом» — createGroupChat
     // уходит без invite, heroes пусты. Меряем ФАКТ запроса, а не только текст:
     // прежний пин AC-14 на одном тексте был зелёным и до, и после бага.
-    List<Object?> createRoomCalls() =>
-        FakeMatrixApi.calledEndpoints['/client/v3/createRoom'] ?? const [];
+    // Загрузка места создания даёт Matrix время завести фоновой DM с Лизой.
+    // Этот запрос не относится к созданию группы.
+    List<Object?> createRoomCalls() => [
+      for (final body
+          in FakeMatrixApi.calledEndpoints['/client/v3/createRoom'] ?? const [])
+        if (jsonDecode(body as String)['is_direct'] != true) body,
+    ];
 
     for (final input in ['', '   ']) {
       testWidgets('создание group: имя «$input» не проходит, createRoom не '

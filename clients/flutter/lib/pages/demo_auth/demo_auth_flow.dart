@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/pending_invite_code.dart';
+import 'package:liza/utils/auth_proxy_login_helper.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/demo_auth/demo_auth_service.dart';
 import 'package:liza/pages/demo_auth/sms_code_source.dart';
@@ -514,6 +516,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
     try {
       final result = await _service.complete(
         ticket: _ticket!,
+        inviteCode: PendingInviteCode.current,
         serverName: serverName,
       );
 
@@ -552,6 +555,7 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
       // handleLoginStateChange (она срабатывает, только пока путь содержит
       // /settings/addaccount) — developer терял бы /backup.
       if (widget.addMultiAccount) return;
+      if (await redeemPendingInviteAfterLogin() || !mounted) return;
       context.go('/rooms');
     } on DemoAuthException catch (err) {
       _fail(err, request: request);
@@ -595,6 +599,11 @@ class DemoAuthFlowController extends State<DemoAuthFlow> {
   }) {
     if (!mounted || !_requests.isCurrent(request)) return;
     LoginAttempt.failed(errorKind: err.code);
+    if (err.code == 'consent_required') {
+      _requests.begin();
+      _leaveFlow(phoneError: L10n.of(context).inviteJoinPhone);
+      return;
+    }
     if (err.code == 'ticket_expired') {
       // Экрана повторного ввода телефона в этом флоу больше нет —
       // сессия истекла, возвращаем на первый экран с понятным текстом.

@@ -18,6 +18,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
+import 'package:liza/utils/pending_invite_code.dart';
 import 'package:liza/utils/emoji_history_store.dart';
 import 'package:liza/utils/journey_bot_wait.dart';
 import 'package:liza/utils/journey_census.dart';
@@ -33,10 +34,12 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/utils/apns_push_service.dart';
 import 'package:liza/utils/app_badge.dart';
+import 'package:liza/utils/app_exit/app_exit_tracker.dart';
 import 'package:liza/utils/session_health_metrics.dart';
 import 'package:liza/utils/unseen_messages.dart';
 import 'package:liza/utils/push_rule_defaults.dart';
 import 'package:liza/utils/client_manager.dart';
+import 'package:liza/utils/connect_guard_client.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/device_capability_service.dart';
 import 'package:liza/utils/dm_encryption_policy.dart';
@@ -51,6 +54,8 @@ import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/network_recovery_trigger.dart';
 import 'package:liza/utils/net_snapshot.dart';
 import 'package:liza/utils/reach_probe.dart';
+import 'package:liza/utils/screen_lock_state.dart';
+import 'package:liza/utils/sync_abort_http_client.dart';
 import 'package:liza/utils/sync_stall_watch.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/failed_send_retry_service.dart';
@@ -530,7 +535,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     if (!mounted) return;
     final messengerContext =
         LizaApp.router.routerDelegate.navigatorKey.currentContext ?? context;
-    LizaApp.router.go('/rooms');
+    final invite = PendingInviteCode.current;
+    LizaApp.router.go(invite == null ? '/rooms' : '/opening/$invite');
     showAppToast(
       messengerContext,
       L10n.of(messengerContext).accountAlreadyAdded,
@@ -588,6 +594,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   NetworkRecoveryTrigger? _networkRecoveryTrigger;
   SyncStallWatch? _syncStallWatch;
   FailedSendRetryService? _failedSendRetryService;
+  VoidCallback? _syncNativeMirrorsCallback;
+  VoidCallback? _macWakeListener;
+  VoidCallback? _macLockListener;
+  int _lastMacWakeRecoveryMs = 0;
 
   String? _cachedPassword;
   Timer? _cachedPasswordClearTimer;
@@ -734,9 +744,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       if (state == LoginState.loggedOut) {
         // Хост miniApp глобален и держит Room вышедшего клиента — закрываем,
         // иначе после выхода висит приложение чужой сессии.
+        ReadReceiptOutbox.instance.detach(c);
         MiniAppManager.instance.closeForClient(c);
         WebAudioCache.instance.clearForClient(c.clientName);
         SessionKeyRequestCoordinator.instance.clearForClient(c.clientName);
+        unawaited(PendingMediaLedger.instance.clearForClient(c.clientName));
         backgroundPush?.clearSystemBannerState(c.clientName);
         _cancelSubs(c.clientName);
         _pushContract?.detach(c, logout: true);
@@ -799,6 +811,14 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         final router = LizaApp.router;
         if (state == LoginState.loggedIn) await _collapseAddAccountStack();
         if (!mounted) return;
+        // Медленная загрузка роли не должна перебить возврат из OIDC.
+        if (state == LoginState.loggedIn) {
+          final invite = PendingInviteCode.current;
+          if (invite != null) {
+            router.go('/opening/$invite');
+            return;
+          }
+        }
         router.go(target);
       }
     }
@@ -919,12 +939,21 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         .listen((_) async {
           for (final room in c.rooms) {
             if (room.membership != Membership.invite) continue;
-            final marker = room.getState('com.liza.skill.task')?.content;
-            final topic = room.getState('m.room.topic')?.content['topic'];
-            if (marker?.tryGet<String>('task_id') == null &&
-                topic != 'Отдельный чат задачи') {
+            // Тему и произвольное состояние может задать любой автор группы.
+            // Исключение для служебной задачи действует только от бота Лизы.
+            final inviter = room.getState(EventTypes.RoomMember, c.userID!)?.senderId;
+            final systemBots = AppConfig.legacySystemBotMxidsForHomeserver(c.homeserver?.host);
+            if (inviter == null || !inviter.startsWith('@liza:') ||
+                !systemBots.contains(inviter)) {
               continue;
             }
+            final marker = room.getState('com.liza.skill.task');
+            final topic = room.getState('m.room.topic');
+            final signedTask = marker?.senderId == inviter &&
+                marker?.content.tryGet<String>('task_id') != null;
+            final legacyTask = topic?.senderId == inviter &&
+                topic?.content['topic'] == 'Отдельный чат задачи';
+            if (!signedTask && !legacyTask) continue;
             try {
               // Без выхода из приглашения на временном сбое сервера.
               await room.join(leaveIfNotFound: false);
@@ -959,7 +988,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     // лишних ролей при первом /sync.
     c.onSync.stream.first.then((_) async {
       _ensureLizaDm(c);
-      _ensureMainSpaceJoin(c);
+      // После регистрации по ссылке автоматический join расширял доступ
+      // даже при закрытии окна. Участие в компании требует своего согласия.
       final dmPartners = collectDmPartnersForPrefetch(c);
       await userRoleService.fetchRoles(dmPartners);
     });
@@ -1085,11 +1115,30 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _dmHeroHydrators.remove(name)?.dispose();
   }
 
+  Future<bool>? _reinitInFlight;
+
   /// Re-run [ClientManager.getClients] and replace the current client list.
   /// Returns `true` if the new clients were created successfully (i.e. no
   /// [ClientManager.initializationError]), `false` otherwise.
-  /// Used by [InitErrorPage] to retry after a Keychain lockout.
-  Future<bool> reinitializeClients() async {
+  /// Used by [InitErrorPage] and resume recovery after a Keychain lockout.
+  /// Single-flight: simultaneous wake, unlock, resume, and manual retries
+  /// coalesce into one initialization (LABA-3371 P1-1).
+  Future<bool> reinitializeClients() {
+    final active = _reinitInFlight;
+    if (active != null) return active;
+    late final Future<bool> future;
+    future = () async {
+      try {
+        return await _reinitializeClientsOnce();
+      } finally {
+        if (identical(_reinitInFlight, future)) _reinitInFlight = null;
+      }
+    }();
+    _reinitInFlight = future;
+    return future;
+  }
+
+  Future<bool> _reinitializeClientsOnce() async {
     ClientManager.initializationError = null;
     ClientManager.initializationErrorStack = null;
 
@@ -1104,6 +1153,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
     // Cancel all existing subscriptions on old clients.
     for (final client in List<Client>.from(widget.clients)) {
+      ReadReceiptOutbox.instance.detach(client);
       _cancelSubs(client.clientName);
     }
 
@@ -1164,6 +1214,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _pushReportTimer?.cancel();
     _pushReportTimer = Timer.periodic(const Duration(minutes: 1), (_) {
       unawaited(_maybeReportPushHealth());
+      // Суточный health-heartbeat (включая накопленные метрики отзывчивости
+      // LABA-3370 и E2EE): сам троттлится раз в 24ч, поэтому длинные сессии
+      // без перезапуска на Mac/iOS тоже публикуют статистику.
+      unawaited(Monitoring.reportHealthHeartbeat());
       // Десктоп не проходит resume: заявку на журнал ловим и по таймеру
       // (LogPull сам ограничивает опрос раз в 15 минут).
       unawaited(LogPull.instance.poll());
@@ -1218,21 +1272,59 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
     createVoipPlugin();
 
-    // Оживление после смены сети без сворачивания приложения (Wi-Fi <-> LTE):
-    // пересоздаём HTTP-клиенты, чтобы sync-loop не бился в мёртвые сокеты, и
-    // немедленно перепроверяем основной контур Selectel при выходе из белых списков.
+    // Оживление после смены сети без сворачивания приложения (Wi-Fi <-> LTE
+    // на mobile, смена сети/VPN на macOS): сбрасываем `ConnectGuardClient`,
+    // адресно обрываем зависший `/sync`, пересоздаём HTTP-клиенты и проверяем
+    // основной контур Selectel.
+    _networkRecoveryTrigger?.dispose();
     _networkRecoveryTrigger = NetworkRecoveryTrigger(
       stream: Connectivity().onConnectivityChanged,
       onRefresh: () {
+        ConnectGuardClient.invalidateAll();
+        SyncAbortHttpClient.abortStaleSyncs();
         _refreshHttpClients();
         FailoverState.onNetworkChanged();
+        _syncStallWatch?.onNetworkChanged();
       },
       isMobile: PlatformInfos.isMobile,
+      enableDesktopNetworkChange:
+          PlatformInfos.isMacOS &&
+          (NetworkRecoveryTrigger.desktopEnabledOverride ?? true),
     )..start();
+
+    if (PlatformInfos.isMacOS) {
+      if (_macWakeListener != null) {
+        ScreenLockState.wakeCounter.removeListener(_macWakeListener!);
+      }
+      if (_macLockListener != null) {
+        ScreenLockState.locked.removeListener(_macLockListener!);
+      }
+      _macWakeListener = () {
+        if (!mounted) return;
+        // События didWakeNotification и screensDidWakeNotification часто
+        // приходят парой с интервалом < 1с — схлопываем, чтобы не пересоздавать
+        // HTTP-клиенты дважды подряд.
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - _lastMacWakeRecoveryMs < 3000) return;
+        _lastMacWakeRecoveryMs = nowMs;
+        ConnectGuardClient.invalidateAll();
+        SyncAbortHttpClient.abortStaleSyncs();
+        _refreshHttpClients();
+        FailoverState.onNetworkChanged();
+        _syncStallWatch?.onLifecycle();
+      };
+      _macLockListener = () {
+        if (!mounted) return;
+        _syncStallWatch?.onLifecycle();
+      };
+      ScreenLockState.wakeCounter.addListener(_macWakeListener!);
+      ScreenLockState.locked.addListener(_macLockListener!);
+    }
 
     // Синхронизация состояния белого контура и карты зеркал в App Group
     // (iOS/macOS NSE, LABA-3215) при старте, смене контура и обновлении mirrors.json.
     void syncNativeMirrors() {
+      if (!mounted) return;
       final hosts = [
         for (final c in widget.clients)
           if (c.homeserver != null && c.homeserver!.host.isNotEmpty)
@@ -1246,6 +1338,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       );
     }
 
+    _syncNativeMirrorsCallback = syncNativeMirrors;
     FailoverState.onStateChanged = syncNativeMirrors;
     MirrorManifestStore.instance.onUpdated = syncNativeMirrors;
     syncNativeMirrors();
@@ -1253,6 +1346,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     // Sync стоит на экране дольше минуты — событие «Эталона» `sync_stall` с
     // причиной и переход на другой HTTP-стек, если тот проходит (инцидент
     // 18.12: ~5 ч «Ожидание сервера» на LTE, Dart-соединения не доходили).
+    _syncStallWatch?.dispose();
     _syncStallWatch = SyncStallWatch(
       statuses: client.onSyncStatus.stream,
       isActive: () => client.isLogged(),
@@ -1261,7 +1355,12 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         isMobile: PlatformInfos.isMobile,
         appForeground: _appForeground,
       ),
-      onSwitchStack: _refreshHttpClients,
+      isSleepingOrLocked: () => PlatformInfos.isMacOS && ScreenLockState.isLocked,
+      onSwitchStack: () {
+        ConnectGuardClient.invalidateAll();
+        SyncAbortHttpClient.abortStaleSyncs();
+        _refreshHttpClients();
+      },
       probeStack: (stack) => probeHttpStack(stack, client.homeserver),
       probeReach: () async {
         final homeserver = client.homeserver;
@@ -1271,16 +1370,17 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       netSignature: NetSnapshotProbe.signature,
     )..start();
 
-    // Авто-досыл упавших голосовых/медиа при возврате связи (флап без VPN):
-    // на переходе sync error→finished досылает то, что упало по сети, минуя
-    // ручной «отправить повторно». Живёт здесь (не в ChatController), чтобы
-    // пережить уход пользователя из чата.
-    // Журнал незавершённых отправок: досыл переживает перезапуск приложения.
+    // Авто-досыл упавших текстовых, голосовых и медиа-сообщений при возврате
+    // связи, выходе из фона и после перезапуска (LABA-3373). Привязан строго
+    // к текущему клиенту (не смешивает очереди разных аккаунтов).
     unawaited(PendingMediaLedger.instance.load());
+    final retryClient = client;
     _failedSendRetryService = FailedSendRetryService(
-      syncStatus: client.onSyncStatus.stream,
-      failedMediaEvents: () =>
-          FailedSendRetryService.collectFailedMediaEvents(() => client.rooms),
+      syncStatus: retryClient.onSyncStatus.stream,
+      failedMediaEvents: () => FailedSendRetryService.collectFailedMediaEvents(
+        () => retryClient.rooms,
+        clientName: retryClient.clientName,
+      ),
       isForeground: () {
         final lifecycle = WidgetsBinding.instance.lifecycleState;
         return lifecycle == AppLifecycleState.resumed ||
@@ -1341,6 +1441,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     LogPull.instance.lifecycleChanged(state);
     if (state == AppLifecycleState.resumed) {
       unawaited(JourneyPushAcks.forward());
+      _failedSendRetryService?.onForegroundResumed();
     }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
@@ -1409,6 +1510,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       // И на mobile — только после заморозки: возврат из шторки тоже приходит
       // `resumed`, а force-close рвал загрузки в полёте (GlitchTip #2026).
       if (PlatformInfos.isMobile && refreshHttpClients) {
+        ConnectGuardClient.invalidateAll();
+        SyncAbortHttpClient.abortStaleSyncs();
         _refreshHttpClients();
       }
       if (PlatformInfos.isMobile || PlatformInfos.isMacOS) {
@@ -1471,7 +1574,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       final httpClient = client.httpClient;
       if (httpClient is TimeoutHttpClient) {
         final oldInner = httpClient.inner;
-        httpClient.inner = CustomHttpClient.createHTTPClient();
+        httpClient.inner = CustomHttpClient.createHTTPClient(
+          clientTag: client.clientName,
+        );
         oldInner.close();
         Logs().v('Refreshed HTTP client for ${client.clientName}');
       }
@@ -1480,8 +1585,17 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
   Future<void> _autoRetryInitialization() async {
     Logs().i('[Recovery] App resumed with init error, attempting auto-retry');
+    final watch = Stopwatch()..start();
     final success = await reinitializeClients();
+    watch.stop();
+    Logs().i(
+      '[startup-recovery] surface=matrix_resume trigger=resume '
+      'outcome=${success ? 'recovered' : 'failed'} '
+      'elapsed_ms=${watch.elapsedMilliseconds}',
+    );
     if (success && mounted) {
+      AppExitTracker.instance?.startupRecovered();
+      AppExitTracker.instance?.stage('running');
       final hasLoggedIn = widget.clients.any((c) => c.isLogged());
       LizaApp.router.go(hasLoggedIn ? '/rooms' : '/home');
     }
@@ -1665,6 +1779,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    for (final c in widget.clients) {
+      ReadReceiptOutbox.instance.detach(c);
+    }
     for (final projection in _unseenProjections.values) {
       projection.dispose();
     }
@@ -1728,6 +1845,24 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     _networkRecoveryTrigger?.dispose();
     _syncStallWatch?.dispose();
     _failedSendRetryService?.dispose();
+    if (_macWakeListener != null) {
+      ScreenLockState.wakeCounter.removeListener(_macWakeListener!);
+      _macWakeListener = null;
+    }
+    if (_macLockListener != null) {
+      ScreenLockState.locked.removeListener(_macLockListener!);
+      _macLockListener = null;
+    }
+    if (identical(FailoverState.onStateChanged, _syncNativeMirrorsCallback)) {
+      FailoverState.onStateChanged = null;
+    }
+    if (identical(
+      MirrorManifestStore.instance.onUpdated,
+      _syncNativeMirrorsCallback,
+    )) {
+      MirrorManifestStore.instance.onUpdated = null;
+    }
+    _syncNativeMirrorsCallback = null;
     client.httpClient.close();
     // Сначала обрываем автозапуск (in-flight подготовку), затем гасим активный
     // плеер — иначе нативный just_audio-плеер утёк бы при logout.
@@ -1789,23 +1924,6 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       await ensureLizaAssistantDm(c, lizaMxid);
     } catch (e, s) {
       Logs().w('[Liza] Failed to ensure DM with Liza', e, s);
-    }
-  }
-
-  Future<void> _ensureMainSpaceJoin(Client c) async {
-    try {
-      final service = SingleSpaceService(c);
-      final result = await service.fetch();
-      final roomId = result.roomId;
-      if (!result.exists || roomId == null) return;
-
-      final existing = c.getRoomById(roomId);
-      if (existing?.membership == Membership.join) return;
-
-      Logs().i('[MainSpace] joining $roomId');
-      await c.joinRoom(roomId);
-    } catch (e, s) {
-      Logs().w('[MainSpace] Failed to join main space', e, s);
     }
   }
 

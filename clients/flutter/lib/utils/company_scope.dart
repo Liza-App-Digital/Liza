@@ -5,6 +5,7 @@ import 'package:liza/utils/federated_user_search_service.dart';
 import 'package:liza/pages/chat_list/chat_list.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/invite_contacts.dart';
+import 'package:liza/utils/invite_target.dart' show isAgentAddress;
 
 enum CompanyLoadFailure {
   space,
@@ -50,9 +51,6 @@ const serviceBotLocalparts = <String>{
   'tg-bot-adapter',
   'manage-admin-db',
 };
-
-bool isAgentAddress(String userId) =>
-    userId.endsWith(':bots.liza.ru') || userId == '@cup:liza.cyber-agro.ru';
 
 bool isServiceBotMxid(String userId) {
   if (!userId.startsWith('@')) return false;

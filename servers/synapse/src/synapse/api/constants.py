@@ -238,6 +238,11 @@ class LimitBlockingTypes:
 class EventContentFields:
     """Fields found in events' content, regardless of type."""
 
+    # A leave responding to a knock must never consume a subsequent invite.
+    WITHDRAW_KNOCK: Final = "com.liza.withdraw_knock"
+    APPROVE_KNOCK: Final = "com.liza.approve_knock"
+    KNOCK_VIA: Final = "com.liza.knock_via"
+
     # Labels for the event, cf https://github.com/matrix-org/matrix-doc/pull/2326
     LABELS: Final = "org.matrix.labels"
 

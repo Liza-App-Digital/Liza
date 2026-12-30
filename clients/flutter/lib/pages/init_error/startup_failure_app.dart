@@ -2,10 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:matrix/matrix.dart';
+
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/client_manager.dart';
 import 'package:liza/utils/keychain_locked.dart';
+import 'package:liza/utils/matrix_sdk_extensions/flutter_matrix_dart_sdk_database/db_file_guard.dart';
 import 'package:liza/utils/screen_lock_state.dart';
 
 /// Старт приложения с повтором внутри того же процесса (LABA-3005).
@@ -95,11 +98,11 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
 
   void _onScreenLockChanged() {
     if (!ScreenLockState.isLocked) {
-      _onWakeOrResume();
+      _onWakeOrResume(trigger: 'unlock');
     }
   }
 
-  void _onWakeOrResume() {
+  void _onWakeOrResume({String trigger = 'wake'}) {
     if (widget.onRetry == null || !mounted) return;
     if (_busy) {
       // Пока шла фоновая попытка, Мак успел проснуться/разблокироваться —
@@ -107,7 +110,17 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
       _retryQueued = true;
       return;
     }
-    _retry(manual: false);
+    _retry(manual: false, trigger: trigger);
+  }
+
+  static String _classifyReason(Object? error) {
+    if (error == null) return 'unknown';
+    final kc = classifyKeychainError(error);
+    if (kc != KeychainErrorKind.none) return kc.name;
+    if (isNotADatabaseError(error)) return 'cipher_incompatible';
+    if (isCipherUnavailableError(error)) return 'cipher_unavailable';
+    if (isDatabaseBusyError(error)) return 'database_busy';
+    return 'other';
   }
 
   void _scheduleLockedRetry() {
@@ -119,7 +132,7 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
     final delay = _lockedAttempts < _fastRetryLimit
         ? _lockedRetryFast
         : _lockedRetrySlow;
-    _lockedTimer = Timer(delay, () => _retry(manual: false));
+    _lockedTimer = Timer(delay, () => _retry(manual: false, trigger: 'timer'));
   }
 
   @override
@@ -132,7 +145,7 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
     super.dispose();
   }
 
-  Future<void> _retry({required bool manual}) async {
+  Future<void> _retry({required bool manual, String trigger = 'manual'}) async {
     final onRetry = widget.onRetry;
     if (onRetry == null || !mounted) return;
     if (_busy) {
@@ -142,6 +155,8 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
     _lockedTimer?.cancel();
     _retryQueued = false;
     setState(() => _busy = true);
+    final watch = Stopwatch()..start();
+    final reasonBefore = _classifyReason(ClientManager.initializationError);
     _hintTimer = Timer(StartupFailureApp.hintAfter, () {
       if (mounted) setState(() => _hint = true);
     });
@@ -152,7 +167,16 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
       // Причину уже записал вызывающий; экран остаётся.
       failed = true;
     }
+    watch.stop();
     _hintTimer?.cancel();
+    final reasonAfter = _classifyReason(ClientManager.initializationError);
+    Logs().i(
+      '[startup-recovery] surface=startup_failure trigger=$trigger '
+      'reason=${failed ? reasonAfter : reasonBefore} '
+      'outcome=${failed ? 'failed' : 'recovered'} '
+      'elapsed_ms=${watch.elapsedMilliseconds} '
+      'attempt=${_lockedAttempts + 1}',
+    );
     if (!mounted) return;
     final lockedError = isKeychainLockedError(
       ClientManager.initializationError,
@@ -172,7 +196,7 @@ class _StartupFailureAppState extends State<StartupFailureApp> {
     if (failed) {
       if (_retryQueued) {
         _retryQueued = false;
-        unawaited(_retry(manual: false));
+        unawaited(_retry(manual: false, trigger: 'queued_wake'));
       } else {
         _scheduleLockedRetry();
       }

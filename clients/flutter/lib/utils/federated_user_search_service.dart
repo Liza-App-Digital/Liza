@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/invite_target.dart';
+
 /// Запись поиска пользователя на произвольном инстансе федерации.
 class FederatedUserEntry {
   final String userId;
@@ -44,11 +46,42 @@ class CompanyScopeFetchException implements Exception {
   String toString() => 'CompanyScopeFetchException($statusCode): $message';
 }
 
-/// Поиск людей по всем инстансам федерации через кастомный эндпоинт Synapse.
+/// Поиск людей в пределах своего справочника и проверка адреса для конкретного чата.
 class FederatedUserSearchService {
   final Client client;
 
   FederatedUserSearchService(this.client);
+
+  Future<InviteTarget> inviteTarget(String roomId, {String? userId}) async =>
+      InviteTarget.fromJson(
+        await _scope('invite_target', {
+          'room_id': roomId,
+          if (userId != null) 'user_id': userId,
+        }, transport: client.httpClient),
+        roomId: roomId,
+        userId: userId,
+      );
+
+  Future<InviteTarget> creationTarget({
+    required bool channel,
+    String? parentId,
+  }) async {
+    final target = InviteTarget.fromJson(
+      await _scope('invite_target', {
+        'creating': '1',
+        'kind': channel ? 'channel' : 'chat',
+        if (parentId != null) 'parent_id': parentId,
+      }, transport: client.httpClient),
+      roomId: null,
+    );
+    if (!target.canInvite) {
+      throw const CompanyScopeFetchException(
+        'Creation forbidden',
+        statusCode: 403,
+      );
+    }
+    return target;
+  }
 
   // Только подтверждённый сервером null означает личную комнату.
   // Неизвестный маршрут старого Synapse не даёт разрешения на общий поиск.
@@ -89,13 +122,17 @@ class FederatedUserSearchService {
         members.intersection(agents).isNotEmpty) {
       throw const CompanyScopeFetchException('Invalid company membership');
     }
+    // Старые серверные ответы могли включать гостей из других компаний.
+    // Их роль и профиль не должны попасть в локальный кэш подсказок.
+    members.removeWhere((id) => !sameUserDirectory(client.userID, id));
     return (members: members, agents: agents);
   }
 
   Future<Map<String, dynamic>> _scope(
     String endpoint,
-    Map<String, String> params,
-  ) async {
+    Map<String, String> params, {
+    http.Client? transport,
+  }) async {
     final homeserver = client.homeserver;
     final accessToken = client.accessToken;
     if (homeserver == null || accessToken == null || accessToken.isEmpty) {
@@ -105,9 +142,11 @@ class FederatedUserSearchService {
       final uri = homeserver
           .resolve('/_synapse/client/user_search/v1/$endpoint')
           .replace(queryParameters: params);
-      final response = await http
-          .get(uri, headers: {'Authorization': 'Bearer $accessToken'})
-          .timeout(const Duration(seconds: 10));
+      final get = transport?.get ?? http.get;
+      final response = await get(
+        uri,
+        headers: {'Authorization': 'Bearer $accessToken'},
+      ).timeout(const Duration(seconds: 10));
       if (response.statusCode != 200) {
         throw CompanyScopeFetchException(
           '$endpoint status ${response.statusCode}',

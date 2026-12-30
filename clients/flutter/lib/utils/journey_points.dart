@@ -6,6 +6,7 @@ import 'package:matrix/encryption.dart' show DecryptException;
 import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:liza/utils/app_foreground_clock.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
 import 'package:liza/utils/journey.dart';
@@ -14,6 +15,8 @@ import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/media_qoe_reporter.dart';
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/net_error_class.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
+import 'package:liza/utils/resend_failed_media.dart';
 import 'package:liza/utils/session_key_request_coordinator.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/pending_send_echo.dart';
@@ -44,9 +47,20 @@ abstract final class JourneyClientPoints {
   );
 
   static void _expireSend(String key, _Send send) {
-    if (send.room.isSendingTxidHeld(send.txid) &&
-        send.attempt.elapsedMs < sendingTxidHoldLimit.inMilliseconds) {
-      send.slow = true;
+    final activeRetry =
+        send.room.isSendingTxidHeld(send.txid) ||
+        FailedMediaResender.isInFlight(send.txid);
+    // Учитываем фон (LABA-3373 P1-14): время в фоне не должно съедать
+    // 90-секундный TTL и 30-минутный предел ожидания подтверждения отправки,
+    // чтобы поздний успех после длительного сна не превращался в ложный `failed`.
+    final bgMs = send.clockMark.bgMs;
+    final effectiveFgMs = (send.attempt.elapsedMs - bgMs).clamp(0, 86400000);
+    final waitingInBg =
+        AppForegroundClock.inBackground ||
+        (bgMs > 0 && effectiveFgMs < const Duration(seconds: 90).inMilliseconds);
+    if ((activeRetry || waitingInBg) &&
+        effectiveFgMs < sendingTxidHoldLimit.inMilliseconds) {
+      if (activeRetry) send.slow = true;
       _sends.put(key, send);
       return;
     }
@@ -130,7 +144,23 @@ abstract final class JourneyClientPoints {
       }),
       client.onCancelSendEvent.stream.listen((txid) {
         try {
-          _sends.take('$name|$txid')?.attempt.finish('canceled');
+          final send = _sends.take('$name|$txid');
+          if (send == null) return;
+          // Отделяем пользовательскую отмену от технического удаления
+          // локального события SDK при потере кэша байтов (LABA-3373 P0-7).
+          if (send.fields['has_media'] == true &&
+              !PendingMediaLedger.instance.isCanceled(txid) &&
+              send.failedOnce) {
+            send.attempt.finish('failed', {
+              ...send.fields,
+              ...send.netFields(),
+              'retries': send.retries,
+              'fail_phase': send.stats?.phase ?? 'prepare',
+              'error_kind': 'missing_bytes_removed',
+            });
+            return;
+          }
+          send.attempt.finish('canceled');
         } catch (_) {}
       }),
       client.onSyncStatus.stream.listen((update) {
@@ -223,6 +253,20 @@ abstract final class JourneyClientPoints {
     final status = event.status;
     final pending = _sends[key];
     if (status.isSending) {
+      // Фиксируем текстовые сообщения в журнале исходящих (LABA-3373 P1-2/P1-3),
+      // чтобы они переживали холодный старт и автоматически досылались после
+      // первого подтверждённого sync с контролем deviceId и 24ч окна.
+      if (event.messageType == MessageTypes.Text ||
+          event.messageType == MessageTypes.Notice ||
+          event.messageType == MessageTypes.Emote) {
+        PendingMediaLedger.instance.track(
+          event.room.id,
+          txid,
+          clientName: client.clientName,
+          deviceId: client.deviceID,
+          kind: 'text',
+        );
+      }
       var send = pending;
       if (send == null) {
         final attempt = Journey.start('msg_send');
@@ -245,6 +289,9 @@ abstract final class JourneyClientPoints {
       final stage = sendStageOf(event);
       if (stage != null) send.attempt.stage(stage);
       return;
+    }
+    if (status.isSent) {
+      PendingMediaLedger.instance.forget(txid);
     }
     if (pending == null) return;
     if (status.isError) {
@@ -524,6 +571,7 @@ class _Send {
   final String txid;
   final String clientName;
   final int downMsAtStart;
+  final AppClockMark clockMark = AppForegroundClock.mark();
   bool failedOnce = false;
   bool inRetry = false;
 

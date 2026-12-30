@@ -5,7 +5,8 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/invitation_selection/invitation_selection.dart';
 import 'package:liza/utils/company_scope.dart';
-import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
+import 'package:liza/pages/invitation_selection/invite_target_view.dart';
+import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/layouts/max_width_body.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -42,10 +43,7 @@ class InvitationSelectionView extends StatelessWidget {
 
     final groupName = room.name.isEmpty ? L10n.of(context).group : room.name;
     final l10n = L10n.of(context);
-    final companyRoom = controller.companySpaceRoom;
-    final companyName = companyRoom?.getLocalizedDisplayname(
-      MatrixLocals(l10n),
-    );
+    final companyName = controller.target?.companyName;
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -61,89 +59,24 @@ class InvitationSelectionView extends StatelessWidget {
         innerPadding: const EdgeInsets.symmetric(vertical: 8),
         child: Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.all(16.0),
-              child: TextField(
-                controller: controller.controller,
-                textInputAction: TextInputAction.search,
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: theme.colorScheme.secondaryContainer,
-                  border: OutlineInputBorder(
-                    borderSide: BorderSide.none,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                  hintStyle: TextStyle(
-                    color: theme.colorScheme.onPrimaryContainer,
-                    fontWeight: FontWeight.normal,
-                  ),
-                  hintText: l10n.inviteContactToGroup(groupName),
-                  prefixIcon: controller.loading || controller.scopeLoading
-                      ? const Padding(
-                          padding: EdgeInsets.symmetric(
-                            vertical: 10.0,
-                            horizontal: 12,
-                          ),
-                          child: SizedBox.square(
-                            dimension: 24,
-                            child: CircularProgressIndicator.adaptive(
-                              strokeWidth: 2,
-                            ),
-                          ),
-                        )
-                      : const Icon(Icons.search_outlined),
-                ),
-                onChanged: controller.searchUserWithCoolDown,
-              ),
+            InviteSearchHeader(
+              roomName: groupName,
+              companyName: companyName,
+              controller: controller.controller,
+              onChanged: controller.searchUserWithCoolDown,
+              loading: controller.loading || controller.scopeLoading,
+              exactOnly: controller.target?.canSearchPeople == false,
+              companyInvite:
+                  controller.inviteMode == CompanyInviteMode.toCompany,
+              showDestination: controller.target != null,
+              channel: room.isChannel,
             ),
-            if (controller.companySpaceId != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Chip(
-                    key: const ValueKey('invite_company_scope_chip'),
-                    visualDensity: VisualDensity.compact,
-                    avatar: const Icon(Icons.domain_outlined, size: 16),
-                    label: Text(
-                      companyName == null
-                          ? l10n.company
-                          : controller.inviteMode == CompanyInviteMode.toCompany
-                          ? l10n.companyScopeInviteHint(companyName)
-                          : l10n.companyScopeMembersHint(companyName),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ),
             if (controller.scopeError)
-              Padding(
-                padding: const EdgeInsets.all(24.0),
-                child: Column(
-                  key: const ValueKey('invite_company_scope_error'),
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.cloud_off_outlined,
-                      size: 36,
-                      color: theme.colorScheme.error,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      controller.scopeFailure!.label(l10n),
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.icon(
-                      key: const ValueKey('invite_company_scope_retry'),
-                      onPressed: controller.reloadScope,
-                      icon: const Icon(Icons.refresh_outlined),
-                      label: Text(l10n.retryAction),
-                    ),
-                  ],
-                ),
+              InviteAccessError(
+                key: const ValueKey('invite_company_scope_error'),
+                permissionsChanged:
+                    controller.scopeFailure == CompanyLoadFailure.forbidden,
+                onRetry: controller.reloadScope,
               )
             else if (!controller.scopeLoading)
               ValueListenableBuilder<int>(
@@ -156,17 +89,40 @@ class InvitationSelectionView extends StatelessWidget {
                   ),
                   builder: (context, snapshot) {
                     final memberships = {
-                      ...controller.knownRoomMemberships,
                       for (final user in room.getParticipants())
                         user.id: user.membership,
+                      ...controller.knownRoomMemberships,
                     };
                     if (controller.currentSearchTerm.isNotEmpty) {
+                      final invitee = controller.verifiedInvitee;
+                      if (invitee != null) {
+                        return VerifiedInviteeCard(
+                          key: ValueKey(invitee.userId),
+                          userId: invitee.userId,
+                          displayName: invitee.displayName,
+                          accountCompanyName: invitee.accountCompanyName,
+                          employeeCompanyChanged:
+                              controller.employeeCompanyChanged,
+                          external: invitee.external,
+                          personal: invitee.personal,
+                          membership:
+                              invitee.membership ?? memberships[invitee.userId],
+                          companyInvite:
+                              controller.inviteMode ==
+                              CompanyInviteMode.toCompany,
+                          onInvite: controller.inviting
+                              ? null
+                              : () => controller.inviteAction(invitee.userId),
+                        );
+                      }
                       final results = controller.foundProfiles;
                       if (results.isEmpty && !controller.loading) {
                         return Padding(
                           padding: const EdgeInsets.all(24.0),
                           child: Text(
                             companyName != null &&
+                                    controller.target?.canSearchPeople ==
+                                        true &&
                                     controller.inviteMode ==
                                         CompanyInviteMode.toCompanyChat
                                 ? l10n.companyScopeNoMatches(companyName)
@@ -260,9 +216,16 @@ class _InviteContactListTile extends StatelessWidget {
     final theme = Theme.of(context);
     final l10n = L10n.of(context);
     final handles = Matrix.of(context).userHandleService;
+    final bot = Matrix.of(context).isBotOrAiUser(profile.userId);
     final (action, icon) = switch (membership) {
-      Membership.join => (l10n.participant, Icons.check),
-      Membership.invite => (l10n.invited, Icons.schedule),
+      Membership.join => (
+        bot ? l10n.participant : l10n.contactInviteJoined,
+        Icons.check,
+      ),
+      Membership.invite => (
+        bot ? l10n.invited : l10n.contactInviteSent,
+        Icons.schedule,
+      ),
       Membership.knock => (l10n.knocking, Icons.schedule),
       _ => (l10n.invite, Icons.add),
     };
@@ -274,6 +237,14 @@ class _InviteContactListTile extends StatelessWidget {
       unknown: l10n.user,
     );
 
+    final compact =
+        MediaQuery.sizeOf(context).width < 490 ||
+        MediaQuery.textScalerOf(context).scale(14) > 18;
+    final button = TextButton.icon(
+      onPressed: membership == null ? onTap : null,
+      label: Text(action, textAlign: TextAlign.center),
+      icon: Icon(icon),
+    );
     return ListTile(
       leading: Avatar(
         mxContent: profile.avatarUrl,
@@ -297,17 +268,19 @@ class _InviteContactListTile extends StatelessWidget {
           ),
         ],
       ),
-      subtitle: Text(
-        userIdentifier(profile.userId, handles: handles),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(color: theme.colorScheme.secondary),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            userIdentifier(profile.userId, handles: handles),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: theme.colorScheme.secondary),
+          ),
+          if (compact) button,
+        ],
       ),
-      trailing: TextButton.icon(
-        onPressed: membership == null ? onTap : null,
-        label: Text(action),
-        icon: Icon(icon),
-      ),
+      trailing: compact ? null : button,
     );
   }
 }

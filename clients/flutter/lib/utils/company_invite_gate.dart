@@ -12,15 +12,8 @@ import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/app_toast.dart';
 
-/// Гейт приглашений в компанию (задача 13, спека
-/// 2026-10-14-search-sections-and-company-invite-admin-only; звонок 22.12).
-///
-/// Право — факт настройки компании: порог `invite` в power_levels её главного
-/// пространства, не константа. У кого права нет, у того входов «Пригласить» и
-/// «Получить ссылку-приглашение» нет вовсе (правило 14.10 «видно всем, без
-/// права плашка» отменено). Плашка осталась у ссылки «в Лизу» и QR профиля и на
-/// случай экрана, открытого до смены прав. На общих серверах, вне компании и на
-/// старом сервере без поля `company` гейт молчит — поведение прежнее.
+/// Вход в компанию проверяется по правам её главного пространства.
+/// Для чата применяется собственный порог invite, в том числе для гостей.
 
 /// Top-level пространство, в иерархию которого входит [space] (среди комнат
 /// клиента). Подпространство может жить на чужом домене (его создал участник
@@ -124,18 +117,17 @@ bool ensureCanInviteToSpace(BuildContext context, Room room) {
   return false;
 }
 
-/// Перед созданием ссылки на [room] (чат, канал или пространство): ссылка
-/// вводит и в компанию, поэтому нужно право компании.
+/// Право компании требуется только для приглашения в саму компанию.
 bool ensureCanCreateInviteLink(BuildContext context, Room room) {
-  if (companyInviteRight(context, room) ?? true) return true;
+  if (room.canInvite && (!room.isSpace || (companyInviteRight(context, room) ?? true))) {
+    return true;
+  }
   showInviteNotAllowed(context);
   return false;
 }
 
-/// Перед приглашением в Лизу (ссылка регистрации): на инстансе-компании
-/// регистрация по ссылке автоматически вводит в компанию, поэтому право
-/// проверяется по главному пространству. Главное пространство ещё не
-/// известно клиенту — не блокируем (сервер перепроверит).
+/// Приглашение в Лизу через главное пространство проверяем по правам
+/// самой компании. Это правило не распространяется на ссылки в отдельный чат.
 bool ensureCanInviteToLiza(BuildContext context) {
   final service = Matrix.of(context).singleSpaceService;
   final client = Matrix.of(context).client;

@@ -7,6 +7,7 @@ import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/secure_storage.dart';
@@ -76,19 +77,42 @@ Future<DatabaseApi> flutterMatrixSdkDatabaseBuilder(
       notADatabaseStreak: notADatabaseStreak,
     )) {
       case OpenFailureAction.keepPlatform:
-        _onDbStorageEvent(DbStorageEvent.platformException);
+        // Временная блокировка связки ключей (-25308 / KeychainLocked) —
+        // штатный сценарий сна/блокировки экрана Mac/iOS, а не общая ошибка
+        // хранилища GT-2326. Реальные PlatformException (напр. -34018) по-
+        // прежнему уходят в Monitoring.reportDbStorage.
+        final kcKind = classifyKeychainError(e);
+        final osStatus = extractKeychainOsStatus(e) ?? 'none';
+        Logs().w(
+          '[startup-recovery] phase=db_open reason=${kcKind.name} '
+          'osStatus=$osStatus outcome=retrying',
+        );
+        if (kcKind != KeychainErrorKind.locked &&
+            kcKind != KeychainErrorKind.missingKey) {
+          _onDbStorageEvent(DbStorageEvent.platformException);
+        }
       case OpenFailureAction.keepBusy:
         _onDbStorageEvent(DbStorageEvent.databaseBusy);
       case OpenFailureAction.keepCipherUnavailable:
         _onDbStorageEvent(DbStorageEvent.cipherUnavailable);
       case OpenFailureAction.keepCipherIncompatible:
+        Logs().w(
+          '[startup-recovery] phase=db_open reason=cipher_incompatible '
+          'streak=$notADatabaseStreak/$maxNotADatabaseStreak outcome=failed',
+        );
         _onDbStorageEvent(DbStorageEvent.cipherIncompatible);
       case OpenFailureAction.keep:
         break;
       case OpenFailureAction.quarantine:
         final path = await _getDatabasePath(clientName);
         await resetNotADatabaseStreak(path);
-        await _quarantineOrThrow(path, DbStorageEvent.quarantineOpen, e);
+        // Никогда не удаляем исходник БД/WAL при отказе rename (LABA-3371 P0-1).
+        await _quarantineOrThrow(
+          path,
+          DbStorageEvent.quarantineOpen,
+          e,
+          allowDeleteFallback: false,
+        );
         await _restoreSchemaBackup(path, schemaBackup);
     }
     rethrow;
@@ -113,10 +137,15 @@ Future<void> _restoreSchemaBackup(String path, String? backup) async {
 Future<void> _quarantineOrThrow(
   String path,
   DbStorageEvent reason,
-  Object cause,
-) async {
+  Object cause, {
+  bool allowDeleteFallback = false,
+}) async {
   _onDbStorageEvent(reason);
-  final freed = await quarantineDatabaseFiles(path, onEvent: _onDbStorageEvent);
+  final freed = await quarantineDatabaseFiles(
+    path,
+    onEvent: _onDbStorageEvent,
+    allowDeleteFallback: allowDeleteFallback,
+  );
   if (!freed) throw DatabasePathNotFreedException(cause);
 }
 
@@ -147,7 +176,11 @@ Future<MatrixSdkDatabase> _constructDatabase(
   }
 
   if (allowQuarantine && cipher != null) {
-    await quarantineOrphanedDatabase(path, onEvent: _onDbStorageEvent);
+    await quarantineOrphanedDatabase(
+      path,
+      onEvent: _onDbStorageEvent,
+      allowDeleteFallback: false,
+    );
   }
 
   Directory? fileStorageLocation;

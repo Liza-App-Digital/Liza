@@ -28,7 +28,8 @@ const _alice = '@alice:example.invalid';
 
 AuthProxyService _redeemService(String targetUserId) => AuthProxyService(
   httpClient: MockClient((request) async {
-    expect(request.url.path, endsWith('/redeem'));
+    expect(request.method, 'GET');
+    expect(request.url.path, endsWith('/preview'));
     return http.Response(
       jsonEncode({
         'status': 'user_invite',

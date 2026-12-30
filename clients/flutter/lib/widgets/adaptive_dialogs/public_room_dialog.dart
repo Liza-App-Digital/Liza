@@ -5,8 +5,8 @@ import 'package:flutter_linkify/flutter_linkify.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/l10n/l10n.dart';
-import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import '../../config/themes.dart';
 import '../../utils/message_link.dart';
 import '../../utils/url_launcher.dart';
@@ -38,43 +38,18 @@ class PublicRoomDialog extends StatelessWidget {
 
   void _joinRoom(BuildContext context) async {
     final client = Matrix.of(context).client;
-    final chunk = this.chunk;
-    final knock = chunk?.joinRule == 'knock';
-    final result = await showFutureLoadingDialog<String>(
+    final resolved = await showFutureLoadingDialog<PublishedRoomsChunk>(
       context: context,
-      future: () async {
-        if (chunk != null &&
-            client.getRoomById(chunk.roomId) != null &&
-            client.getRoomById(chunk.roomId)?.membership != Membership.leave) {
-          return chunk.roomId;
-        }
-        final roomId = chunk != null && knock
-            ? await client.knockRoom(chunk.roomId, via: via)
-            : await client.joinRoom(roomAlias ?? chunk!.roomId, via: via);
-
-        if (!knock && client.getRoomById(roomId) == null) {
-          await client.waitForRoomInSync(roomId);
-        }
-        return roomId;
-      },
+      future: () => _search(context),
     );
-    final roomId = result.result;
-    if (roomId == null) return;
-    if (knock && client.getRoomById(roomId) == null) {
-      Navigator.of(context).pop<bool>(true);
-      await showOkAlertDialog(
-        context: context,
-        title: L10n.of(context).youHaveKnocked,
-        message: L10n.of(context).pleaseWaitUntilInvited,
-      );
-      return;
-    }
-    if (result.error != null) return;
-    if (!context.mounted) return;
+    final target = resolved.result;
+    if (target == null || !context.mounted) return;
+    final roomId = target.roomId;
+    if (!await confirmRoomInvitation(context, client, roomId, via: via) || !context.mounted) return;
     Navigator.of(context).pop<bool>(true);
     // don't open the room if the joined room is a space
-    if (chunk?.roomType != 'm.space' &&
-        !client.getRoomById(result.result!)!.isSpace) {
+    if (target.roomType != 'm.space' &&
+        client.getRoomById(roomId)?.isSpace != true) {
       // Для ссылки на сообщение (navigateEventId задан) — скролл к событию;
       // eventId неприменим к пространству.
       context.go(roomEventPath(roomId, navigateEventId));

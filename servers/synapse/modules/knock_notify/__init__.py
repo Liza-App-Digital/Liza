@@ -16,13 +16,13 @@ event_reports (LABA-2241): не патчить ядро push, когда дос�
 
 Доступ только через публичный ModuleApi (is_mine, send_http_push_notification,
 register_third_party_rules_callbacks) — БД не трогаем; api._hs читает только
-общий хелпер synapse_modules._ha (в каком процессе слать пуш).
+общий хелпер synapse_modules._ha (какой процесс обслуживает получателя).
 """
 
 import logging
 from typing import Any
 
-from synapse_modules._ha import register_on_new_event_once
+from synapse_modules._ha import register_on_pusher
 from synapse_modules.knock_notify._logic import (
     MEMBER_EVENT_TYPE,
     POWER_LEVELS_TYPE,
@@ -42,8 +42,7 @@ class KnockNotifyModule:
 
     def __init__(self, config: dict[str, Any], api: Any) -> None:
         self._api = api
-        # HA: пуш шлёт один процесс инстанса, а не каждый (см. synapse_modules._ha).
-        register_on_new_event_once(api, self._on_new_event)
+        self._owns_pusher = register_on_pusher(api, self._on_new_event)
 
     async def _on_new_event(self, event: Any, state_events: Any) -> None:
         content = dict(getattr(event, "content", {}) or {})
@@ -54,8 +53,10 @@ class KnockNotifyModule:
         power_levels = self._state_content(state_events, POWER_LEVELS_TYPE)
         members = self._members(state_events)
         reviewers = knock_reviewers(
-            members, power_levels, knocker, self._api.is_mine
+            members, power_levels, knocker, self._api.is_mine,
+            create_event=state_events.get(("m.room.create", "")),
         )
+        reviewers = [uid for uid in reviewers if self._owns_pusher(uid)]
         if not reviewers:
             return
 

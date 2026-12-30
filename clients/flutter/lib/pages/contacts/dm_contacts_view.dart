@@ -6,6 +6,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/matrix.dart';
@@ -80,8 +81,10 @@ class _DmContactsViewState extends State<DmContactsView> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
-  List<DmContact> _collect(MatrixState matrix) =>
-      dmContactPeers(matrix.client.rooms, isBotOrAi: matrix.isBotOrAiUser);
+  List<DmContact> _collect(MatrixState matrix) => dmContactPeers(
+    matrix.client.rooms,
+    isBotOrAi: matrix.isBotOrAiUser,
+  ).where((c) => sameUserDirectory(matrix.client.userID, c.userId)).toList();
 
   Future<void> _load() async {
     if (!mounted) return;

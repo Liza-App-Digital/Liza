@@ -62,6 +62,7 @@ class _FakeService extends DemoAuthService {
   @override
   Future<DemoAuthCompleteResult> complete({
     required String ticket,
+    String? inviteCode,
     String? serverName,
   }) => _unexpected();
 }

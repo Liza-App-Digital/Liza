@@ -5,7 +5,7 @@ import logging
 from synapse.util.async_helpers import yieldable_gather_results
 
 from ._company import POLICY_PATH, CompanyPolicy, parse_policy_payload
-from ._scope import unavailable
+from ._scope import forbidden, unavailable
 from ._search import belongs_to_domain
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,20 @@ class FederatedUserSearchClient:
 
     def __init__(self, hs) -> None:
         self._fed_http = hs.get_federation_http_client()
+
+    async def invite_query(self, destination: str, action: str, **args) -> dict:
+        try:
+            response = await self._fed_http.get_json(
+                destination=destination, path=POLICY_PATH,
+                args={"scope": action, **args}, timeout=_FED_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == 403:
+                raise forbidden() from exc
+            raise unavailable("invite_federation") from exc
+        if not isinstance(response, dict) or response.get("scope") != action:
+            raise unavailable("invite_federation_format")
+        return response
 
     async def company_scope(self, destination, room_id=None, requester=None):
         args = {"scope": "root"}
@@ -38,14 +52,7 @@ class FederatedUserSearchClient:
     async def search(
         self, query: str, domains: list[str], searcher: str | None = None,
     ) -> list[dict]:
-        """Собрать результаты со всех доменов. Недоступный сосед даёт [].
-
-        searcher уходит соседу, чтобы тот показал людей своей скрытой
-        компании её участникам (иначе он считает ищущего посторонним).
-
-        Ошибка любого соседа не должна ронять поиск целиком — best-effort
-        по каждому домену независимо.
-        """
+        """Поиск по префиксу только в разрешённых каталогах ботов."""
         if not domains or not query:
             return []
 

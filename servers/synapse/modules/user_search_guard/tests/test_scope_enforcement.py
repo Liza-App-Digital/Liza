@@ -11,11 +11,14 @@ from synapse.api.errors import AuthError, SynapseError
 from synapse.api.room_versions import RoomVersions
 from synapse.event_auth import check_state_dependent_auth_rules
 from synapse.events import make_event_from_dict
-
 from synapse_modules.user_search_guard import UserSearchGuardModule
-from synapse_modules.user_search_guard._federation_servlet import UserSearchPolicyFederationServlet
+from synapse_modules.user_search_guard._federation_servlet import (
+    UserSearchPolicyFederationServlet,
+)
 from synapse_modules.user_search_guard._scope import (
-    _independent_space_txn, _parents_txn, parse_registry,
+    _independent_space_txn,
+    _parents_txn,
+    parse_registry,
 )
 from synapse_modules.user_search_guard.tests.test_module import (
     CONFIG,
@@ -43,11 +46,16 @@ run = asyncio.run
 
 
 def event(content, sender=ME, **kwargs):
-    return SimpleNamespace(content=content, sender=sender, **kwargs)
+    return SimpleNamespace(content=content, sender=sender, room_version=RoomVersions.V11, **kwargs)
 
 
 def room(space=False, parent=None):
-    state = {("m.room.create", ""): event({"type": "m.space"} if space else {})}
+    state = {
+        ("m.room.create", ""): event({"type": "m.space"} if space else {}),
+        ("m.room.member", ME): event({"membership": "join", "displayname": "Анна"}),
+        ("m.room.power_levels", ""): event({"users": {ME: 100}, "invite": 50}),
+        ("m.room.name", ""): event({"name": "Компания" if space else "Проект"}),
+    }
     if parent:
         state[("m.space.parent", parent)] = event({"via": [HOST]})
     return state
@@ -58,7 +66,7 @@ def guard():
     api = _FakeApi(hostname=HOST, loaded=[(SingleSpaceGuardModule, {})], main_root=ROOT)
     module = UserSearchGuardModule(CONFIG, api)
     states = {ROOT: room(True), SUB: room(True, ROOT), CHAT: room(), PERSONAL: room()}
-    joined = {ROOT: [ME, PEER, CUP, DISABLED, SERVICE], CHAT: [ME, OUTSIDE], SUB: [ME], PERSONAL: [ME]}
+    joined = {ROOT: [ME, PEER, CUP, DISABLED, SERVICE], CHAT: [ME], SUB: [ME], PERSONAL: [ME]}
 
     async def interaction(desc, func, *args):
         if desc == "user_search_guard_main_root":
@@ -66,11 +74,42 @@ def guard():
         return {SUB} if args[0] == CHAT else set()
 
     api.run_db_interaction = interaction
-    api.get_room_state = AsyncMock(side_effect=lambda rid, keys: states[rid])
+    api.get_room_state = AsyncMock(side_effect=lambda rid, keys: states.get(rid, {}))
     api._store.get_users_in_room = AsyncMock(side_effect=lambda rid: joined.get(rid, []))
     api._store.is_partial_state_room = AsyncMock(return_value=False)
+    api._store.is_room_blocked = AsyncMock(return_value=False)
+    api._store.ignored_users = AsyncMock(return_value=set())
+    api._store.get_invite_config_for_user = AsyncMock(return_value=SimpleNamespace(
+        get_invite_rule=lambda actor: None,
+    ))
+    api.account_data_manager = SimpleNamespace(get_global=AsyncMock(return_value={}))
+    api.get_userinfo_by_id = AsyncMock(return_value=SimpleNamespace(
+        approved=True, is_deactivated=False, locked=False, suspended=False, is_guest=False,
+    ))
+    api.get_profile_for_user = AsyncMock(return_value=SimpleNamespace(display_name="Гость", avatar_url=None))
     api.http_client.get_json = AsyncMock(return_value=REGISTRY)
     module._fed_client.search = AsyncMock(return_value=[])
+    module._federation_whitelist = lambda: ["elsewhere", "personal"]
+
+    async def remote(domain, action, **args):
+        if action == "account":
+            return {"account": {
+                "user_id": args["user_id"], "account_type": "personal" if domain == "personal" else "company",
+                "homeserver": domain, "display_name": "Пётр", "avatar_url": None,
+                "account_company_name": None if domain == "personal" else "Вторая",
+            }}
+        if action == "home":
+            return {"space_id": "!else", "company_domain": domain, "company_name": "Вторая",
+                    "banned": False, "inviter_banned": False}
+        if action == "placement":
+            return {**args, "space_id": ROOT, "company_domain": HOST, "company_name": "Компания",
+                    "banned": False, "inviter_banned": False}
+        raise AssertionError(action)
+
+    module._fed_client.invite_query = AsyncMock(side_effect=remote)
+    module._fed_client.company_scope = AsyncMock(
+        side_effect=lambda domain: None if domain == "personal" else "!else",
+    )
     return module, api, states, joined
 
 
@@ -130,7 +169,7 @@ def test_legacy_space_is_its_own_directory_not_the_main_company(guard):
     with pytest.raises(SynapseError):
         run(module.scope.directory(CHAT, ME))
     req = SimpleNamespace(user=SimpleNamespace(to_string=lambda: ME))
-    run(module.scope.check_initial_invites(req, {
+    run(module.invites.check_initial_invites(req, {
         "invite": [LOCAL_GUEST],
         "initial_state": [{"type": "m.space.parent", "state_key": SUB,
                            "content": {"via": [HOST]}}],
@@ -164,7 +203,7 @@ def test_only_confirmed_independent_spaces_without_parent_history():
 
 
 def test_unconfirmed_detached_space_still_fails_closed(guard):
-    module, api, states, joined = guard
+    module, api, states, _ = guard
     states[SUB] = room(True)
     api.run_db_interaction = AsyncMock(side_effect=[ROOT, set(), False])
     with pytest.raises(SynapseError) as err:
@@ -183,7 +222,7 @@ def test_scoped_search_reads_joined_profiles_before_limit_and_never_fans_out(gua
     profiles.update({u: SimpleNamespace(display_name="Пётр", avatar_url=None) for u in joined[ROOT]})
     api._store.get_users_in_room_with_profiles = AsyncMock(return_value=profiles)
     api._store.search_user_dir = AsyncMock(side_effect=AssertionError)
-    assert [r["user_id"] for r in run(module.search("пёт", ME, space_id=ROOT))] == [ME, PEER]
+    assert [r["user_id"] for r in run(module.search("пёт", ME, space_id=ROOT))] == [ME]
     joined[ROOT].remove(PEER)
     assert [r["user_id"] for r in run(module.search("пёт", ME, space_id=ROOT))] == [ME]
     module._fed_client.search.assert_not_called()
@@ -198,9 +237,7 @@ def test_external_search_and_actual_root_invite_only_allow_external_people(guard
     module, _, _, _ = guard
     ids = [OUTSIDE, ME, PEER, CUP, AGENT, DISABLED, SERVICE, "@unknown:bots.liza.ru"]
     module.search_local_users = AsyncMock(return_value=[{"user_id": u} for u in ids])
-    assert run(module.search("user", ME, space_id=ROOT, exclude_space_members=True)) == [
-        {"user_id": OUTSIDE},
-    ]
+    assert run(module.search("user", ME, space_id=ROOT, exclude_space_members=True)) == []
     assert [u for u in ids if invite(guard, u, ROOT)] == [OUTSIDE]
 
 
@@ -210,7 +247,7 @@ def test_direct_human_invite_does_not_require_joining_company_or_open_directory(
     assert invite(guard, PEER)
     assert invite(guard, OUTSIDE)
     assert invite(guard, LOCAL_GUEST, SUB)
-    assert invite(guard, OUTSIDE, PERSONAL)
+    assert not invite(guard, OUTSIDE, PERSONAL)
     joined[ROOT].remove(PEER)
     assert invite(guard, PEER)
     directory = run(module.scope.directory(ROOT, ME))
@@ -237,9 +274,9 @@ def test_inviting_a_human_still_requires_matrix_invite_power(guard, level):
     ]
     states[CHAT] = {(e.type, e.state_key): e for e in state}
     request = state_event("m.room.member", OUTSIDE, {"membership": "invite"})
-    # Колбэк не выдаёт прав сам. Последнее слово остаётся за правилами комнаты.
+    # Повторная проверка в колбэке совпадает с правилами самого Matrix.
     check = api.third_party_rules["check_event_allowed"]
-    assert run(check(request, states[CHAT])) == (True, None)
+    assert run(check(request, states[CHAT])) == (level >= 50, None)
     if level >= 50:
         check_state_dependent_auth_rules(request, state)
     else:
@@ -288,8 +325,10 @@ def test_initial_invite_respects_automatic_placement_and_personal_groups(guard):
         "users": {ME: 50}, "events": {"com.liza.space.create_channel": 100},
     })
     config = {"invite": [OUTSIDE]}
-    run(callback(requester, dict(config, is_direct=True), False))
-    run(callback(requester, dict(config, creation_content={"com.liza.chat.type": "channel"}), False))
+    with pytest.raises(SynapseError):
+        run(callback(requester, dict(config, is_direct=True), False))
+    with pytest.raises(SynapseError):
+        run(callback(requester, dict(config, creation_content={"com.liza.chat.type": "channel"}), False))
     run(callback(requester, {"invite": []}, False))
     api.http_client.get_json.assert_not_called()
     run(callback(requester, config, False))
@@ -327,7 +366,7 @@ def test_unavailable_registry_partial_state_and_cycles_do_not_widen_scope(guard)
     with pytest.raises(SynapseError) as err:
         invite(guard, PEER)
     assert err.value.code == 503
-    assert invite(guard, OUTSIDE, PERSONAL)
+    assert not invite(guard, OUTSIDE, PERSONAL)
     api._store.is_partial_state_room.return_value = True
     with pytest.raises(SynapseError) as err:
         invite(guard, PEER)
@@ -354,6 +393,7 @@ def test_reverse_legacy_links_ignore_removed_children():
 
 def test_remote_company_uses_signed_policy_and_never_trusts_arbitrary_origin(guard):
     module, _, states, _ = guard
+    module._federation_whitelist = list
     states[ROOT][("m.room.create", "")].sender = PEER
     module._fed_client.company_scope = AsyncMock(return_value=ROOT)
     with pytest.raises(SynapseError):
@@ -362,7 +402,7 @@ def test_remote_company_uses_signed_policy_and_never_trusts_arbitrary_origin(gua
     module._federation_whitelist = lambda: ["elsewhere"]
     assert run(module.scope.directory(ROOT, ME)).agents == {AGENT}
     assert run(module.scope.resolve(CHAT, ME)) == ROOT
-    module._fed_client.company_scope.assert_awaited_once_with("elsewhere")
+    assert all(call.args == ("elsewhere",) for call in module._fed_client.company_scope.await_args_list)
 
 
 def test_guest_without_parent_state_confirms_only_the_original_room(guard):
@@ -385,6 +425,7 @@ def test_guest_without_parent_state_confirms_only_the_original_room(guard):
 
 def test_unconfirmed_parent_never_becomes_personal_or_recurses(guard):
     module, api, states, joined = guard
+    module._federation_whitelist = list
     joined[CHAT].append(LOCAL_GUEST)
     states[CHAT] = room(parent=ROOT)
     states[ROOT] = {}
@@ -409,7 +450,7 @@ def test_wrong_remote_root_cannot_make_a_company_room_personal(guard):
     module, _, states, _ = guard
     states[ROOT][("m.room.create", "")].sender = PEER
     module._federation_whitelist = lambda: ["elsewhere"]
-    module._fed_client.company_scope = AsyncMock(side_effect=["!wrong", None, None])
+    module._fed_client.company_scope = AsyncMock(side_effect=["!wrong", None] * 2)
     with pytest.raises(SynapseError) as err:
         run(module.scope.resolve(CHAT, ME))
     assert err.value.code == 503
@@ -435,7 +476,8 @@ def test_missing_root_or_multiple_companies_never_becomes_personal(guard):
 
 
 def test_federated_room_check_verifies_origin_and_membership(guard):
-    module, _, _, _ = guard
+    module, _, _, joined = guard
+    joined[CHAT].append(OUTSIDE)
     servlet = UserSearchPolicyFederationServlet.__new__(UserSearchPolicyFederationServlet)
     servlet._module = module
     code, response = run(servlet.on_GET("elsewhere", None, {b"scope": [b"root"]}))
@@ -457,13 +499,15 @@ def test_old_remote_and_unavailable_legacy_parent_cannot_widen_scope(guard):
     states[CHAT][("m.room.create", "")].sender = PEER
     api.run_db_interaction = AsyncMock(return_value=set())
     module._federation_whitelist = lambda: ["elsewhere"]
+    remote = module._fed_client.invite_query
+    del module._fed_client.invite_query
     module._fed_client._fed_http = SimpleNamespace(
         get_json=AsyncMock(return_value={"hidden_company": False, "room_id": None}),
     )
     with pytest.raises(SynapseError) as err:
         invite(guard, OUTSIDE)
     assert err.value.code == 503
-    module._fed_client._fed_http.get_json.return_value = {"room_id": CHAT, "space_id": ROOT}
+    module._fed_client.invite_query = remote
     module._main_root_id = ROOT
     assert invite(guard, OUTSIDE)
     assert not invite(guard, DISABLED)
@@ -489,6 +533,10 @@ def test_cross_company_chat_owner_can_invite_liza_and_company_agents_without_roo
     api.run_db_interaction = AsyncMock(return_value=set())
     module._federation_whitelist = lambda: ["m2.liza.ru"]
     module._fed_client.company_scope = AsyncMock(return_value=m2_root)
+    module._fed_client.invite_query = AsyncMock(side_effect=lambda domain, action, **args: {
+        **args, "space_id": m2_root, "company_name": "M2", "company_domain": "m2.liza.ru", "banned": False,
+        "inviter_banned": False,
+    })
     api.http_client.get_json = AsyncMock(return_value={
         "space_id": m2_root,
         "registered": [liza, m2_agent, m2_disabled, SERVICE],
@@ -517,7 +565,7 @@ def test_cross_company_chat_owner_can_invite_liza_and_company_agents_without_roo
 
 
 def test_company_invite_blocks_already_joined_and_pending_invited_members(guard):
-    module, api, states, joined = guard
+    module, api, states, _ = guard
     already_invited = "@invited:elsewhere"
     already_knocking = "@knocking:elsewhere"
     api._store.get_invited_users_in_room = AsyncMock(return_value=[already_invited])
@@ -529,17 +577,15 @@ def test_company_invite_blocks_already_joined_and_pending_invited_members(guard)
         {"user_id": PEER},
         {"user_id": already_invited},
     ])
-    assert run(module.search("user", ME, space_id=ROOT, exclude_space_members=True)) == [
-        {"user_id": OUTSIDE},
-    ]
+    assert run(module.search("user", ME, space_id=ROOT, exclude_space_members=True)) == []
     assert invite(guard, OUTSIDE, ROOT)
     assert not invite(guard, PEER, ROOT)
     assert not invite(guard, already_invited, ROOT)
-    assert not invite(guard, already_knocking, ROOT)
+    assert invite(guard, already_knocking, ROOT)  # Одобрение заявки
 
 
 def test_unavailable_reasons_stay_fail_closed_503(guard, caplog):
-    module, api, states, _ = guard
+    module, api, _, _ = guard
     caplog.set_level("WARNING")
 
     # 1. partial_state комнаты → 503 fail-closed с причиной partial_state

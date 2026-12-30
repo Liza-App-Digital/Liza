@@ -18,7 +18,7 @@ module-level ``register_servlets``, которую TransportLayerServer.__init__
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from synapse.federation.transport.server._base import (
     BaseFederationServlet,
@@ -26,7 +26,7 @@ from synapse.federation.transport.server._base import (
 from synapse.types import JsonDict
 
 from ._company import trusted_remote_searcher
-from ._scope import forbidden
+from ._scope import BOT_DOMAIN, forbidden
 
 if TYPE_CHECKING:
     from synapse.federation.transport.server._base import Authenticator
@@ -61,7 +61,7 @@ class UserSearchFederationServlet(BaseFederationServlet):
     async def on_GET(
         self,
         origin: str,
-        content: Optional[bytes],
+        content: bytes | None,
         query: dict[bytes, list[bytes]],
     ) -> tuple[int, JsonDict]:
         raw = query.get(b"query", [b""])[0]
@@ -69,8 +69,9 @@ class UserSearchFederationServlet(BaseFederationServlet):
         if not search_term:
             return 200, {"results": []}
 
-        if self._module is None or not self._module.share_users_over_federation:
-            # Инстанс закрыт: своих людей наружу не отдаём, но сами искать можем.
+        if (self._module is None or not self._module.share_users_over_federation
+                or self._module.scope.local != BOT_DOMAIN):
+            # Включая старых соседей: отдельный контракт для точного адреса.
             return 200, {"results": []}
 
         # Ищущего называет сам сосед (searcher), и только своего: чужой MXID
@@ -111,10 +112,18 @@ class UserSearchPolicyFederationServlet(BaseFederationServlet):
     async def on_GET(
         self,
         origin: str,
-        content: Optional[bytes],
+        content: bytes | None,
         query: dict[bytes, list[bytes]],
     ) -> tuple[int, JsonDict]:
         scope = query.get(b"scope", [b""])[0]
+        if scope in (b"account", b"placement", b"preview", b"home", b"eligibility"):
+            if origin not in self._module._federation_whitelist():
+                raise forbidden()
+            action = scope.decode("ascii")
+            return 200, {
+                "scope": action,
+                **await self._module.invites.federation_query(action, origin, query),
+            }
         if scope == b"root":
             scope_service = self._module.scope
             return 200, {"space_id": await scope_service.root(scope_service.local)}
@@ -131,7 +140,7 @@ class UserSearchPolicyFederationServlet(BaseFederationServlet):
         return 200, policy.to_json()
 
 
-def install_servlet(module_api: "ModuleApi", module: Any) -> None:
+def install_servlet(module_api: ModuleApi, module: Any) -> None:
     """Зарегистрировать сервлет внутри TransportLayerServer (monkey-patch).
 
     Идемпотентно: повторный вызов ничего не делает.
@@ -150,10 +159,10 @@ def install_servlet(module_api: "ModuleApi", module: Any) -> None:
     original_register = fed_server_pkg.register_servlets
 
     def patched_register_servlets(
-        hs: "HomeServer",
-        resource: "HttpServer",
-        authenticator: "Authenticator",
-        ratelimiter: "FederationRateLimiter",
+        hs: HomeServer,
+        resource: HttpServer,
+        authenticator: Authenticator,
+        ratelimiter: FederationRateLimiter,
         servlet_groups: Any = None,
     ) -> None:
         original_register(

@@ -1,13 +1,8 @@
-"""Федеративный поиск пользователей по всем инстансам Liza.
+"""Поиск людей на своём сервере и точная проверка внешнего адреса для чата.
 
-Штатный /_matrix/client/v3/user_directory/search не федерируется: Synapse
-ищет только по локальной таблице user_directory, а remote-профили попадают
-в неё лишь при наличии общей комнаты. Поэтому пользователя со свежего
-инстанса нельзя найти иначе как вводом полного MXID.
-
-Модуль добавляет веер по federation_domain_whitelist: свои результаты
-берём из штатного search_user_dir, чужие спрашиваем у соседей через
-собственный federation-эндпоинт.
+Запросы по префиксу не покидают каталог людей. Федеративный поиск по
+имени нужен только для ботов. Общая комната или подписка на чужую
+компанию не дают доступа к справочнику её сотрудников.
 
 Он же прячет приватных ботов (private-bots-by-default): один фильтр
 is_hidden на трёх путях — колбэк check_username_for_spam штатного
@@ -16,16 +11,13 @@ is_hidden на трёх путях — колбэк check_username_for_spam шт
 Набор приватных ботов {mxid: owner} фон раз в 60 с тянет из реестра
 liza-bot-api; статический hidden_users скрывает служебные аккаунты от всех.
 
-И людей приватной компании (решение постановщика 14.10): они не находятся по
-имени у тех, кто не в компании; точный MXID и телефон фильтр не видит.
-Своя политика считается из single_space_guard, политики соседей — фоном
-раз в 60 с по federation (_company.py, спека
-docs/superpowers/specs/2026-10-14-hidden-company-members-search-design.md).
+Старый флаг hide_company_members может дополнительно ограничить выдачу,
+но его отключение не открывает чужие каталоги.
 """
 
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from synapse.api.errors import AuthError, SynapseError
 from synapse.logging.context import run_in_background
@@ -42,7 +34,8 @@ from ._company import (
 )
 from ._federation import FederatedUserSearchClient
 from ._federation_servlet import install_servlet
-from ._scope import CompanyScope
+from ._invite import InvitePolicy
+from ._scope import BOT_DOMAIN, CompanyScope, forbidden
 from ._search import (
     MIN_FEDERATED_QUERY_LEN,
     deduplicate_users,
@@ -69,6 +62,14 @@ class UserSearchGuardModule:
         self.share_users_over_federation = bool(
             config.get("share_users_over_federation", True)
         )
+        # Закрытый сервер может разрешить проверку одного адреса конкретным
+        # соседям. Общий поиск и список разрешённых серверов не меняются.
+        origins = config.get("exact_invite_origins")
+        self.exact_invite_origins = (
+            frozenset(origins)
+            if isinstance(origins, list) and all(isinstance(s, str) for s in origins)
+            else frozenset()
+        )
         self._fed_client = FederatedUserSearchClient(api._hs)
 
         # Служебные аккаунты (не боты), скрытые из поиска для всех, без
@@ -76,7 +77,7 @@ class UserSearchGuardModule:
         self.deny_list: frozenset[str] = frozenset(config.get("hidden_users") or ())
         # Приватные боты приходят из реестра liza-bot-api. Без registry_url
         # (локальный стенд) фильтр работает только по deny_list.
-        self.hidden_cache: Optional[HiddenBotsCache] = None
+        self.hidden_cache: HiddenBotsCache | None = None
         registry_url = (config.get("registry_url") or "").strip()
         secret = ""
         if registry_url:
@@ -112,8 +113,9 @@ class UserSearchGuardModule:
         # как и сам single_space_guard.
         self._is_company = is_company_instance(self._loaded_modules())
         self.scope = CompanyScope(self, registry_url, secret)
-        self._main_root_id: Optional[str] = None
-        self._own_policy: Optional[CompanyPolicy] = None
+        self.invites = InvitePolicy(self)
+        self._main_root_id: str | None = None
+        self._own_policy: CompanyPolicy | None = None
         self._remote_policies: dict[str, CompanyPolicy] = {}
         api.run_as_background_process(
             "user_search_guard_policy_initial", self.refresh_policies,
@@ -133,7 +135,8 @@ class UserSearchGuardModule:
 
         api.register_third_party_rules_callbacks(
             check_event_allowed=self._check_event_allowed,
-            on_create_room=self.scope.check_initial_invites,
+            on_create_room=self.invites.check_initial_invites,
+            check_threepid_can_be_invited=self.invites.check_threepid,
         )
         install_servlet(api, self)
         api.register_web_resource(
@@ -148,6 +151,14 @@ class UserSearchGuardModule:
             "/_synapse/client/user_search/v1/company_members",
             _CompanyMembersResource(api, self),
         )
+        for endpoint, resource_cls in (
+            ("invite_target", _InviteTargetResource),
+            ("invite_context", _InviteContextResource),
+            ("registration_context", _RegistrationContextResource),
+        ):
+            api.register_web_resource(
+                "/_synapse/client/user_search/v1/" + endpoint, resource_cls(api, self),
+            )
         logger.info(
             "UserSearchGuardModule loaded (share_over_federation=%s, registry=%s, hidden_users=%d, hide_company_members=%s, company=%s)",
             self.share_users_over_federation,
@@ -169,7 +180,7 @@ class UserSearchGuardModule:
             self._own_policy = await self._compute_own_policy()
         return self._own_policy
 
-    async def company_root(self) -> Optional[str]:
+    async def company_root(self) -> str | None:
         if not self._is_company:
             return None
         if self._main_root_id is None:
@@ -207,7 +218,7 @@ class UserSearchGuardModule:
         fetched = await self._fed_client.fetch_policies(domains)
         self._remote_policies.update(fetched)
 
-    def _policy_for(self, user_id: str) -> Optional[CompanyPolicy]:
+    def _policy_for(self, user_id: str) -> CompanyPolicy | None:
         if not self.hide_company_members:
             return None
         domain = domain_of(user_id)
@@ -220,22 +231,26 @@ class UserSearchGuardModule:
         raw_headers = {k.encode(): [v.encode()] for k, v in headers.items()}
         return await self._api.http_client.get_json(url, headers=raw_headers)
 
-    def is_hidden(self, user_id: str, searcher: Optional[str]) -> bool:
+    def is_hidden(self, user_id: str, searcher: str | None) -> bool:
         hidden_bots = self.hidden_cache.hidden_bots if self.hidden_cache else {}
         return is_hidden(user_id, searcher, hidden_bots, self.deny_list)
 
     async def is_hidden_from(
         self,
         user_id: str,
-        searcher: Optional[str],
+        searcher: str | None,
         *,
         federated: bool = False,
     ) -> bool:
-        """is_hidden + скрытая компания. Порядок: hidden_users → приватный бот →
-        компания; запрос к БД (кэш get_rooms_for_user) — только для людей
-        скрытой компании и чужого ищущего. federated=True: для приватных ботов
-        ищущий неизвестен всегда (RL-private-bots)."""
+        """Изоляция каталога применяется независимо от hide_company_members.
+
+        Для федеративного поиска владелец приватного бота всегда неизвестен.
+        """
         if self.is_hidden(user_id, None if federated else searcher):
+            return True
+        # Приватный бот на старом инстансе доступен только владельцу.
+        if (domain_of(user_id) not in (domain_of(searcher or ""), BOT_DOMAIN)
+                and (not self.hidden_cache or user_id not in self.hidden_cache.hidden_bots)):
             return True
         if not self.hide_company_members:
             return False
@@ -250,7 +265,7 @@ class UserSearchGuardModule:
             rooms = await self._api._store.get_rooms_for_user(searcher)
         return is_hidden_company_member(user_id, searcher, policy, rooms)
 
-    async def filter_hidden(self, users: list[dict], searcher: Optional[str]) -> list[dict]:
+    async def filter_hidden(self, users: list[dict], searcher: str | None) -> list[dict]:
         out = []
         for u in users:
             if not await self.is_hidden_from(u.get("user_id", ""), searcher):
@@ -276,7 +291,7 @@ class UserSearchGuardModule:
         self,
         query: str,
         limit: int,
-        searcher: Optional[str] = None,
+        searcher: str | None = None,
         *,
         federated: bool = False,
     ) -> list[dict]:
@@ -284,10 +299,7 @@ class UserSearchGuardModule:
 
         Идёт мимо UserDirectoryHandler, а значит и мимо колбэка
         check_username_for_spam, — поэтому скрытых фильтруем здесь сами.
-        searcher=None скрывает всех приватных ботов и людей скрытой компании.
-        federated=True (ответ соседу): приватные боты считают ищущего
-        неизвестным всегда, а скрытая компания пускает названного соседом
-        участника — это «свои видят своих» через федерацию.
+        Федеративно доступны только публичные боты.
         """
         server_name = self._api._hs.hostname
         # search_user_dir требует user_id запрашивающего; для федеративного
@@ -316,13 +328,15 @@ class UserSearchGuardModule:
         return out
 
     async def _check_event_allowed(self, event, state_events):
-        # Решение принимает HS отправителя. Не блокируем доставку уже принятых
-        # федеративных событий и не трогаем выход из чата или обычную переписку.
-        if (event.type != "m.room.member" or event.content.get("membership") != "invite"
-                or not self._api.is_mine(event.sender)):
+        if event.type != "m.room.member":
             return True, None
+        action = event.content.get("membership")
         try:
-            return await self.scope.allow_invite(event, state_events), None
+            if action == "invite" and self._api.is_mine(event.sender):
+                return await self.invites.allow_invite(event, state_events), None
+            if action in ("join", "knock"):
+                return await self.invites.allow_entry(event, state_events), None
+            return True, None
         except SynapseError as exc:
             logger.info("Company invitation rejected (%s)", exc.code)
             if exc.code == 503:
@@ -349,16 +363,16 @@ class UserSearchGuardModule:
         query: str,
         requester_id: str,
         *,
-        space_id: Optional[str] = None,
+        space_id: str | None = None,
         exclude_space_members: bool = False,
     ) -> list[dict]:
-        """Свои + федеративные результаты, дедуп по user_id и скоуп компании."""
+        """Свой каталог и разрешённые боты. Чужому серверу людей запрос не уходит."""
         query = (query or "").strip()
         if exclude_space_members and space_id is None:
             raise SynapseError(400, "Missing space_id", errcode="M_INVALID_PARAM")
         directory = None
         if space_id is not None:
-            directory = await self.scope.directory(space_id, requester_id)
+            directory = await self.scope.directory(space_id, requester_id, local_people_only=True)
         if not query:
             return []
         if directory is not None and not exclude_space_members:
@@ -366,9 +380,9 @@ class UserSearchGuardModule:
 
         results = await self.search_local_users(query, _MAX_RESULTS, requester_id)
 
-        if len(query) >= MIN_FEDERATED_QUERY_LEN:
-            domains = self._federation_whitelist()
-            remote = await self._fed_client.search(query, domains, requester_id)
+        if (directory is None and len(query) >= MIN_FEDERATED_QUERY_LEN
+                and self.scope.local != BOT_DOMAIN and BOT_DOMAIN in self._federation_whitelist()):
+            remote = await self._fed_client.search(query, [BOT_DOMAIN], requester_id)
             # Сосед фильтрует свою выдачу сам, но ещё не обновлённый инстанс
             # может отдать приватного бота или человека скрытой компании —
             # добиваем своим набором.
@@ -380,6 +394,7 @@ class UserSearchGuardModule:
                 u for u in deduped
                 if u["user_id"] not in directory.members
                 and u["user_id"] not in directory.pending
+                and domain_of(u["user_id"]) == self.scope.local
                 and directory.human(u["user_id"])
             ]
         return deduped[:_MAX_RESULTS]
@@ -432,6 +447,7 @@ class _UserSearchResource(resource.Resource):
     def _json(self, request: server.Request, data: dict, status: int = 200) -> None:
         request.setResponseCode(status)
         request.setHeader(b"Content-Type", b"application/json")
+        request.setHeader(b"Cache-Control", b"no-store")
         request.write(json.dumps(data).encode())
         request.finish()
 
@@ -456,7 +472,9 @@ class _CompanyMembersResource(_UserSearchResource):
     async def _handle_get(self, request: server.Request) -> None:
         requester = await self._api.get_user_by_req(request)
         space_id = _arg(request, b"space_id")
-        directory = await self._module.scope.directory(space_id, requester.user.to_string())
+        directory = await self._module.scope.directory(
+            space_id, requester.user.to_string(), local_people_only=True,
+        )
         self._json(request, {
             "space_id": space_id,
             "members": sorted(directory.members),
@@ -470,5 +488,45 @@ class _RoomCompanyResource(_UserSearchResource):
     async def _handle_get(self, request: server.Request) -> None:
         requester = await self._api.get_user_by_req(request)
         room_id = _arg(request, b"room_id")
-        root = await self._module.scope.resolve(room_id, requester.user.to_string())
-        self._json(request, {"room_id": room_id, "space_id": root})
+        context = await self._module.invites.invite_target(room_id, requester.user.to_string())
+        self._json(request, {"room_id": room_id, "space_id": context["space_id"]})
+
+
+class _InviteTargetResource(_UserSearchResource):
+    async def _handle_get(self, request: server.Request) -> None:
+        requester = await self._api.get_user_by_req(request)
+        actor = requester.user.to_string()
+        room = _arg(request, b"room_id")
+        flags = (_arg(request, b"preview"), _arg(request, b"creating"))
+        user = _arg(request, b"user_id")
+        parent = _arg(request, b"parent_id")
+        kind = _arg(request, b"kind")
+        via = _arg(request, b"via")
+        service = self._module.invites
+        if flags == ("1", None) and not (parent or user or kind):
+            result = await service.preview(room, actor, via)
+        elif flags == (None, "1") and room is None and via is None:
+            result = await service.creation_target(actor, user, parent, kind or "chat")
+        elif flags == (None, None) and not (parent or via or kind):
+            result = await service.invite_target(room, actor, user)
+        else:
+            raise SynapseError(400, "Invalid invite context", errcode="M_INVALID_PARAM")
+        self._json(request, result)
+
+
+class _InviteContextResource(_UserSearchResource):
+    async def _handle_get(self, request: server.Request) -> None:
+        requester = await self._api.get_user_by_req(request)
+        if not await self._api.is_user_admin(requester.user.to_string()):
+            raise forbidden()
+        self._json(request, await self._context(request))
+
+    async def _context(self, request):
+        return await self._module.invites.context(
+            _arg(request, b"room_id"), _arg(request, b"inviter"), _arg(request, b"user_id"),
+        )
+
+
+class _RegistrationContextResource(_InviteContextResource):
+    async def _context(self, request):
+        return await self._module.invites.registration_context()

@@ -175,6 +175,8 @@ class ApnsPushService {
       switch (call.method) {
         case 'onScreenLock':
           ScreenLockState.update(call.arguments == true);
+        case 'onSystemSleep':
+          ScreenLockState.notifySleep();
         case 'onSystemWake':
           ScreenLockState.notifyWake();
         case 'onNotificationTap':
@@ -253,6 +255,10 @@ class ApnsPushService {
         final locked = call.arguments == true;
         Logs().v('[APNs] Screen ${locked ? 'locked' : 'unlocked'}');
         ScreenLockState.update(locked);
+        break;
+      case 'onSystemSleep':
+        Logs().v('[APNs] System/screen sleeping');
+        ScreenLockState.notifySleep();
         break;
       case 'onSystemWake':
         Logs().v('[APNs] System/screen woke');

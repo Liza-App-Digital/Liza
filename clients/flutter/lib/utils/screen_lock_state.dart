@@ -16,6 +16,11 @@ import 'package:flutter/foundation.dart';
 abstract final class ScreenLockState {
   static final ValueNotifier<bool> locked = ValueNotifier<bool>(false);
 
+  /// Признак сна ОС/экрана (macOS `willSleepNotification` /
+  /// `screensDidSleepNotification`): даёт достоверную границу начала сна
+  /// для `UiResponsivenessMonitor` (LABA-3370 AC #3).
+  static final ValueNotifier<bool> sleeping = ValueNotifier<bool>(false);
+
   /// Счётчик событий пробуждения системы/экрана (macOS `didWakeNotification` /
   /// `screensDidWakeNotification`): позволяет экрану повтора старта мгновенно
   /// перепроверить Keychain сразу после пробуждения Мака, даже если окно Лизы
@@ -23,18 +28,25 @@ abstract final class ScreenLockState {
   static final ValueNotifier<int> wakeCounter = ValueNotifier<int>(0);
 
   static bool get isLocked => locked.value;
+  static bool get isSleeping => sleeping.value;
 
   static void update(bool value) {
     if (locked.value != value) locked.value = value;
   }
 
+  static void notifySleep() {
+    if (!sleeping.value) sleeping.value = true;
+  }
+
   static void notifyWake() {
+    if (sleeping.value) sleeping.value = false;
     wakeCounter.value++;
   }
 
   @visibleForTesting
   static void reset() {
     locked.value = false;
+    sleeping.value = false;
     wakeCounter.value = 0;
   }
 }

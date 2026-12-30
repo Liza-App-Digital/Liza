@@ -6,6 +6,8 @@ import 'package:matrix/matrix.dart';
 import 'package:punycode/punycode.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
+import 'package:liza/utils/invite_target.dart';
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/invite_link_parser.dart';
@@ -139,6 +141,13 @@ class UrlLauncher {
   }
 
   void openMatrixToUrl() async {
+    // Сканер передаёт сюда и QR с короткой ссылкой Лизы.
+    final uri = Uri.tryParse(this.url ?? '');
+    final route = uri == null ? null : resolveInternalRoute(uri);
+    if (route != null) {
+      context.go(route);
+      return;
+    }
     final matrix = Matrix.of(context);
     final url = this.url!.replaceFirst(
       AppConfig.deepLinkPrefix,
@@ -212,7 +221,19 @@ class UrlLauncher {
           );
           return;
         case MatrixToOpenAction.notMemberInfo:
-          // `!roomId` у не-участника. Наши ЧАТЫ invite-only (joinRoom
+          if (!context.mounted) return;
+          if (event == null) {
+            final client = matrix.client;
+            final joined = await confirmRoomInvitation(
+              context, client, roomIdOrAlias,
+              via: servers.isNotEmpty ? servers.toList() : null,
+            );
+            if (joined && context.mounted && client == matrix.client) {
+              context.go(roomEventPath(roomIdOrAlias, null));
+            }
+            return;
+          }
+          // В закрытой комнате нельзя показать чужое сообщение (joinRoom
           // постороннего = M_FORBIDDEN) → комнату не показать. Peek сюда не
           // относится: он только для открытых КАНАЛОВ (world_readable), и они
           // открываются своей веткой через ChannelPeekPage.
@@ -229,20 +250,30 @@ class UrlLauncher {
       }
     } else if (identityParts.primaryIdentifier.sigil == '@') {
       final userId = identityParts.primaryIdentifier;
-      var noProfileWarning = false;
-      final profileResult = await showFutureLoadingDialog(
+      // Введённый адрес или QR с MXID не подтверждает выдачу профиля.
+      // Приглашение по коду Лизы обрабатывается выше отдельным маршрутом.
+      final client = matrix.client;
+      if (!sameUserDirectory(client.userID, userId) && !isAgentAddress(userId)) {
+        showAppToast(context, L10n.of(context).profileNotFound, tone: AppToastTone.error);
+        return;
+      }
+      final result = await showFutureLoadingDialog<Profile?>(
         context: context,
-        future: () =>
-            matrix.client.getProfileFromUserId(userId).catchError((_) {
-              noProfileWarning = true;
-              return Profile(userId: userId);
-            }),
+        future: () async {
+          try {
+            return await client.getProfileFromUserId(userId);
+          } catch (_) {
+            return null;
+          }
+        },
       );
-      await UserDialog.show(
-        context: context,
-        profile: profileResult.result!,
-        noProfileWarning: noProfileWarning,
-      );
+      if (!context.mounted || matrix.client != client) return;
+      final profile = result.result;
+      if (profile == null || profile.userId != userId) {
+        showAppToast(context, L10n.of(context).profileNotFound, tone: AppToastTone.error);
+        return;
+      }
+      await UserDialog.show(context: context, profile: profile);
     }
   }
 }

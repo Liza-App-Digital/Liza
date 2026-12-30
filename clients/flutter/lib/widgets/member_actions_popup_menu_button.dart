@@ -9,6 +9,8 @@ import 'package:liza/utils/stories/active_stories_provider.dart';
 import 'package:liza/utils/stories/stories_seen_store.dart';
 import 'package:liza/widgets/permission_slider_dialog.dart';
 import 'package:liza/utils/invite_with_timeout.dart';
+import 'package:liza/utils/join_request_decision.dart';
+import 'package:liza/utils/knock_requests.dart';
 import 'adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'adaptive_dialogs/show_text_input_dialog.dart';
 import 'adaptive_dialogs/user_dialog.dart';
@@ -157,14 +159,16 @@ void showMemberActionsPopupMenu({
             ],
           ),
         ),
-      if (user.membership == Membership.knock)
+      if (user.membership == Membership.knock &&
+          user.room.canInvite &&
+          canReviewKnockRequests(user.room))
         PopupMenuItem(
           value: _MemberActions.approve,
           child: Row(
             children: [
               const Icon(Icons.how_to_reg_outlined),
               const SizedBox(width: 18),
-              Flexible(child: Text(L10n.of(context).approve)),
+              Flexible(child: Text(L10n.of(context).approveChatRequest)),
             ],
           ),
         ),
@@ -409,9 +413,38 @@ void showMemberActionsPopupMenu({
       );
       return;
     case _MemberActions.approve:
+      final l10n = L10n.of(context);
+      final account = user.room.client.userID;
+      if (account == null) return;
       await showFutureLoadingDialog(
         context: context,
-        future: () => user.room.inviteWithTimeout(user.id),
+        future: () async {
+          String? eventId;
+          final reason = await user.room.invitationBlockReason(
+            user.id,
+            l10n,
+            approving: true,
+            onPendingRequest: (id) => eventId = id,
+          );
+          if (!context.mounted ||
+              Matrix.of(context).client != user.room.client) {
+            return;
+          }
+          if (reason != null) return Future<void>.error(reason);
+          try {
+            await decideJoinRequest(
+              client: user.room.client,
+              roomId: user.room.id,
+              account: account,
+              applicant: user.id,
+              knockEventId: eventId,
+            );
+          } on JoinRequestChanged {
+            return Future<void>.error(l10n.joinRequestChanged);
+          } catch (_) {
+            return Future<void>.error(l10n.contactInviteFailed);
+          }
+        },
       );
       return;
     case _MemberActions.kick:

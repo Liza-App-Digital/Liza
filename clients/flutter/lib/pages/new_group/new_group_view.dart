@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/pages/invitation_selection/invite_target_view.dart';
 import 'package:liza/pages/new_group/new_group.dart';
 import 'package:liza/utils/create_group_in_space.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
@@ -157,7 +158,22 @@ class NewGroupView extends StatelessWidget {
                   ),
                 ),
               ),
-            ],
+            ] else if (controller.destinationError)
+              InviteAccessError(onRetry: controller.loadDestination)
+            else if (controller.destination != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 8,
+                ),
+                child: InviteDestination(
+                  companyName: controller.destination!.companyName,
+                  channel:
+                      controller.createGroupType == CreateGroupType.channel,
+                ),
+              )
+            else
+              const LinearProgressIndicator(),
             // Группа в выбранном месте всегда приватная (задача 00, LABA-2539).
             if (controller.createGroupType != CreateGroupType.space &&
                 controller.place == null) ...[
@@ -219,7 +235,12 @@ class NewGroupView extends StatelessWidget {
               child: SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
-                  onPressed: controller.loading || controller.placesLoading
+                  onPressed:
+                      controller.loading ||
+                          controller.placesLoading ||
+                          (controller.createGroupType !=
+                                  CreateGroupType.space &&
+                              controller.destination == null)
                       ? null
                       : controller.submitAction,
                   child: controller.loading

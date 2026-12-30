@@ -8,6 +8,7 @@ import 'package:matrix/matrix.dart';
 import '../../l10n/l10n.dart';
 import '../../utils/app_foreground_clock.dart';
 import '../../utils/channel_stories.dart';
+import '../../utils/invite_target.dart';
 import '../../utils/journey.dart';
 import '../../utils/journey_stories.dart';
 import '../../utils/miniapp_room.dart';
@@ -814,10 +815,11 @@ class _StoriesBarState extends State<StoriesBar>
     }
 
     bool allowedContact(DmActivity d) {
-      if (!inCompanyScope) return true;
       if (allowedAgents != null && allowedAgents.contains(d.userId)) {
         return true;
       }
+      if (!sameUserDirectory(client.userID, d.userId)) return false;
+      if (!inCompanyScope) return true;
       final isBot = _isBot(matrix, d.userId);
       if (isBot) return false;
       return allowedUsers?.contains(d.userId) ?? false;
@@ -842,9 +844,7 @@ class _StoriesBarState extends State<StoriesBar>
       MatrixState.lizaMxid,
       for (final room in otherRooms) ?client.storyOwnerOf(room),
     };
-    final scopedCandidates = inCompanyScope
-        ? _dmCandidates.where(allowedContact).toList()
-        : _dmCandidates;
+    final scopedCandidates = _dmCandidates.where(allowedContact).toList();
     final online = rankOnlineContacts(
       scopedCandidates,
       onlineSince: _tracker?.ordering() ?? const {},

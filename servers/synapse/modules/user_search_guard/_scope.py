@@ -1,4 +1,4 @@
-"""Определение компании из состояния Matrix и правила приглашений первого этапа."""
+"""Подтверждённая привязка Matrix-комнаты к компании и её справочник."""
 
 import json
 import logging
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from synapse.api.errors import SynapseError
+from synapse_modules._room_roles import is_power_creator
 
 from ._company import domain_of
 
@@ -18,8 +19,7 @@ _SERVICE = frozenset({
 # Внешние интеграции без записи в Bot API. Регистрация в реестре всегда
 # приоритетнее такого исключения, в том числе при invitable_to_chats=0.
 _NATIVE = frozenset({"@cup:liza.cyber-agro.ru"})
-_SYSTEM_LIZA = "@liza:bots.liza.ru"
-_ACTIVE_MEMBERSHIPS = frozenset({"join", "invite", "knock"})
+BOT_DOMAIN = "bots.liza.ru"
 _MXID = re.compile(r"@[^:\s]+:\S+")
 
 
@@ -97,7 +97,7 @@ class Directory:
         return (
             isinstance(uid, str) and _MXID.fullmatch(uid) is not None
             and uid not in self.denied and uid not in self.registered and uid not in _NATIVE
-            and not _service(uid) and domain_of(uid) != "bots.liza.ru"
+            and not _service(uid) and domain_of(uid) != BOT_DOMAIN
         )
 
 
@@ -129,9 +129,9 @@ def has_user_level(state, uid):
     create = state.get(("m.room.create", ""))
     if create is None:
         return False
-    if getattr(getattr(create, "room_version", None), "msc4289_creator_power_enabled", False):
-        if uid == create.sender or uid in create.content.get("additional_creators", ()):
-            return False
+    if (getattr(getattr(create, "room_version", None), "msc4289_creator_power_enabled", False)
+            and (uid == create.sender or uid in create.content.get("additional_creators", ()))):
+        return False
     event = state.get(("m.room.power_levels", ""))
     if not event:
         return uid != create.sender
@@ -145,12 +145,11 @@ def has_room_manager_power(state, uid):
     create = state.get(("m.room.create", ""))
     if create is None or not isinstance(uid, str):
         return False
-    if getattr(getattr(create, "room_version", None), "msc4289_creator_power_enabled", False):
-        if uid == create.sender or uid in create.content.get("additional_creators", ()):
-            return True
     event = state.get(("m.room.power_levels", ""))
+    if is_power_creator(create, uid, event is not None):
+        return True
     if not event:
-        return uid == create.sender
+        return False
     content = event.content
     level = content.get("users", {}).get(uid, content.get("users_default", 0))
     invite_level = content.get("invite", 0)
@@ -166,7 +165,6 @@ class CompanyScope:
         self.local = self.api._hs.hostname
         self.registry_url = registry_url.rstrip("/")
         self.secret = secret
-        self._remote_roots = {}
 
     async def root(self, domain):
         if domain == self.local:
@@ -176,14 +174,12 @@ class CompanyScope:
             return root
         if domain not in self.module._federation_whitelist():
             raise forbidden()
-        if domain not in self._remote_roots:
-            # Отсутствие нового поля у старого соседа не равно личной комнате.
-            root = await self.module._fed_client.company_scope(domain)
-            if root is not None:
-                check_id(root)
-                self._remote_roots[domain] = root
-            return root
-        return self._remote_roots[domain]
+        # Не фиксируем чужую привязку навсегда: при переносе повторная
+        # проверка должна увидеть новый контекст до отправки приглашения.
+        root = await self.module._fed_client.company_scope(domain)
+        if root is not None:
+            check_id(root)
+        return root
 
     async def _state(self, room_id):
         check_id(room_id)
@@ -214,6 +210,7 @@ class CompanyScope:
         confirmed = None
         pending = [(room_id, state, frozenset())]
         seen = set()
+        claims = []
         while pending:
             rid, events, trail = pending.pop()
             if rid in trail or len(seen) >= 64:
@@ -250,10 +247,14 @@ class CompanyScope:
             parents = await self.api.run_db_interaction(
                 "company_scope_parents", _parents_txn, rid,
             )
-            parents.update(
-                key for (kind, key), event in events.items()
-                if kind == "m.space.parent" and _linked(event.content)
-            )
+            for (kind, key), link in events.items():
+                if kind != "m.space.parent" or not _linked(link.content) or key in parents:
+                    continue
+                # m.space.parent пишет создатель чата. Пока обратной связи
+                # нет, проверить право разместить чат должен сервер компании.
+                if domain == self.local or from_origin:
+                    claims.append((key, link.sender, create.content))
+                parents.add(key)
             if not parents and domain != self.local and not from_origin:
                 # У HS гостя может не быть состояния родителя. О фактической
                 # привязке спрашиваем только подписанного участника федерации.
@@ -271,11 +272,19 @@ class CompanyScope:
                 # Несогласованный корень (например, сосед ещё не обновлён)
                 # не превращает рабочие чаты в личные.
                 raise unavailable("parent_unresolved")
+            if not parents:
+                roots.add(None)
             for parent in parents:
                 pending.append((parent, None, trail | {rid}))
         if len(roots) > 1:
             raise forbidden()
-        return next(iter(roots), None)
+        root = next(iter(roots), None)
+        if root:
+            for parent, sender, content in claims:
+                if (sender not in await self.api._store.get_users_in_room(parent)
+                        or not await self.can_place(root, sender, content)):
+                    raise forbidden()
+        return root
 
     async def _fetch_policy(self, room_id, domain, joined=frozenset(), pending=frozenset()):
         if not self.registry_url or not self.secret:
@@ -298,7 +307,7 @@ class CompanyScope:
             frozenset(u for u in pending if directory.human(u)),
         )
 
-    async def directory(self, room_id, requester):
+    async def directory(self, room_id, requester, *, local_people_only=False):
         check_id(room_id)
         joined = frozenset(await self.api._store.get_users_in_room(room_id))
         if requester not in joined:
@@ -308,115 +317,68 @@ class CompanyScope:
         if not create or create.content.get("type") != "m.space":
             raise forbidden()
         domain = domain_of(create.sender)
+        if local_people_only:
+            # Подписка на чужой root не меняет базовую компанию аккаунта.
+            if domain != self.local or domain_of(requester) != self.local:
+                raise forbidden()
+            joined = frozenset(u for u in joined if domain_of(u) == self.local)
         if room_id != await self.resolve(room_id, requester, state):
             raise forbidden()
         get_invited = getattr(self.api._store, "get_invited_users_in_room", None)
         pending = frozenset(await get_invited(room_id)) if callable(get_invited) else frozenset()
         return await self._fetch_policy(room_id, domain, joined, pending)
 
-    async def _creation_root(self, sender, config):
+    async def can_place(self, root, sender, content):
+        from ..single_space_guard import _room_creators
+        from ..single_space_guard._guard import creation_kind, may_create_in_company
+
+        if sender not in await self.api._store.get_users_in_room(root):
+            return False
+        state = await self.api.get_room_state(
+            root, [("m.room.create", ""), ("m.room.power_levels", "")],
+        )
+        create = state.get(("m.room.create", ""))
+        if not create or create.content.get("type") != "m.space":
+            raise unavailable("missing_root")
+        power = state.get(("m.room.power_levels", ""))
+        return may_create_in_company(
+            power.content if power else {}, sender, creation_kind(content), _room_creators(create),
+        )
+
+    async def creation_root(self, sender, config):
+        from ..single_space_guard._guard import is_auto_add_candidate, is_dm_creation
+
+        content = config.get("creation_content") or {}
         parents = {
             e.get("state_key") for e in config.get("initial_state") or ()
             if e.get("type") == "m.space.parent" and _linked(e.get("content") or {})
         }
         if parents:
+            roots = set()
             if len(parents) > 64:
                 raise forbidden()
-            roots = set()
             for parent in parents:
                 state = await self._state(parent)
                 create = state.get(("m.room.create", ""))
                 if not create or create.content.get("type") != "m.space":
                     raise forbidden()
+                if sender not in await self.api._store.get_users_in_room(parent):
+                    raise forbidden()
                 root = await self.resolve(parent, sender, state)
-                if root:
-                    roots.add(root)
-            if len(roots) > 1:
+                if root and not await self.can_place(root, sender, content):
+                    raise forbidden()
+                roots.add(root)
+            if len(roots) != 1:
                 raise forbidden()
-            return next(iter(roots), None)
+            return roots.pop()
 
-        # single_space_guard автоматически добавляет только чаты создателей
-        # с правом размещения. Личные диалоги и группы без права остаются личными.
-        if not self.module._is_company:
-            return None
-        from ..single_space_guard import _room_creators
-        from ..single_space_guard._guard import (
-            creation_kind, is_auto_add_candidate, is_dm_creation, may_create_in_company,
-        )
-
-        content = config.get("creation_content") or {}
-        if not is_auto_add_candidate(
+        if not self.module._is_company or not is_auto_add_candidate(
             room_type=content.get("type"), is_direct=is_dm_creation(config),
             has_space_parent=False, is_local=self.api.is_mine(sender),
+            chat_type=content.get("com.liza.chat.type"),
+            legacy_stories=content.get("com.liza.stories") is True,
+            channel_stories_of=content.get("com.liza.channel.stories_of"),
         ):
             return None
-        root = await self.module.company_root()
-        if not root:
-            return None
-        state = await self.api.get_room_state(
-            root, [("m.room.create", ""), ("m.room.power_levels", "")],
-        )
-        power = state.get(("m.room.power_levels", ""))
-        if may_create_in_company(
-            power.content if power else {}, sender, creation_kind(content),
-            _room_creators(state.get(("m.room.create", ""))),
-        ):
-            return root
-        return None
-
-    async def check_initial_invites(self, requester, config, is_requester_admin):
-        """Проверяем весь список до записи комнаты. Итоговый invite проверяется повторно."""
-        targets = config.get("invite")
-        if not targets:
-            return
-        sender = requester.user.to_string()
-        root = await self._creation_root(sender, config)
-        if not root:
-            return
-        directory = await self.directory(root, sender)
-        power = config.get("power_level_content_override") or {}
-        for target in targets:
-            if target in directory.agents:
-                level = power.get("users", {}).get(target, power.get("users_default", 0))
-                if type(level) is int and level == 0:
-                    continue
-            elif directory.human(target):
-                continue
-            raise forbidden()
-
-    async def allow_invite(self, event, state):
-        root = await self.resolve(event.room_id, event.sender, state)
-        if root is None:
-            return True
-        target = event.state_key
-        if root == event.room_id:
-            directory = await self.directory(root, event.sender)
-            member_ev = state.get(("m.room.member", target))
-            membership = (member_ev.content or {}).get("membership") if member_ev else None
-            if membership in _ACTIVE_MEMBERSHIPS:
-                return False
-            return (
-                directory.human(target)
-                and target not in directory.members
-                and target not in directory.pending
-            )
-        try:
-            directory = await self.directory(root, event.sender)
-        except SynapseError as exc:
-            if exc.code != 403 or not has_room_manager_power(state, event.sender):
-                raise
-            create = state.get(("m.room.create", ""))
-            origin = domain_of(create.sender) if create else ""
-            company_domain = domain_of(root) or origin
-            cross_company = bool(company_domain) and company_domain != domain_of(event.sender)
-            if not cross_company and target != _SYSTEM_LIZA:
-                raise
-            if not has_user_level(state, target):
-                return False
-            policy = await self._fetch_policy(root, company_domain)
-            return target in policy.agents
-        if target in directory.agents:
-            return has_user_level(state, target)
-        # Членство адресата ограничивает выдачу каталога. Для приглашения
-        # человека по известному MXID право отправителя проверяет сам Matrix.
-        return directory.human(target)
+        root = await self.root(self.local)
+        return root if await self.can_place(root, sender, content) else None

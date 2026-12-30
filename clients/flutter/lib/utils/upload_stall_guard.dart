@@ -48,6 +48,9 @@ abstract final class UploadStallGuard {
   @visibleForTesting
   static int Function() clock = () => DateTime.now().millisecondsSinceEpoch;
 
+  /// Текущая метка времени в мс (использует инъектируемый [clock] в тестах).
+  static int nowMs() => clock();
+
   static final _stats = <String, SendNetStats>{};
   static final _watches = <String, UploadWatch>{};
   static final _stallAborts = StreamController<StallAbort>.broadcast();
@@ -171,6 +174,38 @@ class SendNetStats {
       _attemptsBySize[size] = (_attemptsBySize[size] ?? 0) + 1;
       if (sizeBytes == null || size > sizeBytes!) sizeBytes = size;
     }
+    phase = 'upload_body';
+  }
+
+  /// Начало upload-попытки в режиме без побайтового стрима (Web — LABA-3374).
+  void recordUploadAttemptStart(int? size) => _startAttempt(size);
+
+  /// Ответ upload-попытки в режиме без побайтового стрима (Web — LABA-3374).
+  void recordUploadResponse({
+    required int status,
+    required int elapsedMs,
+    int? bytesSent,
+  }) {
+    if (elapsedMs > 0) uploadMs += elapsedMs;
+    if (status >= 200 && status < 300) {
+      if (bytesSent != null && bytesSent > sentBytesMax) {
+        sentBytesMax = bytesSent;
+      }
+      uploadDone = true;
+      phase = 'send_event';
+    } else if (status >= 400) {
+      errors++;
+      httpStatus = status;
+      errClass = netErrorClass(Object(), httpStatus: status);
+      phase = 'upload_wait';
+    }
+  }
+
+  /// Сетевая ошибка upload-попытки в режиме без побайтового стрима (Web).
+  void recordUploadError(Object error, {required int elapsedMs}) {
+    if (elapsedMs > 0) uploadMs += elapsedMs;
+    errors++;
+    errClass = netErrorClass(error);
     phase = 'upload_body';
   }
 

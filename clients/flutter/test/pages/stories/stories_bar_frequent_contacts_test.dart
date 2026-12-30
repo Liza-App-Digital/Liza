@@ -16,7 +16,7 @@ import 'package:liza/pages/stories/stories_bar.dart';
 import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/matrix.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 class _MatrixWithClient extends MatrixState {
   _MatrixWithClient(this.testClient, this.prefs);
@@ -115,13 +115,14 @@ void main() {
     await tester.runAsync(() async {
       SharedPreferences.setMockInitialValues({});
       prefs = await SharedPreferences.getInstance();
-      client = await prepareTestClient(loggedIn: true);
+      client = await directoryTestClient();
       // Фоновый sync FakeMatrixApi не нужен: лента читает только локальное.
       await client.abortSync();
       client.rooms.clear();
       client.accountData.remove('m.direct');
       await addDm('@bob:example.invalid', 5, ageMin: 10);
       await addDm('@carol:example.invalid', 2, ageMin: 30);
+      await addDm('@old-company-contact:company.invalid', 8);
       await addDm('@shop_bot:bots.liza.ru', 20, ageMin: 60);
       await addDm(MatrixState.lizaMxid, 30, ageMin: 90);
       await addDm('@helper:example.invalid', 9);
@@ -261,6 +262,7 @@ void main() {
     await pumpBar(tester);
     // AC:RL-stories-bar-frequent-contacts/13
     final contacts = _contactIds(tester);
+    expect(contacts, isNot(contains('@old-company-contact:company.invalid')));
     expect(contacts, contains('@botfather_helper:example.invalid'));
     expect(
       contacts,

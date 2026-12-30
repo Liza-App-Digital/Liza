@@ -9,6 +9,7 @@
 // создателя.
 //
 // ledger:RL-new-group-place-picker
+// ledger:RL-chat-invite-target
 // ledger:RL-company-create-rights
 
 // ignore_for_file: depend_on_referenced_packages
@@ -34,6 +35,7 @@ import 'package:liza/utils/single_space_service.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 const _companyA = '!alpha:example.invalid';
 const _companyB = '!beta:example.invalid';
@@ -108,6 +110,10 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     api = _ControlledSyncApi();
+    api.api['GET']![inviteTargetPath] = (dynamic query) => inviteTargetResponse(
+      spaceId: query['parent_id'] as String?,
+      company: query['parent_id'] == null ? null : 'М2',
+    );
     api.api['PUT'] ??= {};
     client = await prepareTestClient(loggedIn: true, httpClient: api);
     // Виджет Matrix после первого sync запускает чистку призраков со случайной
@@ -205,6 +211,8 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    final controller = tester.state<NewGroupController>(find.byType(NewGroup));
+    if (!controller.placesLoading) await pumpInviteResponse(tester);
   }
 
   Future<void> teardownScreen(WidgetTester tester) async {
@@ -216,6 +224,7 @@ void main() {
     await tester.tap(_picker);
     await tester.pumpAndSettle();
     await tester.tap(find.text(label).last);
+    await pumpInviteResponse(tester);
     await tester.pumpAndSettle();
   }
 
@@ -291,6 +300,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    await pumpInviteResponse(tester);
     return router;
   }
 
@@ -317,6 +327,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byType(ElevatedButton));
     if (doubleTap) await tester.tap(find.byType(ElevatedButton));
+    await pumpInviteResponse(tester);
     await settleRequests(tester);
   }
 
@@ -455,6 +466,63 @@ void main() {
       await teardownScreen(tester);
     });
   }
+
+  testWidgets(
+    'назначение с сервера не подменяется названием чата, нужна повторная проверка [AC:RL-chat-invite-target/9]',
+    (tester) async {
+      var root = _companyA;
+      var name = 'М2';
+      api.api['GET']![inviteTargetPath] = (dynamic query) {
+        expect(query['creating'], '1');
+        expect(query['kind'], 'chat');
+        return inviteTargetResponse(
+          spaceId: root,
+          company: name,
+          personal: false,
+        );
+      };
+      await pumpNewGroup(tester);
+      expect(find.text('Компания чата'), findsOneWidget);
+      expect(find.text('М2'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, 'Лаба');
+      root = _companyB;
+      name = 'Другая компания';
+      await tester.tap(find.byType(ElevatedButton));
+      await pumpInviteResponse(tester);
+      expect(find.text(name), findsOneWidget);
+      expect(find.textContaining('Место создания изменилось'), findsOneWidget);
+      expect(groupCreateBodies(), isEmpty);
+      await teardownScreen(tester);
+    },
+  );
+
+  testWidgets(
+    'неизвестную компанию нельзя принять за личную группу [AC:RL-chat-invite-target/10]',
+    (tester) async {
+      api.api['GET']![inviteTargetPath] = (_) => <String, dynamic>{};
+      await pumpNewGroup(tester);
+      expect(
+        find.textContaining('Сейчас не удалось проверить доступ'),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+        isNull,
+      );
+      expect(groupCreateBodies(), isEmpty);
+      api.api['GET']![inviteTargetPath] = (_) => inviteTargetResponse();
+      await tester.tap(
+        find.byKey(const ValueKey('invite_company_scope_retry')),
+      );
+      await pumpInviteResponse(tester);
+      expect(find.text('Личная группа вне компании'), findsOneWidget);
+      expect(
+        tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+        isNotNull,
+      );
+      await teardownScreen(tester);
+    },
+  );
 
   testWidgets('выбрано место после «Публичная группа»: свитч скрыт, '
       'тело private_chat без join_rules — AC:RL-new-group-place-picker/4', (
@@ -600,7 +668,7 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Отдел');
     await tester.pump();
     await tester.tap(find.byType(ElevatedButton));
-    await tester.pump();
+    await pumpInviteResponse(tester);
     router.go('/rooms');
     await tester.pump();
     await settleRequests(tester);
@@ -683,6 +751,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
+      await pumpInviteResponse(tester);
     }
 
     const ownRoot = '!own:fakeServer.notExisting';

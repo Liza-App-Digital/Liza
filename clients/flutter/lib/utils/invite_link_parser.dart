@@ -1,6 +1,9 @@
 import 'package:liza/utils/channel_handle.dart';
 import 'package:liza/utils/bot_deep_link.dart';
 
+/// Код занимает ровно один сегмент, в том числе в старых ссылках.
+bool isSafeInviteCode(String code) => RegExp(r'^[a-zA-Z0-9_-]{1,256}$').hasMatch(code);
+
 /// Распознаёт invite-URI и извлекает invite code, иначе null.
 ///
 /// Принимает:
@@ -11,7 +14,7 @@ import 'package:liza/utils/bot_deep_link.dart';
 ///   слагом приложения)
 ///
 /// Слаг первого сегмента чисто декоративен — auth-proxy резолвит инвайт по коду
-/// (второй сегмент). Для legacy-префикса `i` код возвращаем как есть (поведение
+/// (второй сегмент). Для префикса `i` код возвращаем как есть (поведение
 /// не меняем). Для произвольного слага требуем, чтобы код был похож на код
 /// auth-proxy (`<env_prefix>_<токен>`) — иначе любой двусегментный путь на домене
 /// ложно опознавался бы как инвайт. Префиксы `s` (сторисы, см.
@@ -21,7 +24,8 @@ import 'package:liza/utils/bot_deep_link.dart';
 String? parseInviteCode(Uri uri) {
   if (uri.scheme == 'liza' &&
       uri.host == 'invite' &&
-      uri.pathSegments.isNotEmpty) {
+      uri.pathSegments.length == 1 &&
+      isSafeInviteCode(uri.pathSegments.first)) {
     return uri.pathSegments.first;
   }
   if ((uri.scheme == 'https' || uri.scheme == 'http') &&
@@ -29,7 +33,7 @@ String? parseInviteCode(Uri uri) {
       uri.pathSegments.length == 2) {
     final first = uri.pathSegments.first;
     final code = uri.pathSegments[1];
-    if (first == 'i') return code;
+    if (first == 'i') return isSafeInviteCode(code) ? code : null;
     if (uri.host == _legacyShortLinkHost &&
         first != '.well-known' &&
         first != 's' &&
@@ -101,7 +105,8 @@ String? parseWebChannelHandle(Uri uri) {
 String? parseStoryLinkCode(Uri uri) {
   if (uri.scheme == 'liza' &&
       uri.host == 'story' &&
-      uri.pathSegments.isNotEmpty) {
+      uri.pathSegments.length == 1 &&
+      isSafeInviteCode(uri.pathSegments.first)) {
     return uri.pathSegments.first;
   }
   if ((uri.scheme == 'https' || uri.scheme == 'http') &&

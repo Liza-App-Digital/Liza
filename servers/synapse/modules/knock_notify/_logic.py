@@ -5,6 +5,8 @@
 
 from typing import Any, Callable, Iterable
 
+from synapse_modules._room_roles import is_power_creator
+
 MEMBER_EVENT_TYPE = "m.room.member"
 POWER_LEVELS_TYPE = "m.room.power_levels"
 ROOM_NAME_TYPE = "m.room.name"
@@ -61,6 +63,8 @@ def knock_reviewers(
     knocker: str | None,
     is_local: Callable[[str], bool],
     min_level: int | None = None,
+    *,
+    create_event: Any = None,
 ) -> list[str]:
     """Локальные joined-участники с PL>=min_level, кроме самого стучащегося.
 
@@ -81,7 +85,8 @@ def knock_reviewers(
             continue
         if not is_local(user_id):
             continue
-        if user_power_level(user_id, power_levels_content) >= min_level:
+        if (is_power_creator(create_event, user_id, power_levels_content is not None)
+                or user_power_level(user_id, power_levels_content) >= min_level):
             result.add(user_id)
     return sorted(result)
 

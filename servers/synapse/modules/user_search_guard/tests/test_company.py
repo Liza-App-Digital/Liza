@@ -1,10 +1,8 @@
-"""Люди скрытой (приватной) компании не находятся поиском по имени у посторонних.
+"""Поиск по имени ограничен базовым сервером, даже когда компания открыта.
 
 ledger:RL-hidden-company-members-search
 
-Решение постановщика (Надежда Розенталь, 14.10): «Скрывать, да, но если знает
-номер телефона или точный id - то написать можно». Спека —
-docs/superpowers/specs/2026-10-14-hidden-company-members-search-design.md.
+Решение по приглашениям от 29.12 ужесточает прежний флаг скрытой компании.
 
 Два инстанса: nadezhda — компания с приватным главным пространством (её люди
 скрыты), prod — компания, в чью директорию люди nadezhda попадают через общие
@@ -111,10 +109,10 @@ class TestOwnInstance:
         assert _fed_search(module, "Анна", PROD) == []
         assert _fed_search(module, "anna", PROD) == []
 
-    def test_гостю_компании_через_федерацию_коллеги_видны(self):
+    def test_подписка_на_компанию_не_открывает_гостю_каталог(self):
         """AC:RL-hidden-company-members-search/3"""
         module, _ = _nadezhda()
-        assert _fed_search(module, "Анна", PROD, GUEST) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD, GUEST) == []
 
     def test_searcher_чужого_домена_игнорируется(self):
         """AC:RL-hidden-company-members-search/6 — cyber-agro не может назваться гостем с prod."""
@@ -140,27 +138,27 @@ class TestOwnInstance:
         module, _ = _nadezhda()
         module._own_policy = None
         assert _spam(module, ANNA, STRANGER) is True
-        assert module._own_policy == HIDDEN
+        assert module._own_policy is None
         module._own_policy = None
         assert _spam(module, ANNA, BOSS) is False
 
-    def test_публичная_компания_не_скрывает(self):
+    def test_публичная_компания_не_передаёт_людей_федеративному_поиску(self):
         """AC:RL-hidden-company-members-search/5"""
         module, _ = _nadezhda(public=True)
-        assert _fed_search(module, "Анна", PROD, STRANGER) == [ANNA, BOSS]
-        assert _fed_search(module, "Анна", PROD) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD, STRANGER) == []
+        assert _fed_search(module, "Анна", PROD) == []
 
-    def test_общий_инстанс_не_скрывает_даже_с_приватным_пространством(self):
+    def test_общий_инстанс_не_передаёт_личные_аккаунты_в_каталог_компании(self):
         """AC:RL-hidden-company-members-search/5 — user.liza.ru / bots.liza.ru."""
         module, _ = _nadezhda(loaded=COMMON)
-        assert _fed_search(module, "Анна", PROD, STRANGER) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD, STRANGER) == []
         module, _ = _nadezhda(loaded=())
-        assert _fed_search(module, "Анна", PROD) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD) == []
 
-    def test_компания_без_главного_пространства_не_скрывает(self):
+    def test_компания_без_главного_пространства_не_открывает_каталог(self):
         """AC:RL-hidden-company-members-search/5"""
         module, _ = _nadezhda(main_root=None)
-        assert _fed_search(module, "Анна", PROD) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD) == []
 
     def test_политика_для_соседей(self):
         module, _ = _nadezhda()
@@ -178,7 +176,7 @@ class TestOwnInstance:
         assert _fed_search(module, "Анна", PROD) == []
         api._store.rooms[ROOT] = (True, True)
         asyncio.run(module.refresh_policies())
-        assert _fed_search(module, "Анна", PROD) == [ANNA, BOSS]
+        assert _fed_search(module, "Анна", PROD) == []
 
 
 class TestRemoteInstance:
@@ -191,26 +189,25 @@ class TestRemoteInstance:
         # человек открытой компании и свой человек prod — видны
         assert _spam(module, PROD_PEER, STRANGER) is False
 
-    def test_колбэк_директории_пускает_гостя_компании(self):
+    def test_колбэк_директории_блокирует_гостя_компании(self):
         """AC:RL-hidden-company-members-search/3"""
         module, _ = _prod({NAD: HIDDEN})
-        assert _spam(module, ANNA, GUEST) is False
+        assert _spam(module, ANNA, GUEST) is True
 
     def test_добивка_выдачи_соседа(self):
         """AC:RL-hidden-company-members-search/1,3 — не обновлённый сосед отдал людей."""
         module, _ = _prod({NAD: HIDDEN})
         module._fed_client.rows = [_row(ANNA, "Анна Петрова")]
         assert _ids(asyncio.run(module.search("Анна", STRANGER))) == []
-        assert _ids(asyncio.run(module.search("Анна", GUEST))) == [ANNA]
-        # ищущий уходит соседу, чтобы тот пустил своих
-        assert module._fed_client.searchers[-1] == GUEST
+        assert _ids(asyncio.run(module.search("Анна", GUEST))) == []
+        assert module._fed_client.searchers == []
 
-    def test_открытый_и_неизвестный_сосед_не_скрывает(self):
+    def test_открытый_и_неизвестный_сосед_скрыты(self):
         """AC:RL-hidden-company-members-search/5"""
         module, _ = _prod({NAD: OPEN})
-        assert _spam(module, ANNA, STRANGER) is False
+        assert _spam(module, ANNA, STRANGER) is True
         module, _ = _prod({})
-        assert _spam(module, ANNA, STRANGER) is False
+        assert _spam(module, ANNA, STRANGER) is True
 
     def test_ошибка_опроса_не_сбрасывает_политику(self):
         """AC:RL-hidden-company-members-search/7"""
@@ -219,19 +216,18 @@ class TestRemoteInstance:
         asyncio.run(module.refresh_policies())
         assert _spam(module, ANNA, STRANGER) is True
 
-    def test_членство_спрашивается_только_для_людей_скрытой_компании(self):
+    def test_для_отказа_чужому_домену_не_нужно_проверять_подписку(self):
         module, api = _prod({NAD: HIDDEN})
         _spam(module, PROD_PEER, STRANGER)
         _spam(module, f"@x:{CYBER}", STRANGER)
         assert api._store.membership_calls == []
         _spam(module, ANNA, STRANGER)
-        assert api._store.membership_calls == [STRANGER]
+        assert api._store.membership_calls == []
 
 
 class TestExactIdAndBots:
     def test_точный_mxid_сервером_не_ищется_вовсе(self):
-        """AC:RL-hidden-company-members-search/2 — точный ID решает клиент
-        (подставляет MXID как есть), фильтр поиска его не касается."""
+        """AC:RL-hidden-company-members-search/2 — у точного ID отдельный обработчик."""
         assert matches_prefix("Анна Петрова", ANNA, ANNA) is False
         module, _ = _nadezhda(public=True)
         assert _fed_search(module, ANNA, PROD) == []
@@ -270,14 +266,14 @@ class TestHideFlagDefaultOff:
         api._store.rooms[ROOT] = (False, True)
         return UserSearchGuardModule(dict(config), api), api
 
-    def test_без_флага_люди_скрытой_компании_видны_всем_путям(self):
+    def test_отключение_старого_флага_не_снимает_изоляцию(self):
         """AC:RL-hidden-company-members-search/9"""
         for config in ({}, {"hide_company_members": False}, {"hide_company_members": "true"}):
             module, _ = self._nad_default(config)
             assert module.hide_company_members is False
-            assert _fed_search(module, "Анна", PROD, STRANGER) == [ANNA, BOSS]
-            assert _fed_search(module, "Анна", PROD) == [ANNA, BOSS]
-            assert _spam(module, ANNA, STRANGER) is False
+            assert _fed_search(module, "Анна", PROD, STRANGER) == []
+            assert _fed_search(module, "Анна", PROD) == []
+            assert _spam(module, ANNA, STRANGER) is True
             policy = asyncio.run(
                 _servlet(UserSearchPolicyFederationServlet, module).on_GET(PROD, None, {})
             )
@@ -291,7 +287,7 @@ class TestHideFlagDefaultOff:
         module._federation_whitelist = lambda: [PROD, NAD]
         module._fed_client = _FedClient([], {NAD: HIDDEN})
         asyncio.run(module.refresh_policies())
-        assert _spam(module, ANNA, STRANGER) is False
+        assert _spam(module, ANNA, STRANGER) is True
         assert api._store.membership_calls == []
 
     def test_без_флага_приватный_бот_всё_равно_скрыт(self):

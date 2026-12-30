@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/l10n/l10n.dart';
-import 'package:liza/utils/wait_for_room_in_sync.dart';
 
 /// Кнопка «Подписаться» внизу экрана канала — вместо композера для читателя,
 /// который на канал не подписан (Liza-модель).
@@ -35,14 +35,10 @@ class _ChannelSubscribeBarState extends State<ChannelSubscribeBar> {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      await widget.client.joinRoom(widget.roomId);
-      // Утилита проекта, а НЕ Client.waitForRoomInSync из пакета matrix:
-      // тот вариант без таймаута ждёт onSync.stream.firstWhere(...) и
-      // виснет навечно при гонке (join уже попал в sync-батч, обработанный
-      // ДО подписки на стрим). Возвращает false по таймауту (5 с) — это не
-      // отказ join, а «не успели», поэтому подписку всё равно считаем
-      // состоявшейся: экран сам перестроится, когда комната доедет позже.
-      await waitForRoomInSync(widget.client, widget.roomId);
+      if (!await confirmRoomInvitation(context, widget.client, widget.roomId)) {
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
       if (!mounted) return;
       widget.onSubscribed();
     } catch (e, s) {

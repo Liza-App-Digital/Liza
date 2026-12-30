@@ -19,9 +19,9 @@ import 'package:liza/utils/stories/frequent_contacts.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../../utils/search_sections_stubs.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
-const _roomId = '!726s6s6q:example.com';
+const _roomId = '!invite-test:example.com';
 const _botAi = '@helper:bots.liza.ru';
 
 void main() {
@@ -30,7 +30,8 @@ void main() {
   final lizaMxid = MatrixState.lizaMxid;
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient('example.com');
+    client.rooms.add(Room(id: _roomId, client: client));
     direct.clear();
     FrequentContactsCache.instance.reset();
     final original = BotInteractiveApi.transportFactory;

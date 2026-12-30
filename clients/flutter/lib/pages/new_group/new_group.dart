@@ -12,6 +12,7 @@ import 'package:liza/pages/new_group/new_group_view.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/create_group_in_space.dart';
 import 'package:liza/utils/file_selector.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/wait_for_room_in_sync.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/app_toast.dart';
@@ -47,6 +48,11 @@ class NewGroupController extends State<NewGroup> {
   Object? error;
 
   bool loading = false;
+  InviteTarget? destination;
+  bool destinationError = false;
+  int _destinationEpoch = 0;
+  late Client _account;
+  late ValueNotifier<int> _rolesVersion;
 
   CreateGroupType get createGroupType => widget.createGroupType;
 
@@ -111,9 +117,38 @@ class NewGroupController extends State<NewGroup> {
   @override
   void initState() {
     super.initState();
+    _rolesVersion = Matrix.of(context).userRoleService.rolesVersion
+      ..addListener(_checkAccount);
     _requestedSpaceId = widget.initialSpaceId;
-    if (createGroupType != CreateGroupType.group) return;
+    _loadAccount();
+  }
+
+  @override
+  void dispose() {
+    _rolesVersion.removeListener(_checkAccount);
+    nameController.dispose();
+    super.dispose();
+  }
+
+  void _checkAccount() {
+    if (!mounted || identical(_account, Matrix.of(context).client)) return;
+    setState(() {
+      _requestedSpaceId = null;
+      place = null;
+      placesLoading = loading = false;
+      publicGroup = groupCanBeFound = false;
+      avatarUrl = null;
+      error = null;
+    });
+    _loadAccount();
+  }
+
+  void _loadAccount() {
     final client = Matrix.of(context).client;
+    _account = client;
+    if (createGroupType == CreateGroupType.space) return;
+    loadDestination();
+    if (createGroupType != CreateGroupType.group) return;
     final service = Matrix.of(context).singleSpaceService;
     places = groupPlaces(
       client.rooms,
@@ -135,12 +170,34 @@ class NewGroupController extends State<NewGroup> {
     if ((places.isNotEmpty || pending.isNotEmpty) &&
         !service.instanceClassKnown) {
       service.fetch().whenComplete(() {
-        if (!mounted) return;
+        if (!mounted || !identical(client, _account)) return;
         setState(() {
           // Корень своей компании стал известен — его порог «Создание чатов».
           if (!placesLoading) _recomputePlaces();
         });
       });
+    }
+  }
+
+  Future<void> loadDestination() async {
+    final epoch = ++_destinationEpoch;
+    setState(() {
+      destination = null;
+      destinationError = false;
+      error = null;
+    });
+    try {
+      final target = await Matrix.of(context).federatedUserSearchService
+          .creationTarget(
+            channel: createGroupType == CreateGroupType.channel,
+            parentId: _requestedSpaceId,
+          );
+      if (!mounted || epoch != _destinationEpoch) return;
+      setState(() => destination = target);
+    } catch (_) {
+      if (mounted && epoch == _destinationEpoch) {
+        setState(() => destinationError = true);
+      }
     }
   }
 
@@ -170,6 +227,7 @@ class NewGroupController extends State<NewGroup> {
   }
 
   Future<void> _loadPlaces(List<Room> pending) async {
+    final account = _account;
     // postLoad читает локальную БД; пачками, чтобы не держать сотни
     // запросов разом у пользователя с множеством пространств. Упавшее или
     // зависшее пространство остаётся без права (fail-closed), но не держит
@@ -184,7 +242,7 @@ class NewGroupController extends State<NewGroup> {
     for (var i = 0; i < pending.length; i += batch) {
       await Future.wait(pending.skip(i).take(batch).map(load));
     }
-    if (!mounted) return;
+    if (!mounted || !identical(account, _account)) return;
     setState(() {
       _recomputePlaces();
       placesLoading = false;
@@ -194,11 +252,12 @@ class NewGroupController extends State<NewGroup> {
   /// Группа компании всегда приватная (`invite` + `invite:50`, задача 00), и
   /// никаких `restricted`-правил к чужому пространству (LABA-2539): публичность
   /// при выбранном месте сбрасывается, а свитчи скрываются.
-  void setPlace(GroupPlace? p) => setState(() {
+  void setPlace(GroupPlace? p) {
     _requestedSpaceId = p?.space.id;
     place = p;
     if (p != null) publicGroup = groupCanBeFound = false;
-  });
+    loadDestination();
+  }
 
   void setPublicGroup(bool b) => setState(() {
     publicGroup = groupCanBeFound = b;
@@ -323,7 +382,7 @@ class NewGroupController extends State<NewGroup> {
     } catch (e, s) {
       sdk.Logs().w('NewGroup: ошибка sync после создания комнаты', e, s);
     }
-    if (!mounted) return;
+    if (!mounted || !identical(client, _account)) return;
     if (ready) {
       context.go(invite ? '/rooms/$roomId/invite' : '/rooms/$roomId');
       return;
@@ -372,6 +431,10 @@ class NewGroupController extends State<NewGroup> {
     // Второй тап до перерисовки (кнопка ещё активна) создал бы вторую группу.
     if (loading || placesLoading) return;
     final client = Matrix.of(context).client;
+    if (!identical(client, _account)) {
+      _checkAccount();
+      return;
+    }
 
     try {
       // Пустое имя недопустимо ни для одного типа. У публичного канала alias
@@ -387,6 +450,8 @@ class NewGroupController extends State<NewGroup> {
         return;
       }
 
+      final preview = destination;
+      if (createGroupType != CreateGroupType.space && preview == null) return;
       setState(() {
         loading = true;
         error = null;
@@ -399,7 +464,7 @@ class NewGroupController extends State<NewGroup> {
       final parent = targetId == null ? null : client.getRoomById(targetId);
       if (targetId != null) {
         await parent?.postLoad();
-        if (!mounted) return;
+        if (!mounted || !identical(client, _account)) return;
         if (parent == null ||
             !parent.isSpace ||
             parent.membership != Membership.join ||
@@ -422,9 +487,39 @@ class NewGroupController extends State<NewGroup> {
       }
 
       final avatar = this.avatar;
-      avatarUrl ??= avatar == null ? null : await client.uploadContent(avatar);
+      final uploaded =
+          avatarUrl ??
+          (avatar == null ? null : await client.uploadContent(avatar));
+      if (!mounted || !identical(client, _account)) return;
+      avatarUrl = uploaded;
 
-      if (!mounted) return;
+      // Пока форма открыта, связь с корнем или право создавать чат
+      // могли измениться. Не создаём в другом месте без нового нажатия.
+      if (preview != null) {
+        InviteTarget current;
+        try {
+          current = await Matrix.of(context).federatedUserSearchService
+              .creationTarget(channel: channel, parentId: targetId);
+        } catch (_) {
+          if (mounted && identical(client, _account)) {
+            setState(() {
+              loading = false;
+              destination = null;
+              destinationError = true;
+            });
+          }
+          return;
+        }
+        if (!mounted || !identical(client, _account)) return;
+        if (!preview.sameDestination(current)) {
+          setState(() {
+            destination = current;
+            loading = false;
+            error = L10n.of(context).contactInviteDestinationChanged;
+          });
+          return;
+        }
+      }
 
       switch (createGroupType) {
         case CreateGroupType.group:
@@ -436,7 +531,7 @@ class NewGroupController extends State<NewGroup> {
       }
     } catch (e, s) {
       sdk.Logs().d('Unable to create group', e, s);
-      if (!mounted) return;
+      if (!mounted || !identical(client, _account)) return;
       setState(() {
         error = e;
         loading = false;

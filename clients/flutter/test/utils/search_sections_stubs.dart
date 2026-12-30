@@ -16,6 +16,7 @@ import 'package:provider/provider.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/l10n/l10n_ru.dart';
 import 'package:liza/utils/federated_user_search_service.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/user_handle_service.dart';
 import 'package:liza/utils/user_role_service.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
@@ -48,6 +49,27 @@ class StubHandleService extends UserHandleService {
 
 class StubFederatedSearch extends FederatedUserSearchService {
   StubFederatedSearch(super.client);
+
+  @override
+  Future<InviteTarget> inviteTarget(String roomId, {String? userId}) async {
+    final root = await resolveCompanyForRoom(roomId);
+    return InviteTarget(
+      spaceId: root,
+      companyName: root == null ? null : 'Лаба',
+      canInvite: true,
+      canSearchPeople: true,
+      personalAccount: root == null,
+      invitee: userId == null || !sameUserDirectory(client.userID, userId)
+          ? null
+          : VerifiedInvitee(
+              userId: userId,
+              displayName: null,
+              external: false,
+              personal: root == null,
+              membership: null,
+            ),
+    );
+  }
 
   @override
   Future<Set<String>> fetchCompanyMembers(String spaceId) async => {};

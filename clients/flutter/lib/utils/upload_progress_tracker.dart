@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/media_qoe_session.dart';
+import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/pending_send_echo.dart';
 
@@ -23,11 +24,24 @@ import 'package:liza/utils/pending_send_echo.dart';
 /// Error-статус не ставим никогда (LABA-2239).
 Future<void> cancelPendingSend(Event event) async {
   final txid = event.eventId;
+  final rawTxid = event.transactionId;
+  // Сначала СИНХРОННО фиксируем отмену в памяти и останавливаем активную
+  // серию / HTTP-заливку в тот же кадр (AC:RL-pending-send-cancel/2),
+  // затем долговечно записываем tombstone отмены на диск (LABA-3373 P0-4)
+  // ДО event.cancelSend() и очистки байтов.
+  PendingMediaLedger.instance.markCanceled(txid);
+  if (rawTxid != null && rawTxid != txid) {
+    PendingMediaLedger.instance.markCanceled(rawTxid);
+  }
   // Флаг читает только серия диалога отправки — и снимает его сама
   // (`unregister`). У txid вне серии (текст, давно упавшее событие) снять его
   // некому: `_cancelledTxids` рос бы до конца процесса.
   if (UploadProgressTracker.instance.byId(txid) != null) {
     UploadProgressTracker.instance.requestCancel(txid);
+  }
+  await PendingMediaLedger.instance.markCanceledAsync(txid);
+  if (rawTxid != null && rawTxid != txid) {
+    await PendingMediaLedger.instance.markCanceledAsync(rawTxid);
   }
   if (!event.status.isSent) {
     try {
@@ -287,10 +301,10 @@ class UploadProgressTracker {
   void markActive(String? txid) => _activeTxid = txid;
 
   /// Реальный прогресс отдачи тела запроса (`sent`/`total` байт) для
-  /// активного txid. Источник — `UploadProgressHttpClient`.
-  void reportActiveProgress(int sent, int total) {
-    final txid = _activeTxid;
-    if (txid == null || total <= 0) return;
+  /// конкретного `txid` (используется из zone `UploadStallGuard.currentTxid` —
+  /// исключает гонку глобального `_activeTxid` при параллельных отправках).
+  void reportProgressFor(String txid, int sent, int total) {
+    if (total <= 0) return;
     final notifier = _notifiers[txid];
     if (notifier == null) return;
     _realProgressTxids.add(txid);
@@ -299,6 +313,14 @@ class UploadProgressTracker {
     // после успешного ответа сервера) — иначе пользователь видит «100%»,
     // пока загрузка на деле ещё висит.
     notifier.value = (sent / total).clamp(0.0, 0.99);
+  }
+
+  /// Реальный прогресс отдачи тела запроса (`sent`/`total` байт) для
+  /// активного txid. Источник — `UploadProgressHttpClient`.
+  void reportActiveProgress(int sent, int total) {
+    final txid = _activeTxid;
+    if (txid == null) return;
+    reportProgressFor(txid, sent, total);
   }
 
   /// Пришёл ли по этому txid хотя бы один отчёт реального прогресса.

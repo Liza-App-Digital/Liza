@@ -8,6 +8,7 @@ import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/confirmed_read_state.dart';
 import 'package:liza/utils/matrix_sdk_extensions/filtered_timeline_extension.dart';
 import 'package:liza/utils/read_marker_logic.dart';
+import 'package:liza/utils/unseen_messages.dart';
 
 /// Дочёт числа непрочитанных с сервера, когда своей квитанции в локальной
 /// ленте нет (чат давно не открывали, `limited`-sync стёр ленту). Только для
@@ -20,6 +21,9 @@ abstract final class UnreadCountFetch {
   static const maxPages = 5;
   static const timeout = Duration(seconds: 10);
 
+  /// Повтор временной сетевой ошибки дочёта: ошибка не кэшируется вечно.
+  static const retryCooldown = Duration(seconds: 30);
+
   /// Хватит для «99+»: точнее не нужно.
   static const enough = 100;
 
@@ -27,6 +31,8 @@ abstract final class UnreadCountFetch {
   static var _running = 0;
   // Слоты общие для всех аккаунтов. Держим только клиентов с очередью.
   static final _pending = Set<Client>.identity();
+
+  static DateTime Function() clock = DateTime.now;
 
   static bool Function() inForeground = () {
     final state = WidgetsBinding.instance.lifecycleState;
@@ -55,16 +61,32 @@ abstract final class UnreadCountFetch {
   }
 
   /// Попросить число для построенной строки. Повторный вызов с тем же ключом
-  /// ничего не делает, ошибка кэшируется до смены квитанции или события.
+  /// ничего не делает, пока результат свеж; временная ошибка истекает через
+  /// [retryCooldown] и допускает повторную попытку для актуальной строки.
   static void want(Room room, String anchor, String lastId) {
     final scope = _scope(room.client);
     final key = _key(anchor, lastId);
     final entry = scope.results[room.id];
-    if (entry != null && entry.key == key) return;
+    if (entry != null && entry.key == key) {
+      final retryAt = entry.retryAfterMs;
+      if (retryAt == null || clock().millisecondsSinceEpoch < retryAt) {
+        return;
+      }
+      scope.results.remove(room.id);
+    }
     if (scope.queue.any((r) => r.room.id == room.id && r.key == key)) return;
-    if (scope.inflight[room.id] == key) return;
+    if (scope.inflight[room.id]?.key == key) return;
     scope.queue.removeWhere((r) => r.room.id == room.id);
-    scope.queue.add(_Want(room, anchor, key));
+    scope.queue.add(
+      _Want(
+        room,
+        anchor,
+        lastId,
+        key,
+        hadAnchor: room.unreadCountAnchor != null,
+        hadLast: room.lastEvent?.eventId != null,
+      ),
+    );
     _pending.add(room.client);
     scheduleMicrotask(_pump);
   }
@@ -88,9 +110,10 @@ abstract final class UnreadCountFetch {
       if (scope.queue.isNotEmpty) _pending.add(client);
       // Пока запрос ждал свободного места, чат могли заглушить или прочитать.
       if (want.room.badgeRowCount == null) continue;
-      scope.inflight[want.room.id] = want.key;
+      final token = ++scope.generation;
+      scope.inflight[want.room.id] = (key: want.key, token: token);
       _running++;
-      unawaited(_run(client, scope, want));
+      unawaited(_run(client, scope, want, token));
     }
   }
 
@@ -98,21 +121,51 @@ abstract final class UnreadCountFetch {
     Client client,
     _ClientFetch scope,
     _Want want,
+    int token,
   ) async {
     int? count;
+    var failed = false;
     try {
-      count = await fetcher(want.room, want.anchor).timeout(timeout);
+      final future = identical(fetcher, _fetch)
+          ? _fetchUntil(want.room, want.anchor, want.lastId)
+          : fetcher(want.room, want.anchor);
+      count = await future.timeout(timeout);
     } catch (error) {
+      failed = true;
       Logs().v('UnreadCountFetch: не досчитали', error);
     } finally {
       _running--;
     }
     if (identical(_clients[client], scope) && scope.user == client.userID) {
-      if (scope.inflight[want.room.id] == want.key) {
+      final currentInflight = scope.inflight[want.room.id];
+      // Поздний ответ старого поколения не имеет права перезаписать более
+      // свежий запрос или результат той же комнаты.
+      if (currentInflight != null && currentInflight.token == token) {
         scope.inflight.remove(want.room.id);
+        final currentRoom = client.getRoomById(want.room.id);
+        final currentAnchor = want.room.unreadCountAnchor;
+        final currentLast = want.room.lastEvent?.eventId;
+        final anchorMatches = want.hadAnchor
+            ? currentAnchor == want.anchor
+            : (currentAnchor == null || currentAnchor == want.anchor);
+        final lastMatches = want.hadLast
+            ? currentLast == want.lastId
+            : (currentLast == null || currentLast == want.lastId);
+        final stillMatchesRoom =
+            (currentRoom == null || identical(currentRoom, want.room)) &&
+            anchorMatches &&
+            lastMatches;
+        if (stillMatchesRoom) {
+          scope.results[want.room.id] = (
+            key: want.key,
+            count: count,
+            retryAfterMs: failed
+                ? clock().millisecondsSinceEpoch + retryCooldown.inMilliseconds
+                : null,
+          );
+          ConfirmedReadState.forClient(client).invalidateProjection();
+        }
       }
-      scope.results[want.room.id] = (key: want.key, count: count);
-      ConfirmedReadState.forClient(client).invalidateProjection();
     }
     // Даже после выхода из аккаунта освободившийся слот нужен остальным.
     _pump();
@@ -123,7 +176,14 @@ abstract final class UnreadCountFetch {
     'lazy_load_members': true,
   };
 
-  static Future<int?> _fetch(Room room, String anchor) async {
+  static Future<int?> _fetch(Room room, String anchor) =>
+      _fetchUntil(room, anchor, null);
+
+  static Future<int?> _fetchUntil(
+    Room room,
+    String anchor,
+    String? lastId,
+  ) async {
     final client = room.client;
     final me = client.userID;
     final context = await client.getEventContext(room.id, anchor, limit: 0);
@@ -148,10 +208,15 @@ abstract final class UnreadCountFetch {
         }
         if (event.isVisibleInGui && countsAsUnread(event, me)) count++;
         if (count >= enough) return enough;
+        // Ограничиваем подсчёт захваченным хвостом снимка: пришедшие позже
+        // сообщения относятся уже к следующему ключу (anchor|newLastId).
+        if (lastId != null && event.eventId == lastId) return count;
       }
       final end = response.end;
-      // Конец ленты: следующего токена нет или страница пуста.
-      if (end == null || response.chunk.isEmpty) return count;
+      // По спецификации Matrix (/messages) пустой chunk с непустым новым
+      // токеном end — не конец истории (события могли быть отфильтрованы
+      // сервером); идём дальше до отсутствия/повтора end в пределах maxPages.
+      if (end == null || end.isEmpty || end == from) return count;
       from = end;
     }
     // Страницы кончились раньше ленты и до сотни не дошли: числа не знаем.
@@ -174,6 +239,7 @@ abstract final class UnreadCountFetch {
     _pending.clear();
     _running = 0;
     fetcher = _fetch;
+    clock = DateTime.now;
   }
 
   @visibleForTesting
@@ -183,14 +249,25 @@ abstract final class UnreadCountFetch {
 class _ClientFetch {
   _ClientFetch(this.user);
   final String? user;
+  var generation = 0;
   final queue = <_Want>[];
-  final inflight = <String, String>{};
-  final results = <String, ({String key, int? count})>{};
+  final inflight = <String, ({String key, int token})>{};
+  final results = <String, ({String key, int? count, int? retryAfterMs})>{};
 }
 
 class _Want {
-  _Want(this.room, this.anchor, this.key);
+  _Want(
+    this.room,
+    this.anchor,
+    this.lastId,
+    this.key, {
+    required this.hadAnchor,
+    required this.hadLast,
+  });
   final Room room;
   final String anchor;
+  final String lastId;
   final String key;
+  final bool hadAnchor;
+  final bool hadLast;
 }

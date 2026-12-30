@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show HttpException, SocketException, TlsException;
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'package:liza/utils/net_error_class.dart';
@@ -24,7 +26,21 @@ class ConnectGuardClient extends http.BaseClient {
     required bool? Function(http.BaseRequest request) connected,
     this.pingAfter = const Duration(seconds: 5),
     this.connectTimeout = const Duration(seconds: 15),
-  }) : _connected = connected;
+    this.provenTtl = const Duration(minutes: 2),
+    int Function()? clock,
+  }) : _connected = connected,
+       _clock = clock ?? _defaultClock;
+
+  static int _defaultClock() => DateTime.now().millisecondsSinceEpoch;
+
+  static int _globalEpoch = 0;
+
+  /// Сбрасывает `proven` у всех живых [ConnectGuardClient] (смена сети,
+  /// пробуждение Mac, переключение контура — LABA-3372).
+  static void invalidateAll() => _globalEpoch++;
+
+  @visibleForTesting
+  static void resetGlobalEpochForTest() => _globalEpoch = 0;
 
   final http.Client _inner;
 
@@ -33,7 +49,32 @@ class ConnectGuardClient extends http.BaseClient {
   final Duration pingAfter;
   final Duration connectTimeout;
 
+  /// Как долго свидетельство «хост отвечает» действует без новых ответов.
+  final Duration provenTtl;
+  final int Function() _clock;
+
   final Map<String, _HostState> _hosts = {};
+
+  bool _isHostProven(_HostState host) {
+    if (!host.proven) return false;
+    if (host.provenEpoch != _globalEpoch) {
+      host.invalidate();
+      return false;
+    }
+    if (provenTtl > Duration.zero &&
+        _clock() - host.provenAtMs >= provenTtl.inMilliseconds) {
+      host.invalidate();
+      return false;
+    }
+    return true;
+  }
+
+  static bool _isTransportFailure(Object error) =>
+      error is SocketException ||
+      error is TlsException ||
+      error is HttpException ||
+      error is TimeoutException ||
+      (error is http.ClientException && error is! http.RequestAbortedException);
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -41,7 +82,17 @@ class ConnectGuardClient extends http.BaseClient {
       '${request.url.scheme}://${request.url.authority}',
       _HostState.new,
     );
-    if (host.proven) return _inner.send(request);
+    final startEpoch = _globalEpoch;
+    if (_isHostProven(host)) {
+      try {
+        final response = await _inner.send(request);
+        _prove(host, expectedEpoch: startEpoch);
+        return response;
+      } catch (e) {
+        if (_isTransportFailure(e)) host.invalidate();
+        rethrow;
+      }
+    }
 
     final attempt = _Attempt();
     if (request case http.Abortable(:final abortTrigger?)) {
@@ -52,16 +103,20 @@ class ConnectGuardClient extends http.BaseClient {
     host.timer ??= Timer(pingAfter, () => _ping(host, request.url));
     try {
       final response = await _inner.send(guarded);
-      _prove(host);
+      _prove(host, expectedEpoch: startEpoch);
       return response;
     } on http.RequestAbortedException {
       if (!attempt.timedOut) rethrow;
+      host.invalidate();
       final idempotent = request.method == 'GET' || request.method == 'HEAD';
       if (idempotent || _connected(guarded) == false) {
         throw ConnectTimeoutException(connectTimeout, request.url);
       }
       // Соединение могло быть: повторять нельзя, это обычный таймаут.
       throw http.ClientException('Request timed out', request.url);
+    } catch (e) {
+      if (_isTransportFailure(e)) host.invalidate();
+      rethrow;
     } finally {
       host.waiting.remove(attempt);
       if (host.waiting.isEmpty && !host.pinging) host.stopTimer();
@@ -69,6 +124,7 @@ class ConnectGuardClient extends http.BaseClient {
   }
 
   Future<void> _ping(_HostState host, Uri url) async {
+    final startEpoch = _globalEpoch;
     host.pinging = true;
     final trigger = Completer<void>();
     final limit = Timer(connectTimeout - pingAfter, trigger.complete);
@@ -79,12 +135,12 @@ class ConnectGuardClient extends http.BaseClient {
     );
     try {
       final response = await _inner.send(ping);
-      _prove(host);
+      _prove(host, expectedEpoch: startEpoch);
       unawaited(response.stream.drain<void>().catchError((_) {}));
     } on http.RequestAbortedException {
       if (_connected(ping) == true) {
-        _prove(host);
-      } else if (!host.proven) {
+        _prove(host, expectedEpoch: startEpoch);
+      } else if (!_isHostProven(host)) {
         for (final attempt in host.waiting.toList()) {
           attempt.timeOut();
         }
@@ -96,14 +152,19 @@ class ConnectGuardClient extends http.BaseClient {
       host.pinging = false;
       host.stopTimer();
       // Запросы ещё ждут (пинг отказал явно) — сторож продолжает.
-      if (!host.proven && host.waiting.any((a) => !a.timedOut)) {
+      if (!_isHostProven(host) && host.waiting.any((a) => !a.timedOut)) {
         host.timer = Timer(pingAfter, () => _ping(host, url));
       }
     }
   }
 
-  void _prove(_HostState host) {
+  void _prove(_HostState host, {required int expectedEpoch}) {
+    // Поздний ответ старого запроса до смены сети/invalidateAll не должен
+    // помечать хост «проверенным» уже в новой сети (LABA-3372).
+    if (expectedEpoch != _globalEpoch) return;
     host.proven = true;
+    host.provenAtMs = _clock();
+    host.provenEpoch = expectedEpoch;
     host.stopTimer();
   }
 
@@ -139,9 +200,16 @@ class ConnectGuardClient extends http.BaseClient {
 
 class _HostState {
   bool proven = false;
+  int provenAtMs = 0;
+  int provenEpoch = -1;
   bool pinging = false;
   Timer? timer;
   final Set<_Attempt> waiting = {};
+
+  void invalidate() {
+    proven = false;
+    provenAtMs = 0;
+  }
 
   void stopTimer() {
     timer?.cancel();

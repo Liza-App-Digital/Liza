@@ -19,7 +19,7 @@ import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/widgets/matrix.dart';
 
 import '../../utils/search_sections_stubs.dart';
-import '../../utils/test_client.dart';
+import '../../utils/invite_test_data.dart';
 
 const _companyBot = '@cup_bot:liza.cyber-agro.ru';
 
@@ -30,7 +30,7 @@ void main() {
   final direct = <String, List<String>>{};
 
   setUp(() async {
-    client = await prepareTestClient(loggedIn: true);
+    client = await directoryTestClient();
     client.rooms.clear();
     direct.clear();
     roles = StubRoleService(client, serverAi: {_companyBot});
@@ -220,10 +220,11 @@ void main() {
     );
     expect(find.text('Пригласить контакт'), findsOneWidget);
     expect(find.text('Ваши собеседники'), findsOneWidget);
-    for (final name in ['Анна', 'Иван', 'petr']) {
+    for (final name in ['Анна', 'petr']) {
       expect(find.text(name), findsOneWidget, reason: name);
     }
     for (final hidden in [
+      'Иван',
       'Лиза',
       'BotFather',
       'Бот компании',
@@ -233,7 +234,8 @@ void main() {
     ]) {
       expect(find.text(hidden), findsNothing, reason: hidden);
     }
-    expect(find.text('Написать'), findsNWidgets(3));
+    expect(find.text('Написать'), findsNWidgets(2));
+    expect(client.getRoomById('!ivan'), isNotNull);
   });
 
   // AC:RL-contacts-entry-avatar-all-platforms/3

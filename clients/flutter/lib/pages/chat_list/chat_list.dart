@@ -12,6 +12,7 @@ import 'package:matrix/matrix.dart' as sdk;
 import 'package:matrix/matrix.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_manager.dart';
 import 'package:liza/pages/chat_list/chat_list_view.dart';
@@ -31,6 +32,7 @@ import 'package:liza/utils/show_scaffold_dialog.dart';
 import 'package:liza/utils/incoming_uri_policy.dart';
 import 'package:liza/utils/incoming_share_dedup.dart';
 import 'package:liza/utils/invite_link_parser.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/utils/bot_deep_link.dart';
 import 'package:liza/utils/pending_deep_link.dart';
 import 'package:liza/utils/pending_invite_code.dart';
@@ -155,9 +157,9 @@ bool roomMatchesFilter(
     case ActiveFilter.groups:
       return !room.isSpace && !room.isDirectChat && !room.isChannel;
     case ActiveFilter.unread:
-      // Ровно те строки, что рисуют индикатор (яркий — в числе на иконке,
-      // бледный — новое без уведомления), тем же предикатом, что пилюля.
-      return !isJoinedSpace && UnreadDotState.of(room).shown;
+      // Персональное приглашение доступно до ответа, даже если сообщений нет.
+      return !isJoinedSpace &&
+          (room.membership == Membership.invite || UnreadDotState.of(room).shown);
     case ActiveFilter.spaces:
       return room.isSpace;
     case ActiveFilter.channels:
@@ -588,19 +590,7 @@ class ChatListController extends State<ChatList>
     if (!mounted) return;
 
     if (room.membership == Membership.invite) {
-      final joinResult = await showFutureLoadingDialog(
-        context: context,
-        future: () async {
-          final waitForRoom = room.client.waitForRoomInSync(
-            room.id,
-            join: true,
-          );
-          await room.join();
-          await waitForRoom;
-        },
-        exceptionContext: ExceptionContext.joinRoom,
-      );
-      if (joinResult.error != null) return;
+      if (!await confirmRoomInvitation(context, room.client, room.id) || !mounted) return;
     }
 
     if (room.membership == Membership.ban) {
@@ -645,7 +635,8 @@ class ChatListController extends State<ChatList>
     final rooms = matrix.client.rooms
         .where((r) => !r.isHiddenChat)
         // Личный архив: в поиске чат находится, в списке — нет (как в TG).
-        .where((r) => isSearchMode || !isPersonallyArchived(r))
+        .where((r) => isSearchMode || r.membership == Membership.invite ||
+            !isPersonallyArchived(r))
         .where(
           (r) =>
               roomVisibleForRole(r, isDeveloper: ownIsDeveloper(matrix.client)),
@@ -749,6 +740,7 @@ class ChatListController extends State<ChatList>
     SearchUserDirectoryResponse? userSearchResult;
     QueryPublicRoomsResponse? roomSearchResult;
     final searchQuery = searchController.text.trim();
+    final addressQuery = isAddressQuery(searchQuery);
     final scopedSpaceId = _companyRootId;
     bool current() =>
         mounted &&
@@ -772,7 +764,7 @@ class ChatListController extends State<ChatList>
       return;
     }
 
-    if (scopedSpaceId == null) {
+    if (scopedSpaceId == null && !addressQuery) {
       matrix.singleSpaceService.fetchCompanies(searchQuery).then((
         companyResults,
       ) {
@@ -839,7 +831,7 @@ class ChatListController extends State<ChatList>
     }
     if (!current()) return;
     try {
-      final phone = completePhoneOrNull(searchQuery);
+      final phone = addressQuery ? null : completePhoneOrNull(searchQuery);
       final response = scopedSpaceId == null
           ? await client.searchUserDirectory(searchQuery, limit: 20)
           : SearchUserDirectoryResponse(results: <Profile>[], limited: false);
@@ -875,17 +867,6 @@ class ChatListController extends State<ChatList>
           }
         }
       }
-      if (searchQuery.isValidMatrixIdStrict() &&
-          searchQuery.sigil == '@' &&
-          merged.any((profile) => profile.userId == searchQuery) == false) {
-        final allowRawMxid =
-            scopedSpaceId == null ||
-            (activeSpaceMembers?.contains(searchQuery) ?? false) ||
-            (activeSpaceAgents?.contains(searchQuery) ?? false);
-        if (allowRawMxid) {
-          merged.add(Profile(userId: searchQuery));
-        }
-      }
       if (phone != null) {
         final matches = await AuthProxyService().lookupContacts(
           phones: [phone],
@@ -899,7 +880,17 @@ class ChatListController extends State<ChatList>
         }
       }
       final filtered = filterSearchProfilesByScope(
-        profiles: merged,
+        profiles: merged.where((profile) {
+          final id = profile.userId;
+          if (addressQuery &&
+              (!isFullUserAddress(searchQuery) || id != searchQuery)) {
+            return false;
+          }
+          return sameUserDirectory(client.userID, id) ||
+              isAgentAddress(id) ||
+              matrix.isAiUser(id) ||
+              (activeSpaceAgents?.contains(id) ?? false);
+        }),
         mode: scopedSpaceId != null
             ? CompanyInviteMode.toCompanyChat
             : CompanyInviteMode.toPersonalChat,
@@ -1002,7 +993,7 @@ class ChatListController extends State<ChatList>
     // Те же гейты, что у стадии 1: экран ушёл, поиск закрыт, пользователь
     // дописал символы или результат уже заменён более свежим запросом —
     // ничего не трогаем.
-    if (!mounted || !isSearchMode) return;
+    if (!mounted || !isSearchMode || matrix.client != client) return;
     if (searchController.text.trim() != searchQuery) return;
     if (!identical(userSearchResult, published)) return;
     if (applyHydratedProfiles(published.results, hydrated)) {
@@ -1185,14 +1176,7 @@ class ChatListController extends State<ChatList>
     }
     final inviteCode = parseInviteCode(uri);
     if (inviteCode != null) {
-      // AppLinks.getInitialLink() возвращает один и тот же URL при каждом
-      // монтировании ChatList, hot reload и cold start — без persistent
-      // guard-а юзер на /invite/<code>/error или после revoke зацикливается.
-      // Помечаем код как обработанный (персист в SharedPreferences) при
-      // ЛЮБОМ канале. Initial-link при ремаунте пропускает уже-виденные
-      // коды; runtime-стрим (сознательный тап) пропускает всегда.
-      final firstTime = await PendingInviteCode.markDeepLinkHandled(inviteCode);
-      if (isInitialLink && !firstTime) return;
+      if (!PendingInviteCode.shouldOpen(inviteCode, initial: isInitialLink)) return;
       if (!mounted) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;

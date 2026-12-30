@@ -22,9 +22,11 @@ Future<bool> waitForRoomInSync(
   String roomId, {
   Duration timeout = const Duration(seconds: 5),
   bool expectSpace = false,
+  bool requireJoin = false,
 }) async {
   bool ready(Room? room) {
     if (room == null) return false;
+    if (requireJoin && room.membership != Membership.join) return false;
     if (expectSpace) return room.isSpace;
     return room.membership == Membership.join ||
         room.membership == Membership.invite;

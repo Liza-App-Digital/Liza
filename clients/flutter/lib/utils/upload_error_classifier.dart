@@ -18,6 +18,46 @@ import 'package:matrix/matrix.dart';
 /// такой ответ в `MatrixException`, чтобы SDK трактовал его терминально.
 enum UploadErrorKind { terminal, transient }
 
+/// Стадия отправки вложения до подтверждения сервером (LABA-3374):
+/// разделяет чтение исходного файла (`read`), подготовку/сжатие (`prepare`),
+/// сетевую передачу (`upload`) и публикацию события (`confirm`).
+enum AttachmentSendStage { read, prepare, upload, confirm }
+
+/// Обёртка ошибки с явной стадией и флагом утраты доступа к исходному файлу
+/// (например revoked Blob в Edge/Web или удалённый временный файл на iPhone).
+class AttachmentStageException implements Exception {
+  const AttachmentStageException({
+    required this.stage,
+    required this.cause,
+    this.accessLost = false,
+  });
+
+  final AttachmentSendStage stage;
+  final Object cause;
+  final bool accessLost;
+
+  @override
+  String toString() =>
+      'AttachmentStageException(stage=${stage.name}, accessLost=$accessLost, cause=$cause)';
+}
+
+/// Потерян ли доступ к исходному файлу (нужен повторный выбор без потери
+/// текста — LABA-3374 AC #2).
+bool isFileAccessLostError(Object e) {
+  if (e is AttachmentStageException) {
+    return e.accessLost || isFileAccessLostError(e.cause);
+  }
+  if (e is PathNotFoundException || e is EmptyMediaBytesException) return true;
+  if (e is FileSystemException) return true;
+  final text = e.toString().toLowerCase();
+  return text.contains('notreadableerror') ||
+      text.contains('notfounderror') ||
+      text.contains('permission denied') ||
+      text.contains('no such file') ||
+      text.contains('blob:') ||
+      text.contains('filereader');
+}
+
 /// Прочитанные для заливки байты оказались пусты при ненулевом размере файла.
 /// На Web `xfile.readAsBytes()` (FileReader.readAsArrayBuffer) грузит файл в
 /// память вкладки целиком; на очень крупном файле вкладка Chrome упирается в
@@ -92,6 +132,12 @@ MatrixException? parseUploadError(int statusCode, Uint8List body) {
 /// - `FileSystemException` (диск переполнен/битый файл, ENOSPC) → **terminal**:
 ///   возврат связи места на диске не добавит.
 UploadErrorKind classifyUploadError(Object e) {
+  if (e is AttachmentStageException) {
+    if (e.accessLost || e.stage == AttachmentSendStage.read) {
+      return UploadErrorKind.terminal;
+    }
+    return classifyUploadError(e.cause);
+  }
   if (e is EmptyMediaBytesException) return UploadErrorKind.terminal;
   if (e is SendEventDroppedException) return UploadErrorKind.transient;
   if (e is FileTooBigMatrixException) return UploadErrorKind.terminal;
@@ -127,6 +173,10 @@ UploadErrorKind classifyUploadError(Object e) {
 enum SendErrorCause { network, server, disk, unknown }
 
 SendErrorCause classifySendErrorCause(Object e) {
+  if (e is AttachmentStageException) {
+    if (e.accessLost) return SendErrorCause.disk;
+    return classifySendErrorCause(e.cause);
+  }
   // Диск — ПЕРВЫМ: FileSystemException is IOException, иначе ушёл бы в network.
   if (e is FileSystemException) return SendErrorCause.disk;
   // Пустой прочитанный буфер — клиентская причина (браузер не осилил файл), не

@@ -22,11 +22,25 @@ Future<Result<T>> showFutureLoadingDialog<T>({
   bool delay = true,
   ExceptionContext? exceptionContext,
   bool ignoreError = false,
+  VoidCallback? onCancel,
+  bool allowRetry = false,
 }) async {
   assert(future != null || futureWithProgress != null);
-  final onProgressStream = StreamController<double?>();
-  final futureExec =
-      futureWithProgress?.call(onProgressStream.add) ?? future!();
+  final onProgressStream = StreamController<double?>.broadcast();
+  var cancelNotified = false;
+  void notifyCancel() {
+    if (cancelNotified) return;
+    cancelNotified = true;
+    onCancel?.call();
+  }
+
+  Future<T> runAttempt() =>
+      futureWithProgress?.call((p) {
+        if (!onProgressStream.isClosed) onProgressStream.add(p);
+      }) ??
+      future!();
+
+  final futureExec = runAttempt();
   final resultFuture = ResultFuture(futureExec);
 
   if (delay) {
@@ -35,6 +49,7 @@ Future<Result<T>> showFutureLoadingDialog<T>({
       final result = resultFuture.result;
       if (result != null) {
         if (result.isError) break;
+        unawaited(onProgressStream.close());
         return result;
       }
       await Future.delayed(const Duration(milliseconds: 100));
@@ -42,22 +57,46 @@ Future<Result<T>> showFutureLoadingDialog<T>({
     }
     // Вызывающий виджет мог исчезнуть за время задержки (GlitchTip #92):
     // диалог показать негде, но операция уже запущена — дожидаемся её.
-    if (!context.mounted) return Result.capture(futureExec);
+    if (!context.mounted) {
+      try {
+        return await Result.capture(futureExec);
+      } finally {
+        unawaited(onProgressStream.close());
+      }
+    }
   }
 
-  final result = await showAdaptiveDialog<Result<T>>(
-    context: context,
-    barrierDismissible: barrierDismissible,
-    builder: (BuildContext context) => LoadingDialog<T>(
-      future: futureExec,
-      title: title,
-      backLabel: backLabel,
-      exceptionContext: exceptionContext,
-      onProgressStream: onProgressStream.stream,
-    ),
-  );
-  return result ??
-      Result.error(Exception('FutureDialog canceled'), StackTrace.current);
+  try {
+    final result = await showAdaptiveDialog<Result<T>>(
+      context: context,
+      barrierDismissible: barrierDismissible,
+      builder: (BuildContext context) => LoadingDialog<T>(
+        future: futureExec,
+        title: title,
+        backLabel: backLabel,
+        exceptionContext: exceptionContext,
+        onProgressStream: onProgressStream.stream,
+        onCancel: onCancel == null ? null : notifyCancel,
+        retryBuilder: allowRetry
+            ? () {
+                cancelNotified = false;
+                if (!onProgressStream.isClosed) onProgressStream.add(null);
+                return runAttempt();
+              }
+            : null,
+      ),
+    );
+    if (result == null) {
+      notifyCancel();
+      return Result.error(
+        Exception('FutureDialog canceled'),
+        StackTrace.current,
+      );
+    }
+    return result;
+  } finally {
+    unawaited(onProgressStream.close());
+  }
 }
 
 class LoadingDialog<T> extends StatefulWidget {
@@ -66,6 +105,8 @@ class LoadingDialog<T> extends StatefulWidget {
   final Future<T> future;
   final ExceptionContext? exceptionContext;
   final Stream<double?> onProgressStream;
+  final VoidCallback? onCancel;
+  final Future<T> Function()? retryBuilder;
 
   const LoadingDialog({
     super.key,
@@ -74,15 +115,19 @@ class LoadingDialog<T> extends StatefulWidget {
     this.backLabel,
     this.exceptionContext,
     required this.onProgressStream,
+    this.onCancel,
+    this.retryBuilder,
   });
 
   @override
   LoadingDialogState<T> createState() => LoadingDialogState<T>();
 }
 
-class LoadingDialogState<T> extends State<LoadingDialog> {
+class LoadingDialogState<T> extends State<LoadingDialog<T>> {
   Object? exception;
   StackTrace? stackTrace;
+  int _attemptToken = 0;
+  bool _settled = false;
 
   /// Свой роут — чтобы завершать ИМЕННО его. `Navigator.pop` снимает верхний
   /// роут навигатора: при двух стековых диалогах первый завершившийся снимал
@@ -93,10 +138,19 @@ class LoadingDialogState<T> extends State<LoadingDialog> {
   @override
   void initState() {
     super.initState();
-    widget.future.then(
-      (result) => _finish(Result.value(result)),
-      onError: (e, s) {
-        if (!mounted) return;
+    _bindFuture(widget.future);
+  }
+
+  void _bindFuture(Future<T> future) {
+    final token = ++_attemptToken;
+    future.then(
+      (result) {
+        if (!mounted || token != _attemptToken) return;
+        _settled = true;
+        _finish(Result.value(result));
+      },
+      onError: (Object e, StackTrace s) {
+        if (!mounted || token != _attemptToken) return;
         setState(() {
           exception = e;
           stackTrace = s;
@@ -111,7 +165,15 @@ class LoadingDialogState<T> extends State<LoadingDialog> {
     _route ??= ModalRoute.of(context);
   }
 
-  void _finish(Result<T> result) {
+  @override
+  void dispose() {
+    if (!_settled && exception == null) {
+      widget.onCancel?.call();
+    }
+    super.dispose();
+  }
+
+  void _finish(Result<T>? result) {
     final route = _route;
     if (!mounted || route == null) return;
     final navigator = route.navigator;
@@ -121,6 +183,21 @@ class LoadingDialogState<T> extends State<LoadingDialog> {
     } else {
       navigator.removeRoute(route, result);
     }
+  }
+
+  void _cancelLoading() {
+    widget.onCancel?.call();
+    _finish(null);
+  }
+
+  void _retry() {
+    final builder = widget.retryBuilder;
+    if (builder == null) return;
+    setState(() {
+      exception = null;
+      stackTrace = null;
+    });
+    _bindFuture(builder());
   }
 
   @override
@@ -163,12 +240,25 @@ class LoadingDialogState<T> extends State<LoadingDialog> {
         ),
       ),
       actions: exception == null
-          ? null
+          ? (widget.onCancel == null
+                ? null
+                : [
+                    AdaptiveDialogAction(
+                      onPressed: _cancelLoading,
+                      child: Text(L10n.of(context).cancel),
+                    ),
+                  ])
           : [
+              if (widget.retryBuilder != null)
+                AdaptiveDialogAction(
+                  onPressed: _retry,
+                  child: Text(L10n.of(context).retry),
+                ),
               AdaptiveDialogAction(
-                onPressed: () => Navigator.of(
-                  context,
-                ).pop<Result<T>>(Result.error(exception, stackTrace)),
+                onPressed: () {
+                  _settled = true;
+                  _finish(Result.error(exception, stackTrace));
+                },
                 child: Text(widget.backLabel ?? L10n.of(context).close),
               ),
             ],

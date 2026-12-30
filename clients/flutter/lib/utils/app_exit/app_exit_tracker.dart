@@ -122,7 +122,13 @@ class AppExitTracker {
   /// Уход в фон и обратно. Отметку выхода отменяет только [resumed]: при
   /// закрытии окна на десктопе после сигнала выхода приходит `inactive`.
   void foreground(bool value, {bool resumed = false}) {
-    if (resumed) _open.remove('clean');
+    final removedClean = resumed && _open.remove('clean') != null;
+    if (removedClean) {
+      if (_open.isEmpty) return;
+      _open['fg'] = value;
+      _write();
+      return;
+    }
     _set('fg', value);
   }
 
@@ -137,6 +143,7 @@ class AppExitTracker {
 
   void _set(String key, Object value) {
     if (_open.isEmpty) return;
+    if (_open[key] == value && !_dirty) return;
     _open[key] = value;
     _write();
   }
@@ -177,6 +184,8 @@ class AppExitTracker {
     }
   }
 
+  bool _dirty = false;
+
   void _write() {
     try {
       file.parent.createSync(recursive: true);
@@ -188,6 +197,9 @@ class AppExitTracker {
           flush: true,
         )
         ..renameSync(file.path);
-    } catch (_) {}
+      _dirty = false;
+    } catch (_) {
+      _dirty = true;
+    }
   }
 }

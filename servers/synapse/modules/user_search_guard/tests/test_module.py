@@ -164,7 +164,7 @@ class TestInit:
         assert api.spam_callbacks["check_username_for_spam"] == module.check_username_for_spam
         hidden_loops = [x for x in api.looping if x[2] == "user_search_guard_hidden_refresh"]
         assert len(hidden_loops) == 1
-        _, msec, desc, all_instances = hidden_loops[0]
+        _, msec, _, all_instances = hidden_loops[0]
         assert msec == 60_000
         assert all_instances is True
         # стартовая загрузка прошла фоном — набор уже в памяти
@@ -241,12 +241,15 @@ class TestSearchLocalUsers:
         """Не обновлённый сосед отдал приватного бота — режем своим набором."""
         payload = {"bots": [{"mxid": BOT, "owner": OWNER},
                             {"mxid": REMOTE_PRIVATE, "owner": OWNER}]}
-        module, api = _module(payload=payload)
+        module, _ = _module(payload=payload)
         module._fed_client = _FedClient([_row(REMOTE_PRIVATE, "XL test")])
         module._federation_whitelist = lambda: ["synapse.liza.laba.prodamus.tech"]
         assert _ids(asyncio.run(module.search("Упр", STRANGER))) == [PUBLIC]
-        assert REMOTE_PRIVATE in _ids(asyncio.run(module.search("XL", OWNER)))
-        assert REMOTE_PRIVATE not in _ids(asyncio.run(module.search("XL", STRANGER)))
+        # Имя не передаётся чужой компании даже для поиска старого бота.
+        assert module._fed_client.searchers == []
+        found = module._fed_client.rows
+        assert REMOTE_PRIVATE in _ids(asyncio.run(module.filter_hidden(found, OWNER)))
+        assert REMOTE_PRIVATE not in _ids(asyncio.run(module.filter_hidden(found, STRANGER)))
 
 
 class TestFederationServlet:

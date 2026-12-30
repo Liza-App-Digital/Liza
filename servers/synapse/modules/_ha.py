@@ -8,12 +8,13 @@
 events). Поэтому побочный эффект в ``on_new_event`` (push, задача транскодеру,
 kick/invite, мьют, запрос в MMR) при N процессах выполнялся N раз.
 
-Эффекты выполняет ровно один процесс — писатель потока ``push_rules``
+Обычные эффекты выполняет ровно один процесс — писатель потока ``push_rules``
 (``hs.config.worker.writers.push_rules[0]``). В нашей раскладке
 (``servers/synapse/ha``) и в монопроцессе (compose) это main. Почему не
 ``should_run_background_tasks()`` (``background_worker``): модули мьютят
 комнаты через ``store.add_push_rule``, а он вне писателя push_rules бросает
-``Not a push writer``.
+``Not a push writer``. Прямые HTTP-пуши обрабатывает владелец пула устройств
+каждого получателя, который в HA может отличаться от писателя push_rules.
 
 Ограничение: события, пришедшие, пока процесс эффектов перезапускается, эффектов
 не получат — так же, как раньше при рестарте монолита. После переподключения
@@ -68,3 +69,23 @@ def register_on_new_event_once(
         return False
     api.register_third_party_rules_callbacks(on_new_event=callback)
     return True
+
+
+def register_on_pusher(
+    api: Any, callback: Callable[[Any, Any], Awaitable[None]]
+) -> Callable[[str], bool]:
+    """Регистрировать только в процессах с HTTP-пушерами, вернуть фильтр адресатов.
+
+    ModuleApi.send_http_push_notification видит только локальный PusherPool.
+    Используем то же разбиение по MXID, что и PusherPool._start_pusher.
+    """
+    try:
+        shards = api._hs.config.worker.pusher_shard_config
+        instance = api._hs.get_instance_name()
+    except AttributeError:
+        # Старый API без конфигурации распределения пушеров.
+        registered = register_on_new_event_once(api, callback)
+        return lambda uid: registered
+    if instance in shards.instances:
+        api.register_third_party_rules_callbacks(on_new_event=callback)
+    return lambda uid: shards.should_handle(instance, uid)

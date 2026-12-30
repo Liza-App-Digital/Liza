@@ -81,6 +81,7 @@ class AlbumSendSeries<P> {
     required this.waitForReconnect,
     this.onPrepareFailed,
     this.onUploadFailed,
+    this.onUploadFinalFailed,
     this.onSent,
     this.onWaiting,
     this.onCancelled,
@@ -111,9 +112,15 @@ class AlbumSendSeries<P> {
 
   final void Function(int i, Object error)? onPrepareFailed;
 
-  /// Окончательный провал заливки файла i (повторы исчерпаны или terminal).
+  /// Провал заливки файла i на текущем раунде (для UI-статуса и причины).
   final void Function(int i, Object error, UploadErrorKind kind)?
   onUploadFailed;
+
+  /// ОКОНЧАТЕЛЬНЫЙ провал заливки файла i (терминальная ошибка либо исчерпаны
+  /// все раунды ожидания сети — для QoE, чтобы не закрывать попытку раньше
+  /// возможного досыла после reconnect — LABA-3374 P1).
+  final void Function(int i, Object error, UploadErrorKind kind)?
+  onUploadFinalFailed;
   final void Function(int i)? onSent;
 
   /// Серия встаёт на паузу: [indices] — упавшие и не начатые файлы.
@@ -132,6 +139,7 @@ class AlbumSendSeries<P> {
     final outcomes = List<SeriesItemOutcome?>.filled(count, null);
     // Упавшие на заливке transient-файлы, которые серия ещё дошлёт сама.
     final pendingRetry = <int, P>{};
+    final lastUploadError = <int, (Object, UploadErrorKind)>{};
     var streak = 0;
     var rounds = 0;
     var next = 0;
@@ -154,12 +162,14 @@ class AlbumSendSeries<P> {
           await upload(i, prepared, attempt);
           outcomes[i] = SeriesItemOutcome.sent;
           pendingRetry.remove(i);
+          lastUploadError.remove(i);
           onSent?.call(i);
           return true;
         } catch (e) {
           if (isCancelled(i)) {
             outcomes[i] = SeriesItemOutcome.cancelled;
             pendingRetry.remove(i);
+            lastUploadError.remove(i);
             onCancelled?.call(i);
             return null;
           }
@@ -171,12 +181,15 @@ class AlbumSendSeries<P> {
           if (kind == UploadErrorKind.terminal) {
             outcomes[i] = SeriesItemOutcome.failedUpload;
             pendingRetry.remove(i);
+            lastUploadError.remove(i);
             onUploadFailed?.call(i, e, kind);
+            onUploadFinalFailed?.call(i, e, kind);
             return null;
           }
           if (attempt >= maxAttempts) {
             outcomes[i] = SeriesItemOutcome.failedUpload;
             pendingRetry[i] = prepared;
+            lastUploadError[i] = (e, kind);
             onUploadFailed?.call(i, e, kind);
             return false;
           }
@@ -238,6 +251,20 @@ class AlbumSendSeries<P> {
       for (final i in pendingRetry.keys.toList()..sort()) {
         final ok = await sendWithRetries(i, pendingRetry[i] as P);
         if (ok == false) streak++;
+      }
+    }
+
+    // Файлы, так и оставшиеся в pendingRetry после исчерпания всех раундов
+    // ожидания, получают окончательный итог для QoE.
+    for (final i in pendingRetry.keys) {
+      if (isCancelled(i)) {
+        outcomes[i] = SeriesItemOutcome.cancelled;
+        onCancelled?.call(i);
+        continue;
+      }
+      final err = lastUploadError[i];
+      if (err != null) {
+        onUploadFinalFailed?.call(i, err.$1, err.$2);
       }
     }
 

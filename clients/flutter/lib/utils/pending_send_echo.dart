@@ -1,8 +1,12 @@
+import 'dart:async' show unawaited;
+import 'dart:io' show FileSystemException;
+
 import 'package:flutter/foundation.dart';
 
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/pending_media_ledger.dart';
+import 'package:liza/utils/pending_outbox_store.dart';
 import 'package:liza/utils/upload_stall_guard.dart';
 
 /// Пре-эмит pending-события вложения в ленту — ДО тяжёлой подготовки файла.
@@ -165,15 +169,15 @@ extension PendingSendBytes on Room {
 }
 
 /// Байты неотправленного [event] без побочных эффектов SDK: сначала память,
-/// затем файловый кэш SDK (на native он переживает перезапуск). null — байтов
-/// нет нигде; в отличие от SDK, событие при этом НЕ удаляется.
+/// затем долговечный [PendingOutboxStore], затем файловый кэш SDK.
 Future<MatrixFile?> pendingSendFile(Event event) async {
   final inMemory = event.room.pendingSendFiles[event.eventId];
   if (inMemory != null) return inMemory;
   final txid = event.transactionId ?? event.eventId;
-  final bytes = await event.room.client.database.getFile(
-    _cacheUri('file', txid),
-  );
+  final durable = await PendingOutboxStore.instance.read(txid);
+  final bytes =
+      durable.bytes ??
+      await event.room.client.database.getFile(_cacheUri('file', txid));
   if (bytes == null) return null;
   return MatrixFile(
     bytes: bytes,
@@ -182,14 +186,16 @@ Future<MatrixFile?> pendingSendFile(Event event) async {
   );
 }
 
-/// Превью неотправленного [event]: память, затем файловый кэш SDK.
+/// Превью неотправленного [event]: память, затем долговечный
+/// [PendingOutboxStore], затем файловый кэш SDK.
 Future<MatrixImageFile?> pendingSendThumbnail(Event event) async {
   final inMemory = event.room.pendingSendThumbnails[event.eventId];
   if (inMemory != null) return inMemory;
   final txid = event.transactionId ?? event.eventId;
-  final bytes = await event.room.client.database.getFile(
-    _cacheUri('thumbnail', txid),
-  );
+  final durable = await PendingOutboxStore.instance.readThumbnail(txid);
+  final bytes =
+      durable.bytes ??
+      await event.room.client.database.getFile(_cacheUri('thumbnail', txid));
   if (bytes == null) return null;
   return MatrixImageFile(
     bytes: bytes,
@@ -198,12 +204,13 @@ Future<MatrixImageFile?> pendingSendThumbnail(Event event) async {
   );
 }
 
-/// Освободить байты отправки [txid]: память и файловый кэш SDK (после отмены
-/// они висели бы до перезапуска, а на диске — до 30 дней).
+/// Освободить байты отправки [txid]: память, долговечный outbox и файловый
+/// кэш SDK (после отмены они висели бы до перезапуска, а на диске — до 30 дн).
 Future<void> dropPendingSendBytes(Room room, String txid) async {
   PendingMediaLedger.instance.forget(txid);
   room.pendingSendFiles.remove(txid);
   room.pendingSendThumbnails.remove(txid);
+  await PendingOutboxStore.instance.delete(txid);
   final db = room.client.database;
   try {
     await db.deleteFile(_cacheUri('file', txid));
@@ -213,11 +220,14 @@ Future<void> dropPendingSendBytes(Room room, String txid) async {
   }
 }
 
-/// `Room.sendFileEvent` с байтами в [PendingSendBytes] — так, как это делал
-/// SDK 4.1: кладёт байты ДО отправки (пузырь показывает превью сразу, в т.ч.
-/// офлайн), снимает после ответа (успех или `null`), оставляет при исключении
-/// (↻ и авто-досыл находят файл). На `null` вызывающий сам решает, вернуть ли
-/// байты (LABA-2239) — с учётом отмены (LABA-2622).
+/// `Room.sendFileEvent` с долговечным сохранением байтов в [PendingOutboxStore]
+/// и [PendingSendBytes] (LABA-3373 P0-6).
+///
+/// При подтверждённом `eventId != null` или явной отмене обязательство и
+/// локальная копия снимаются. При возвращённом `null` (таймаут, `all_down`,
+/// фон) и отсутствии отмены — SDK уже удалил свой временный кэш, поэтому мы
+/// СОХРАНЯЕМ запись в [PendingMediaLedger], долговечную копию в
+/// [PendingOutboxStore] и байты в [room.pendingSendFiles].
 Future<String?> sendFileEventWithPendingBytes(
   Room room,
   MatrixFile file, {
@@ -230,9 +240,50 @@ Future<String?> sendFileEventWithPendingBytes(
   String? threadRootEventId,
   String? threadLastEventId,
 }) async {
+  if (PendingMediaLedger.instance.isCanceled(txid)) return null;
   room.pendingSendFiles[txid] = file;
   if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
-  PendingMediaLedger.instance.track(room.id, txid);
+  PendingMediaLedger.instance.track(
+    room.id,
+    txid,
+    clientName: room.client.clientName,
+    deviceId: room.client.deviceID,
+    kind: file is MatrixAudioFile ? 'voice' : 'media',
+    threadRootEventId: threadRootEventId,
+    threadLastEventId: threadLastEventId,
+    inReplyToId: inReplyTo?.eventId,
+  );
+  // До вызова SDK сохраняем долговечную копию (переживает очистку SDK-кэша
+  // при eventId == null и перезапуск процесса — LABA-3373 P0-3). При реальном
+  // сбое записи диска (status == failed) НЕ запускаем SDK вслепую, сохраняя
+  // байты в памяти для повтора.
+  if (!kIsWeb && file.bytes.length <= PendingOutboxStore.maxPersistedBytes) {
+    var status = await PendingOutboxStore.instance.saveWithStatus(
+      txid,
+      file.bytes,
+      thumbnailBytes: thumbnail?.bytes,
+    );
+    if (status == PendingOutboxSaveStatus.failed) {
+      status = await PendingOutboxStore.instance.saveWithStatus(
+        txid,
+        file.bytes,
+        thumbnailBytes: thumbnail?.bytes,
+      );
+    }
+    if (status == PendingOutboxSaveStatus.failed) {
+      Logs().e(
+        '[pending-outbox] persist failed before SDK send '
+        '(size=${file.bytes.length}); aborting SDK call to preserve bytes',
+      );
+      throw const FileSystemException(
+        'Unable to persist pending attachment copy before send',
+      );
+    }
+  }
+  if (PendingMediaLedger.instance.isCanceled(txid)) {
+    await dropPendingSendBytes(room, txid);
+    return null;
+  }
   final String? eventId;
   try {
     eventId = await withSendingTxidHeld(
@@ -260,18 +311,42 @@ Future<String?> sendFileEventWithPendingBytes(
         '${e.runtimeType}',
       );
     }
+    if (PendingMediaLedger.instance.isCanceled(txid)) {
+      await dropPendingSendBytes(room, txid);
+    }
     rethrow;
   }
   if (eventId != null) {
+    // Поздняя отмена прямо во время `PUT /send` (работает и для голосовых,
+    // и для фото/файлов — LABA-3373 P0-4): отзываем событие redact-ом и
+    // очищаем байты.
+    if (PendingMediaLedger.instance.isCanceled(txid)) {
+      unawaited(
+        room.redactEvent(eventId).catchError((Object e) {
+          Logs().w('[cancel-send] redact отменённого события: ${e.runtimeType}');
+          return '';
+        }),
+      );
+      await dropPendingSendBytes(room, txid);
+      return null;
+    }
     final delivered = _deliveredTxids[room] ??= {};
     // Нужен только для лога `[send-zombie]` — держим последние, не все.
     if (delivered.length >= 200) delivered.remove(delivered.first);
     delivered.add(txid);
+    await dropPendingSendBytes(room, txid);
+    return eventId;
   }
-  PendingMediaLedger.instance.forget(txid);
-  room.pendingSendFiles.remove(txid);
-  room.pendingSendThumbnails.remove(txid);
-  return eventId;
+  if (PendingMediaLedger.instance.isCanceled(txid)) {
+    await dropPendingSendBytes(room, txid);
+    return null;
+  }
+  // `eventId == null` без отмены: SDK мог удалить свой кэш и вернуть null по
+  // таймауту/фону/all_down. Сохраняем обязательство в журнале, долговечную
+  // копию на диске и RAM-плейсхолдер для авто-досыла и перезапуска.
+  room.pendingSendFiles[txid] = file;
+  if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -385,17 +460,46 @@ Future<T> withSendingTxidHeld<T>(
 }
 
 /// Вернуть в память байты упавшей отправки после перезапуска: журнал знает
-/// txid, байты — в кэше SDK. false — байтов нет (кэш почищен ОС, Web): запись
-/// журнала снимается, и событие становится честным «файл недоступен» вместо
-/// вечной очереди. Байты грузятся только здесь, в момент повтора.
+/// txid, байты — в [PendingOutboxStore] или кэше SDK. При временной ошибке
+/// диска запись журнала НЕ снимается; при подтверждённом отсутствии байтов
+/// запись снимается, и событие становится честным «файл недоступен».
+MatrixFile _reconstructMatrixFile(Event event, Uint8List bytes) {
+  final name = event.content.tryGet<String>('filename') ?? event.body;
+  final mime = event.attachmentMimetype;
+  switch (event.messageType) {
+    case MessageTypes.Audio:
+      return MatrixAudioFile(bytes: bytes, name: name, mimeType: mime);
+    case MessageTypes.Image:
+      return MatrixImageFile(bytes: bytes, name: name, mimeType: mime);
+    case MessageTypes.Video:
+      return MatrixVideoFile(bytes: bytes, name: name, mimeType: mime);
+    default:
+      return MatrixFile(bytes: bytes, name: name, mimeType: mime);
+  }
+}
+
 Future<bool> restorePendingBytes(Event event) async {
   final room = event.room;
   final txid = event.eventId;
+  if (PendingMediaLedger.instance.isCanceled(txid)) return false;
   if (room.pendingSendFiles[txid] != null) return true;
   if (!PendingMediaLedger.instance.isRestorable(txid)) return false;
+  final durable = await PendingOutboxStore.instance.read(
+    event.transactionId ?? txid,
+  );
+  if (durable.bytes != null) {
+    room.pendingSendFiles[txid] = _reconstructMatrixFile(event, durable.bytes!);
+    final thumbnail = await pendingSendThumbnail(event);
+    if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+    return true;
+  }
   final file = await pendingSendFile(event);
   if (file == null) {
-    PendingMediaLedger.instance.forget(txid);
+    // Забываем запись только при подтверждённом отсутствии файла (или на
+    // платформе без outbox), НИКОГДА при временной ошибке ФС (LABA-3373 P0-3).
+    if (durable.status != PendingOutboxReadStatus.transientError) {
+      PendingMediaLedger.instance.forget(txid);
+    }
     return false;
   }
   room.pendingSendFiles[txid] = file;
@@ -404,13 +508,58 @@ Future<bool> restorePendingBytes(Event event) async {
   return true;
 }
 
-/// Повтор упавшей отправки [event]. Файл — из [PendingSendBytes] через
-/// [sendFileEventWithPendingBytes] (зеркало `Event.sendAgain` SDK, но без
-/// чтения файлового кэша: на Web его нет, а без байтов `sendAgain` удаляет
-/// сообщение). Не-файловые события и файл без байтов в памяти — штатный
-/// `sendAgain` (вызывающий обязан заранее отсечь [isUnresendableMissingMedia]).
+/// Повтор упавшей отправки [event] с тем же `txid` (идемпотентность).
+/// Сохраняет reply, edit, thread-связи, не повторяет отменённое и, если медиа
+/// уже залито на сервер (`attachmentMxcUrl != null`), повторяет только
+/// подтверждение события `PUT /send` без повторного `POST /upload`
+/// (LABA-3373 P1-1).
 Future<String?> resendPendingFile(Event event) async {
   final room = event.room;
+  final txid = event.transactionId ?? event.eventId;
+  if (PendingMediaLedger.instance.isCanceled(event.eventId) ||
+      PendingMediaLedger.instance.isCanceled(txid)) {
+    return null;
+  }
+  final isMediaMessage =
+      event.messageType == MessageTypes.Audio ||
+      event.messageType == MessageTypes.Image ||
+      event.messageType == MessageTypes.Video ||
+      event.messageType == MessageTypes.File;
+  if (!isMediaMessage) {
+    // Текстовое событие: повторяем напрямую через `event.sendAgain()`, никогда
+    // не пытаясь восстанавливать файл (LABA-3373 NEW-P1-1).
+    return withSendingTxidHeld(room, txid, event.sendAgain);
+  }
+  // P1-1: если вложение уже загружено на сервер (url или encrypted file.url
+  // присутствует в event.content), повторяем отправку события с тем же txid
+  // напрямую без повторной загрузки файла.
+  final uploadedMxc = event.attachmentMxcUrl;
+  if (event.status.isError && uploadedMxc != null) {
+    PendingMediaLedger.instance.recordUploadedMxc(txid, uploadedMxc.toString());
+    final sentId = await withSendingTxidHeld(
+      room,
+      txid,
+      () => room.sendEvent(
+        Map<String, dynamic>.from(event.content),
+        txid: txid,
+      ),
+    );
+    if (sentId != null) {
+      if (PendingMediaLedger.instance.isCanceled(txid) ||
+          PendingMediaLedger.instance.isCanceled(event.eventId)) {
+        unawaited(
+          room.redactEvent(sentId).catchError((Object e) {
+            Logs().w('[cancel-send] redact отменённого события: ${e.runtimeType}');
+            return '';
+          }),
+        );
+        await dropPendingSendBytes(room, event.eventId);
+        return null;
+      }
+      await dropPendingSendBytes(room, event.eventId);
+    }
+    return sentId;
+  }
   if (event.status.isError &&
       room.pendingSendFiles[event.eventId] == null &&
       PendingMediaLedger.instance.isRestorable(event.eventId) &&
@@ -419,27 +568,42 @@ Future<String?> resendPendingFile(Event event) async {
   }
   final file = room.pendingSendFiles[event.eventId];
   if (file == null || !event.status.isError) {
-    // Файл из кэша SDK заливается тем же `sendFileEvent` — удержание нужно и тут.
-    return withSendingTxidHeld(
-      room,
-      event.transactionId ?? event.eventId,
-      event.sendAgain,
-    );
+    // Текстовое событие или файл из кэша SDK — тот же `txid` под удержанием.
+    return withSendingTxidHeld(room, txid, event.sendAgain);
   }
   final unsigned = event.unsigned ?? const <String, Object?>{};
-  final inReplyToId = unsigned.tryGet<String>('in_reply_to');
+  final inReplyToId =
+      unsigned.tryGet<String>('in_reply_to') ??
+      PendingMediaLedger.instance.inReplyToFor(txid);
   final inReplyTo = inReplyToId == null
       ? null
       : await room.getEventById(inReplyToId);
+  final relates = event.content.tryGetMap<String, dynamic>('m.relates_to');
+  String? relThreadRoot;
+  String? relThreadLast;
+  if (relates != null && relates['rel_type'] == RelationshipTypes.thread) {
+    final ev = relates['event_id'];
+    if (ev is String) relThreadRoot = ev;
+    final reply = relates['m.in_reply_to'];
+    if (reply is Map && reply['event_id'] is String) {
+      relThreadLast = reply['event_id'] as String;
+    }
+  }
+  final threadRoot =
+      PendingMediaLedger.instance.threadRootFor(txid) ?? relThreadRoot;
+  final threadLast =
+      PendingMediaLedger.instance.threadLastFor(txid) ?? relThreadLast;
   return sendFileEventWithPendingBytes(
     room,
     file,
-    txid: event.transactionId ?? event.eventId,
+    txid: txid,
     thumbnail: room.pendingSendThumbnails[event.eventId],
     inReplyTo: inReplyTo,
     editEventId: unsigned.tryGet<String>('edit_event_id'),
     shrinkImageMaxDimension: unsigned.tryGet<int>('shrink_image_max_dimension'),
     extraContent: unsigned.tryGetMap<String, dynamic>('extra_content'),
+    threadRootEventId: threadRoot,
+    threadLastEventId: threadLast,
   );
 }
 

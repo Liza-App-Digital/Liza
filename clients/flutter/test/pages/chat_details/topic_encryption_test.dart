@@ -19,6 +19,7 @@ import 'package:liza/pages/chat_encryption_settings/chat_encryption_settings.dar
 import 'package:liza/pages/chat_encryption_settings/chat_encryption_settings_view.dart';
 import 'package:liza/pages/new_group/new_group.dart';
 import 'package:liza/pages/new_group/new_group_view.dart';
+import 'package:liza/utils/invite_target.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
 import 'package:liza/widgets/matrix.dart' as liza_matrix;
@@ -61,6 +62,14 @@ class _GroupController extends NewGroupController {
   CreateGroupType get createGroupType => CreateGroupType.group;
   @override
   bool get showPlacePicker => false;
+  @override
+  InviteTarget? get destination => const InviteTarget(
+    spaceId: null,
+    companyName: null,
+    canInvite: true,
+    canSearchPeople: true,
+    personalAccount: true,
+  );
 }
 
 class _DetailsController extends ChatDetailsController {

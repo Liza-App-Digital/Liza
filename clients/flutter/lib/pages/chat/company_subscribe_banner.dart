@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/company_membership.dart';
 import 'package:liza/utils/single_space_service.dart';
@@ -55,10 +56,12 @@ class _CompanySubscribeBannerState extends State<CompanySubscribeBanner> {
     if (company == null || _busy) return;
     setState(() => _busy = true);
     try {
-      await widget.room.client.joinRoom(
-        company.roomId,
-        via: company.via.isEmpty ? null : company.via,
-      );
+      if (!await confirmRoomInvitation(
+        context, widget.room.client, company.roomId, via: company.via,
+      )) {
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
       if (!mounted) return;
       setState(() => _hidden = true);
     } catch (e, s) {

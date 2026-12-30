@@ -895,6 +895,9 @@ class FederationHandler:
             raise TypeError("'knock_room_state' has wrong type")
 
         event.unsigned["knock_room_state"] = stripped_room_state
+        event.unsigned[EventContentFields.KNOCK_VIA] = knock_response.get(
+            EventContentFields.KNOCK_VIA, origin
+        )
 
         context = EventContext.for_outlier(self._storage_controllers)
         stream_id = await self._federation_event_handler.persist_events_and_notify(
@@ -1162,6 +1165,10 @@ class FederationHandler:
         origin, event, room_version = await self._make_and_verify_event(
             target_hosts, room_id, user_id, "leave", content=content
         )
+        knock_id = content.get(EventContentFields.WITHDRAW_KNOCK)
+        if knock_id and knock_id not in event.auth_event_ids():
+            # make_leave can also succeed for a new invite or a joined user.
+            raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
         # Mark as outlier as we don't have any state for this event; we're not
         # even in the room.
         event.internal_metadata.outlier = True

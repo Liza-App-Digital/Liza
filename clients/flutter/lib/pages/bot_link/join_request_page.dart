@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/opening/invitation_gate.dart';
+import 'package:liza/pages/opening/invitation_card.dart';
+import 'package:liza/utils/join_request_decision.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_web_view.dart';
 import 'package:liza/utils/bot_interactive_api.dart';
@@ -37,6 +40,9 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
   bool _loading = false;
   bool _acting = false;
   bool _failed = false;
+  bool _withdrawn = false;
+  bool _withdrawFailed = false;
+  bool _requestChanged = false;
   String? _outcome;
   List<Map<String, dynamic>> _queries = [];
 
@@ -59,6 +65,7 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
 
   void _reset() {
     _generation++;
+    _acting = _withdrawn = _withdrawFailed = _requestChanged = false;
     _queries = [];
     _outcome = null;
     _poll?.cancel();
@@ -156,6 +163,42 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
     }
   }
 
+  Future<void> _withdraw() async {
+    final api = _api;
+    final account = api?.client.userID;
+    final generation = _generation;
+    if (api == null || account == null || !api.isCurrent || _acting) return;
+    if (!await confirmRequestWithdrawal(context) ||
+        !mounted ||
+        generation != _generation ||
+        !api.isCurrent) {
+      return;
+    }
+    setState(() {
+      _acting = true;
+      _requestChanged = _withdrawFailed = false;
+    });
+    try {
+      await decideJoinRequest(
+        client: api.client,
+        account: account,
+        roomId: widget.roomId,
+      );
+      if (!mounted || generation != _generation || !api.isCurrent) return;
+      _poll?.cancel();
+      setState(() => _withdrawn = true);
+    } catch (error) {
+      if (mounted && generation == _generation && api.isCurrent) {
+        setState(() {
+          _requestChanged = error is JoinRequestChanged;
+          _withdrawFailed = !_requestChanged;
+        });
+      }
+    } finally {
+      if (mounted && generation == _generation) setState(() => _acting = false);
+    }
+  }
+
   Future<void> _join() async {
     final api = _api;
     if (api == null || !api.isCurrent || _acting) return;
@@ -169,7 +212,7 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
       if (widget.joinRoom != null) {
         await widget.joinRoom!(api.client, widget.roomId);
       } else {
-        await api.client.joinRoom(widget.roomId);
+        if (!await confirmRoomInvitation(context, api.client, widget.roomId)) return;
       }
       if (!mounted ||
           generation != _generation ||
@@ -212,10 +255,20 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
   @override
   Widget build(BuildContext context) {
     final l10n = L10n.of(context);
+    if (_withdrawn) {
+      return Scaffold(
+        body: RequestWithdrawnPanel(onClose: () => context.go('/rooms')),
+      );
+    }
+    final membership = _api?.client.getRoomById(widget.roomId)?.membership;
+    final approved =
+        _outcome == 'approve' ||
+        membership == Membership.invite ||
+        membership == Membership.join;
     return Scaffold(
       appBar: AppBar(title: Text(l10n.botJoinRequestTitle)),
       body: Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -233,15 +286,25 @@ class _JoinRequestPageState extends State<JoinRequestPage> {
                   onPressed: _acting ? null : () => _open(query),
                   child: Text(l10n.botJoinRequestCheck),
                 ),
-              if (_outcome == 'approve' ||
-                  _api?.client.getRoomById(widget.roomId)?.membership ==
-                      Membership.invite ||
-                  _api?.client.getRoomById(widget.roomId)?.membership ==
-                      Membership.join)
+              if (approved)
                 FilledButton(
                   onPressed: _acting ? null : _join,
                   child: Text(l10n.botJoinRequestJoin),
                 ),
+              if (!approved && _outcome != 'decline') ...[
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: _acting ? null : _withdraw,
+                  child: Text(l10n.withdrawJoinRequest),
+                ),
+                if (_withdrawFailed || _requestChanged)
+                  Text(
+                    _requestChanged
+                        ? l10n.joinRequestChanged
+                        : l10n.withdrawJoinRequestFailed,
+                    textAlign: TextAlign.center,
+                  ),
+              ],
               if (_failed) Text(l10n.botStartFailed),
             ],
           ),

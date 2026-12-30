@@ -17,6 +17,7 @@ import 'package:liza/utils/personal_archive.dart';
 
 import 'search_sections_stubs.dart';
 import 'test_client.dart';
+import 'invite_test_data.dart';
 
 const _labaSpaceId = '!laba_root:laba.local';
 const _labaSubspaceId = '!laba_sub:laba.local';
@@ -52,11 +53,7 @@ bool _isBotOrAi(String userId) => const {
 }.contains(userId);
 
 Future<Client> _buildMultiCompanyClient() async {
-  final client = await prepareTestClient(
-    loggedIn: true,
-    userId: _anna,
-    homeserver: Uri.parse('https://laba.local'),
-  );
+  final client = await directoryTestClient('laba.local', Uri.parse('https://laba.local'));
 
   final labaSpace = Room(
     id: _labaSpaceId,
@@ -402,7 +399,9 @@ void main() {
         expect(search.calls, [_labaSpaceId]);
         c.setActiveSpace(_mayakSpaceId);
         await tester.pump();
-        expect(c.userSearchResult!.results.single.userId, _olga);
+        // Ранее локальный кэш раскрывал адрес участника чужого сервера,
+        // даже если Synapse возвращал его для другого общего пространства.
+        expect(c.userSearchResult!.results, isEmpty);
         c.setActiveSpace(_labaSubspaceId);
         expect(c.userSearchSections, isNull);
         expect(c.userSearchResult, isNull);
@@ -562,7 +561,7 @@ void main() {
       expect(
         await answer({
           'space_id': _labaSpaceId,
-          'members': [requester, _petr],
+          'members': [requester, _petr, _olga, _guest],
           'agents': [_liza],
         }, members),
         {requester, _petr},

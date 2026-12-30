@@ -11,6 +11,7 @@ import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/channel_discussion.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/company_invite_gate.dart';
+import 'package:liza/utils/member_list_state.dart';
 import 'package:liza/utils/miniapp_member_block.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/pages/chat_details/participant_list_item.dart';
@@ -194,26 +195,17 @@ class ChatDetailsView extends StatelessWidget {
         // ВТОРАЯ витрина списка участников (превью топ-10). Скрытие
         // (LABA-2381) обязано действовать и здесь, иначе скрытый всплывёт мимо
         // фильтра экрана «Все участники» — фильтруем единым visibleParticipants.
-        final allParticipants = room.getParticipants();
+        final allParticipants = room.getParticipants([Membership.join]);
         var members = room.visibleParticipants(allParticipants).toList()
           ..sort((b, a) => a.powerLevel.level.compareTo(b.powerLevel.level));
         members = members.take(10).toList();
         // Вычитаем только реально состоящих скрытых (stale hidden id после kick
         // не должен занижать счётчик — см. chat_members_view).
-        final currentMemberIds = allParticipants.map((u) => u.id).toSet();
-        final hiddenForViewer = room.hiddenMemberIds
-            .where(
-              (id) =>
-                  id != (room.client.userID ?? '') &&
-                  currentMemberIds.contains(id),
-            )
-            .length;
-        final rawMembersCount =
-            (room.summary.mInvitedMemberCount ?? 0) +
-            (room.summary.mJoinedMemberCount ?? 0);
-        final actualMembersCount = (rawMembersCount - hiddenForViewer).clamp(
-          0,
-          rawMembersCount,
+        final actualMembersCount = visibleJoinedCount(
+          joinedCount: room.summary.mJoinedMemberCount,
+          joinedIds: allParticipants.map((u) => u.id).toSet(),
+          hiddenIds: room.hiddenMemberIds,
+          viewer: room.client.userID,
         );
         final canRequestMoreMembers = members.length < actualMembersCount;
         final canSeeMembers = room.isSpace
@@ -223,11 +215,9 @@ class ChatDetailsView extends StatelessWidget {
         final powerLevelsContent = room
             .getState(EventTypes.RoomPowerLevels)
             ?.content;
-        final inviteThreshold =
-            (powerLevelsContent?.tryGet<int>('invite')) ?? 50;
-        final canManageInviteLink = room.ownPowerLevel.level >= inviteThreshold;
-        // Ссылка вводит и в компанию: без права компании входа нет.
-        final companyInvite = companyInviteRight(context, room) ?? true;
+        // Ссылка на группу даёт доступ только в эту группу.
+        final canManageInviteLink = room.canInvite;
+        final companyInvite = !room.isSpace || (companyInviteRight(context, room) ?? true);
         // Раздел «Заблокированные/удалённые» — только владельцу/модератору
         // чата-магазина (mini App): управление блокировками по порогу ban.
         final banThreshold = (powerLevelsContent?.tryGet<int>('ban')) ?? 50;
@@ -640,7 +630,7 @@ class ChatDetailsView extends StatelessWidget {
                               canManageInviteLink &&
                               companyInvite)
                             ListTile(
-                              title: Text(L10n.of(context).getInviteLink),
+                              title: Text(L10n.of(context).shareInviteLink),
                               leading: CircleAvatar(
                                 backgroundColor:
                                     theme.colorScheme.primaryContainer,

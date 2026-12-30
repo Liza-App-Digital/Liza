@@ -125,8 +125,13 @@ bool isCipherUnavailableError(Object e) =>
     e is StateError && e.message.contains('SQLCipher library is not available');
 
 /// SQLITE_NOTADB (26): ключ не подошёл к формату страниц или файл — не БД.
-bool isNotADatabaseError(Object e) =>
-    e.toString().toLowerCase().contains('file is not a database');
+bool isNotADatabaseError(Object e) {
+  final text = e.toString().toLowerCase();
+  if (text.contains('file is not a database')) return true;
+  return RegExp(
+    r'(sqlite_error: |sqliteexception\(|result code: )26\b',
+  ).hasMatch(text);
+}
 
 String _notADatabaseStreakPath(String dbPath) =>
     '${schemaMarkerPath(dbPath)}-notadb';
@@ -171,11 +176,11 @@ String _orphanedPath(String dbPath) => '${schemaMarkerPath(dbPath)}-orphaned';
 /// Заголовок открытой (незашифрованной) базы SQLite.
 const String _plainSqliteHeader = 'SQLite format 3\u0000';
 
-/// Пароль БД пересоздан и уже записан: пометить зашифрованные базы каталога
-/// как нечитаемые. Без пометки они выглядят как «несовместимый формат», и
-/// человек [maxNotADatabaseStreak] запусков подряд видел бы экран сбоя.
-/// Открытую базу не метим — пароль ей не нужен. Никогда не бросает.
-Future<void> markDatabasesOrphaned(String dir) async {
+/// Пароль БД пересоздан (или готовится к пересозданию): пометить
+/// зашифрованные базы каталога как нечитаемые. Возвращает `true`, только если
+/// все маркеры записаны без ошибок (LABA-3371 P0-2).
+Future<bool> markDatabasesOrphaned(String dir) async {
+  var ok = true;
   try {
     await for (final entity in Directory(dir).list(followLinks: false)) {
       if (entity is! File || !entity.path.endsWith('.sqlite')) continue;
@@ -188,12 +193,15 @@ Future<void> markDatabasesOrphaned(String dir) async {
         if (String.fromCharCodes(head) == _plainSqliteHeader) continue;
         await File(_orphanedPath(entity.path)).writeAsString('1', flush: true);
       } catch (e) {
-        Logs().w('DB orphaned marker: write failed', e);
+        ok = false;
+        Logs().w('DB orphaned marker: write failed: ${e.runtimeType}');
       }
     }
   } catch (e) {
-    Logs().w('DB orphaned marker: listing failed', e);
+    ok = false;
+    Logs().w('DB orphaned marker: listing failed: ${e.runtimeType}');
   }
+  return ok;
 }
 
 /// Помеченную базу — в карантин до открытия. Зовёт только основной изолят.
@@ -202,12 +210,17 @@ Future<void> markDatabasesOrphaned(String dir) async {
 Future<void> quarantineOrphanedDatabase(
   String dbPath, {
   void Function(DbStorageEvent event)? onEvent,
+  bool allowDeleteFallback = false,
 }) async {
   final marker = File(_orphanedPath(dbPath));
   if (!await marker.exists()) return;
   if (await File(dbPath).exists()) {
     onEvent?.call(DbStorageEvent.quarantineRekeyed);
-    if (!await quarantineDatabaseFiles(dbPath, onEvent: onEvent)) {
+    if (!await quarantineDatabaseFiles(
+      dbPath,
+      onEvent: onEvent,
+      allowDeleteFallback: allowDeleteFallback,
+    )) {
       throw DatabasePathNotFreedException('password regenerated');
     }
   }
@@ -216,6 +229,67 @@ Future<void> quarantineOrphanedDatabase(
   await deleteSchemaBackups(dbPath);
   await resetNotADatabaseStreak(dbPath);
   await marker.delete();
+}
+
+/// Префикс резервных копий перед регенерацией пароля. Сознательно НЕ содержит
+/// `.pre-`, чтобы `deleteSchemaBackups()` (`_listSchemaBackups`) никогда не
+/// удалил копию до ручного восстановления (LABA-3371 NEW-P0-2).
+const String rekeyBackupMarker = '.rekey-bak-';
+
+/// Снимает проверенную резервную копию всех непустых `.sqlite` БД (и их
+/// `-wal`/`-journal` спутников) в [dirPath] ДО регенерации пароля (LABA-3371
+/// P0-2). Возвращает `false`, если каталог недоступен или копирование/сверка
+/// размера не удались — в этом случае регенерация пароля запрещена.
+Future<bool> backupDatabasesBeforeRekey(
+  String dirPath, {
+  DateTime Function() now = DateTime.now,
+}) async {
+  try {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return false;
+    final stamp = _stamp(now());
+    final entries = await dir.list().toList();
+    for (final entity in entries) {
+      if (entity is! File) continue;
+      if (!entity.path.endsWith('.sqlite')) continue;
+      final size = await entity.length();
+      if (size == 0) continue;
+      final baseTarget = '${entity.path}$rekeyBackupMarker$stamp';
+      for (final suffix in ['', ..._dataSidecars]) {
+        final src = File('${entity.path}$suffix');
+        if (!await src.exists()) continue;
+        final expectedSize = await src.length();
+        final dst = File('$baseTarget$suffix');
+        await src.copy(dst.path);
+        if (!await dst.exists() || await dst.length() != expectedSize) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch (e) {
+    Logs().w('DB pre-rekey backup failed: ${e.runtimeType}');
+    return false;
+  }
+}
+
+/// Откатывает `.orphaned`-маркеры в [dirPath], если запись нового пароля
+/// в Keychain не подтвердилась (LABA-3371 P0-2).
+Future<void> clearDatabasesOrphaned(String dirPath) async {
+  try {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list()) {
+      if (entity is File && entity.path.endsWith('.sqlite')) {
+        final marker = File(_orphanedPath(entity.path));
+        if (await marker.exists()) {
+          await marker.delete();
+        }
+      }
+    }
+  } catch (e) {
+    Logs().w('DB orphaned marker rollback failed: ${e.runtimeType}');
+  }
 }
 
 typedef RenameFile = Future<void> Function(String from, String to);
@@ -252,14 +326,23 @@ Future<bool> quarantineDatabaseFiles(
   RenameFile rename = _defaultRename,
   DateTime Function() now = DateTime.now,
   void Function(DbStorageEvent event)? onEvent,
+  bool allowDeleteFallback = true,
 }) async {
   var freed = true;
   try {
     final main = File(path);
     final mainSize = await main.exists() ? await main.length() : 0;
+    var hasNonEmptyDataSidecar = false;
+    for (final suffix in _dataSidecars) {
+      final sidecar = File('$path$suffix');
+      if (await sidecar.exists() && await sidecar.length() > 0) {
+        hasNonEmptyDataSidecar = true;
+        break;
+      }
+    }
 
-    if (mainSize == 0) {
-      // Пустую БД хранить незачем, а серия таких копий вытеснила бы настоящую.
+    if (mainSize == 0 && !hasNonEmptyDataSidecar) {
+      // Пустую БД без непустых WAL/journal хранить незачем.
       for (final suffix in ['', ..._dataSidecars, ..._disposableSidecars]) {
         if (!await _deleteIfExists('$path$suffix')) freed = false;
       }
@@ -270,25 +353,52 @@ Future<bool> quarantineDatabaseFiles(
         target = '$target${t.millisecond.toString().padLeft(3, '0')}';
       }
       // Спутники с данными — первыми: если основной файл уедет, а `-wal`
-      // останется, SQLite применит его к следующей, чужой БД.
+      // останется, SQLite применит его к следующей, чужой БД. При
+      // `allowDeleteFallback == false` и отказе любого `rename` откатываем
+      // уже перенесённые файлы, чтобы БД и WAL не разошлись (LABA-3371 P0-1).
+      final moved = <(String from, String to)>[];
+      var rolledBack = false;
       for (final suffix in [..._dataSidecars, '']) {
         final from = '$path$suffix';
         if (!await File(from).exists()) continue;
+        final to = '$target$suffix';
         try {
-          await rename(from, '$target$suffix');
+          await rename(from, to);
+          moved.add((from, to));
         } catch (e) {
+          if (!allowDeleteFallback) {
+            Logs().w(
+              'DB quarantine: rename failed, rolling back ${moved.length} '
+              'moved files to preserve DB+WAL integrity',
+            );
+            for (final (orig, dest) in moved.reversed) {
+              try {
+                await rename(dest, orig);
+              } catch (rollbackErr) {
+                Logs().e(
+                  'DB quarantine: rollback rename failed: '
+                  '${rollbackErr.runtimeType}',
+                );
+              }
+            }
+            freed = false;
+            rolledBack = true;
+            break;
+          }
           Logs().w('DB quarantine: rename failed, deleting instead', e);
           onEvent?.call(DbStorageEvent.renameFallbackDelete);
           if (!await _deleteIfExists(from)) freed = false;
         }
       }
-      for (final suffix in _disposableSidecars) {
-        if (!await _deleteIfExists('$path$suffix')) freed = false;
-      }
-      if (await File(target).exists()) {
-        Logs().w(
-          'DB quarantined to ${target.split(Platform.pathSeparator).last}',
-        );
+      if (!rolledBack) {
+        for (final suffix in _disposableSidecars) {
+          if (!await _deleteIfExists('$path$suffix')) freed = false;
+        }
+        if (await File(target).exists()) {
+          Logs().w(
+            'DB quarantined to ${target.split(Platform.pathSeparator).last}',
+          );
+        }
       }
     }
 

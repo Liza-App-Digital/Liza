@@ -27,19 +27,72 @@ public class ClipboardImagesPlugin: NSObject, FlutterPlugin {
             result(FlutterMethodNotImplemented)
             return
         }
-        // Все NSImage из буфера. Каждую нормализуем в PNG через NSBitmapImageRep
-        // (буфер может нести tiff/other) — клиент получает единый mimeType.
-        let objects = NSPasteboard.general.readObjects(
-            forClasses: [NSImage.self],
-            options: nil
-        ) as? [NSImage] ?? []
-        let pngs: [FlutterStandardTypedData] = objects.compactMap { image in
-            guard let tiff = image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:])
-            else { return nil }
-            return FlutterStandardTypedData(bytes: png)
+        // Забираем независимые сырые байты изображений на main thread, а
+        // тяжёлую конвертацию TIFF/растра → PNG выполняем в фоне, чтобы не
+        // блокировать AppKit main thread на больших альбомах (LABA-3370).
+        let items = NSPasteboard.general.pasteboardItems ?? []
+        var payloads: [(isPng: Bool, data: Data)] = []
+        var unhandledItems = false
+        for item in items {
+            if let png = item.data(forType: .png), !png.isEmpty {
+                payloads.append((true, png))
+            } else if let tiff = item.data(forType: .tiff), !tiff.isEmpty {
+                payloads.append((false, tiff))
+            } else if let imageData = Self.rawImageData(from: item), !imageData.isEmpty {
+                payloads.append((false, imageData))
+            } else {
+                unhandledItems = true
+            }
         }
-        result(pngs)
+        if payloads.isEmpty && unhandledItems {
+            let objects = NSPasteboard.general.readObjects(
+                forClasses: [NSImage.self],
+                options: nil
+            ) as? [NSImage] ?? []
+            for image in objects {
+                if let tiff = image.tiffRepresentation, !tiff.isEmpty {
+                    payloads.append((false, tiff))
+                }
+            }
+        }
+        guard !payloads.isEmpty else {
+            result([FlutterStandardTypedData]())
+            return
+        }
+        let snapshot = payloads
+        DispatchQueue.global(qos: .userInitiated).async {
+            let pngs: [FlutterStandardTypedData] = snapshot.compactMap { entry in
+                if entry.isPng {
+                    return FlutterStandardTypedData(bytes: entry.data)
+                }
+                guard let rep = NSBitmapImageRep(data: entry.data),
+                      let png = rep.representation(using: .png, properties: [:])
+                else { return nil }
+                return FlutterStandardTypedData(bytes: png)
+            }
+            DispatchQueue.main.async {
+                result(pngs)
+            }
+        }
+    }
+
+    /// Читает сырые байты иных растровых форматов (`public.jpeg`, `public.heic`,
+    /// `com.compuserve.gif`, `public.webp`, `com.microsoft.bmp`) без вызова
+    /// `NSImage.tiffRepresentation` на main thread — `NSBitmapImageRep(data:)`
+    /// декодирует их в фоне и перекодирует в PNG.
+    private static func rawImageData(from item: NSPasteboardItem) -> Data? {
+        let rasterTypes: [NSPasteboard.PasteboardType] = [
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("com.compuserve.gif"),
+            NSPasteboard.PasteboardType("org.webmproject.webp"),
+            NSPasteboard.PasteboardType("com.microsoft.bmp"),
+        ]
+        for type in rasterTypes {
+            if let data = item.data(forType: type), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
     }
 }

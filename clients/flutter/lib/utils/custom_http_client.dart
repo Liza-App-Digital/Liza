@@ -14,6 +14,7 @@ import 'package:liza/utils/native_http_transport.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/update_read_only_http_client.dart';
 import 'package:liza/utils/failover_routing_http_client.dart';
+import 'package:liza/utils/sync_abort_http_client.dart';
 import 'package:liza/utils/upload_progress_http_client.dart';
 
 /// Custom Client to add an additional certificate. This is for the isrg X1
@@ -56,14 +57,20 @@ class CustomHttpClient {
     return false;
   }
 
-  static http.Client createHTTPClient({int? androidSdkVersion}) {
+  static http.Client createHTTPClient({
+    int? androidSdkVersion,
+    String? clientTag,
+  }) {
     final http.Client transport;
     if (PlatformInfos.isAndroid) {
       final httpClient = customHttpClient(ISRG_X1);
       if (androidSdkVersion != null && androidSdkVersion < 25) {
         httpClient.badCertificateCallback = _logBadCert;
       }
-      transport = IOClient(httpClient);
+      // GracefulCloseClient гарантирует, что закрытие старого клиента при
+      // `_refreshHttpClients()` не вызовет `HttpClient.close(force: true)`
+      // и не оборвёт параллельные upload/download (LABA-3372 P0-5).
+      transport = GracefulCloseClient(IOClient(httpClient));
     } else if (kIsWeb) {
       transport = http.Client();
     } else {
@@ -76,16 +83,43 @@ class CustomHttpClient {
     // Будь счётчик НАД `RetryClient`, он считал бы скорость этой
     // буферизации → процент прыгал бы сразу в ~100%. Внизу же, прямо над
     // `IOClient`, счётчик тикает ровно когда байты уходят в сокет
-    // (backpressure от `IOSink.addStream`). На Web счётчик не ставим:
-    // `BrowserClient` буферизует тело перед XHR (см. UploadProgressHttpClient).
-    final counted = kIsWeb ? transport : UploadProgressHttpClient(transport);
+    // (backpressure от `IOSink.addStream`). На Web включаем режим наблюдения
+    // (`trackBodyProgress: false`): `BrowserClient` буферизует тело перед
+    // `fetch`, поэтому реальный побайтовый прогресс и нативный сторож простоя
+    // отключены (остаётся псевдопрогресс), но сохраняются `SendNetStats`,
+    // терминальный guard 403/413, пер-txid отмена и трекинг PUT /send
+    // (LABA-3374).
+    final counted = UploadProgressHttpClient(
+      transport,
+      trackBodyProgress: !kIsWeb,
+    );
+    // Адресная отмена зависшего `/sync` при смене сети/стека/пробуждении
+    // (LABA-3372 P0-4 / P1-5) — не затрагивает параллельные загрузки/выгрузки.
+    final syncAbortable = SyncAbortHttpClient(counted, clientTag: clientTag);
     // Переход на запасной адрес — между `RetryClient` и счётчиком: повтор на
     // другом хосте заново проходит счётчик (прогресс и сторож простоя
     // начинают с нуля), а `RetryClient` про него не знает.
-    final routed = FailoverRoutingHttpClient(counted);
+    final routed = FailoverRoutingHttpClient(syncAbortable);
     // Режим чтения обязательного обновления — снаружи всей цепочки: отказ
-    // собирается локально, ретраи и сеть не нужны.
-    return UpdateReadOnlyHttpClient(retry.RetryClient(routed, retries: 2));
+    // собирается локально, ретраи и сеть не нужны. `RetryClient` не повторяет
+    // `POST /upload` на 503 в обход `AlbumSendSeries` (LABA-3372/3374).
+    return UpdateReadOnlyHttpClient(
+      retry.RetryClient(
+        routed,
+        retries: 2,
+        when: (response) {
+          if (response.statusCode != 503) return false;
+          final req = response.request;
+          if (req != null &&
+              req.method == 'POST' &&
+              req.url.path.contains('/_matrix/media/') &&
+              req.url.path.contains('/upload')) {
+            return false;
+          }
+          return true;
+        },
+      ),
+    );
   }
 
   /// Транспорт без обёрток для iOS/macOS/Linux/Windows. На iOS/macOS — по
@@ -132,20 +166,32 @@ class CustomHttpClient {
       // docs/superpowers/specs/2026-08-24-vpn-media-upload-tls-trust-diagnosis-design.md
       httpClient.badCertificateCallback = _logBadCert;
     }
-    return IOClient(httpClient);
+    // GracefulCloseClient защищает параллельные upload/download от
+    // `HttpClient.close(force: true)` при `_refreshHttpClients()` (LABA-3372 P0-5).
+    return GracefulCloseClient(IOClient(httpClient));
   }
 }
 
-/// Проходит ли до сервера стек [stack] — независимо от текущего.
+/// Проходит ли до сервера (основного или доверенного зеркала) стек [stack] —
+/// независимо от текущего. Проверяет валидный Matrix `/versions` (HTTP 200 +
+/// `"versions"`), а не любой ответ `< 500` (LABA-3372 P1-3).
 Future<bool> probeHttpStack(HttpStack stack, Uri? homeserver) async {
   if (homeserver == null) return false;
   final client = CustomHttpClient.transportFor(stack);
   try {
-    final response = await client
-        .get(homeserver.resolve('/_matrix/client/versions'))
-        .timeout(const Duration(seconds: 10));
-    return response.statusCode < 500;
-  } catch (_) {
+    final targets = <Uri>[
+      homeserver.resolve('/_matrix/client/versions'),
+      for (final candidate in EndpointSource.aliasesFor(homeserver.host))
+        Uri.https(candidate.host, '/_matrix/client/versions'),
+    ];
+    for (final uri in targets) {
+      try {
+        final response = await client
+            .get(uri)
+            .timeout(const Duration(seconds: 8));
+        if (FailoverState.isValidVersionsResponse(response)) return true;
+      } catch (_) {}
+    }
     return false;
   } finally {
     client.close();

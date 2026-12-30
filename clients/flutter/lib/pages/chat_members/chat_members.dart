@@ -9,7 +9,9 @@ import 'package:liza/pages/chat_members/company_dossier_filter.dart';
 import 'package:liza/pages/chat_members/remove_from_company_dialog.dart';
 import 'package:liza/utils/access_admin_service.dart';
 import 'package:liza/utils/chat_topology.dart';
+import 'package:liza/utils/knock_requests.dart';
 import 'package:liza/utils/localized_exception_extension.dart';
+import 'package:liza/utils/member_list_state.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
@@ -680,12 +682,20 @@ class ChatMembersController extends State<ChatMembersPage> {
           : null;
       if (!current()) return;
 
+      final room = client.getRoomById(widget.roomId);
+      final canReview = room != null && canReviewKnockRequests(room);
       setState(() {
         members = ids == null
             ? participants
+                  ?.where((m) => m.membership != Membership.knock || canReview)
+                  .toList()
             : participants
                   ?.where((m) => isCompanyRosterMember(m.id, m.membership, ids))
                   .toList();
+        membershipFilter = activeMembershipFilter(
+          membershipFilter,
+          (members ?? const <User>[]).map((member) => member.membership),
+        );
       });
       setFilter();
       _loadSpaceMembers();
@@ -755,7 +765,9 @@ class ChatMembersController extends State<ChatMembersPage> {
         .where(
           (syncUpdate) =>
               syncUpdate.rooms?.join?[widget.roomId]?.timeline?.events?.any(
-                (state) => state.type == EventTypes.RoomMember,
+                (state) =>
+                    state.type == EventTypes.RoomMember ||
+                    state.type == EventTypes.RoomPowerLevels,
               ) ??
               false,
         )

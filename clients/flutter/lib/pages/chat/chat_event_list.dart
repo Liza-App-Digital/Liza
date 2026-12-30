@@ -1,5 +1,6 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 
 import 'package:matrix/matrix.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
@@ -118,7 +119,14 @@ class ChatEventList extends StatelessWidget {
       gallerySkipToAnchor,
     );
 
-    return ListView.custom(
+    return NotificationListener<UserScrollNotification>(
+      onNotification: (notification) {
+        if (notification.direction != ScrollDirection.idle) {
+          controller.onUserScrollStart();
+        }
+        return false;
+      },
+      child: ListView.custom(
       padding: EdgeInsets.only(
         top: 16,
         bottom: 8,
@@ -335,6 +343,7 @@ class ChatEventList extends StatelessWidget {
         // На телефонах область выделения живёт внутри отдельного текста.
         addAutomaticKeepAlives: PlatformInfos.isMobile,
       ),
+    ),
     );
   }
 }

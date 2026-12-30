@@ -9,6 +9,13 @@ import 'package:liza/utils/pending_deep_link.dart';
 /// логин), а этот фасад оставлен, чтобы не переписывать разом все семь мест
 /// вызова в homeserver_picker/auth_select.
 class PendingInviteCode {
+  // getInitialLink повторяется при ремаунте. Повторный запуск приложения
+  // с той же ссылкой — новый переход, не пожизненный отказ от этой ссылки.
+  static final _seenThisRun = <String>{};
+
+  static bool shouldOpen(String code, {required bool initial}) =>
+      _seenThisRun.add(code) || !initial;
+
   static String? get current {
     final pending = PendingDeepLinkStore.current;
     if (pending == null || pending.kind != DeepLinkKind.invite) return null;
@@ -43,6 +50,7 @@ class PendingInviteCode {
   static void debugResetInMemory() {
     // ignore: invalid_use_of_visible_for_testing_member
     PendingDeepLinkStore.debugResetInMemory();
+    _seenThisRun.clear();
   }
 
   static Future<bool> markDeepLinkHandled(String code) =>

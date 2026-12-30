@@ -7,6 +7,8 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/deep_link_target.dart';
+import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
@@ -20,7 +22,6 @@ import 'package:liza/pages/chat/reply_display.dart';
 import 'package:liza/utils/call_link.dart';
 import 'package:liza/utils/account_config.dart';
 import 'package:liza/utils/chat_topology.dart';
-import 'package:liza/utils/localized_exception_extension.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/secure_screen.dart';
 import 'package:liza/utils/update_policy.dart';
@@ -29,7 +30,6 @@ import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/app_toast.dart';
 import 'package:liza/widgets/chat_settings_popup_menu.dart';
 import 'package:liza/widgets/developer_mark.dart';
-import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/matrix.dart';
 import 'package:liza/widgets/mxc_image.dart';
 import 'package:liza/widgets/unread_rooms_badge.dart';
@@ -237,11 +237,20 @@ class ChatView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    if (controller.room.membership == Membership.invite) {
-      showFutureLoadingDialog(
-        context: context,
-        future: () => controller.room.join(),
-        exceptionContext: ExceptionContext.joinRoom,
+    if (controller.room.membership == Membership.invite ||
+        controller.room.membership == Membership.knock) {
+      final room = controller.room;
+      return Scaffold(
+        backgroundColor: theme.colorScheme.surfaceContainerLow,
+        body: InvitationGate(
+          client: room.client,
+          roomId: room.id,
+          onClose: () => context.go('/rooms'),
+          onOpen: (_, target) {
+            context.go(deepLinkRoutePath(target));
+            controller.refreshAfterInvite();
+          },
+        ),
       );
     }
     final bottomSheetPadding = LizaThemes.isColumnMode(context) ? 16.0 : 8.0;

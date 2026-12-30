@@ -14,6 +14,9 @@ import 'package:matrix/matrix.dart';
 import 'package:universal_html/html.dart' as html;
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:liza/utils/web_url_normalizer.dart';
+import 'package:liza/pages/homeserver_picker/login_entry_actions.dart';
+import 'package:liza/pages/opening/invitation_login.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
@@ -223,7 +226,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
     if (!kIsWeb) {
       final appLinks = AppLinks();
       _preLoginInviteLink = appLinks.uriLinkStream.listen(_handlePreLoginUri);
-      appLinks.getInitialLink().then(_handlePreLoginUri);
+      appLinks.getInitialLink().then((uri) => _handlePreLoginUri(uri, initial: true));
       // Cold start без initial-link (юзер закрыл приложение на форме логина
       // и вернулся): код уже лежит в хранилище — поднимаем его оттуда.
       // Ссылка, если она есть, перетрёт значение через _handlePreLoginUri.
@@ -279,10 +282,6 @@ class HomeserverPickerController extends State<HomeserverPicker> {
     }
     final fromUrl = parseWebInviteCode(Uri.base);
     if (fromUrl != null) {
-      Logs().i(
-        '[InviteRedeem] web: invite-код из URL '
-        '${fromUrl.substring(0, fromUrl.length.clamp(0, 4))}...',
-      );
       PendingInviteCode.set(fromUrl);
       return;
     }
@@ -301,15 +300,11 @@ class HomeserverPickerController extends State<HomeserverPicker> {
       PendingDeepLinkStore.set(DeepLinkKind.user, userFromUrl);
       return;
     }
-    final code = await PendingInviteCode.restore();
-    if (code == null) return;
-    Logs().i(
-      '[InviteRedeem] web: invite-код восстановлен из хранилища '
-      '${code.substring(0, code.length.clamp(0, 4))}...',
-    );
+    await PendingInviteCode.restore();
   }
 
-  void _handlePreLoginUri(Uri? uri) {
+  void _handlePreLoginUri(Uri? uri, {bool initial = false}) {
+    if (!mounted) return;
     if (uri == null) return;
     final botLink = parseBotLink(uri);
     if (botLink != null) {
@@ -318,12 +313,9 @@ class HomeserverPickerController extends State<HomeserverPicker> {
     }
     final code = parseInviteCode(uri);
     if (code == null) return;
-    if (PendingInviteCode.current == code) return;
-    Logs().i(
-      '[InviteRedeem] pre-login deep-link, caching invite code '
-      '${code.substring(0, code.length.clamp(0, 4))}...',
-    );
+    if (!PendingInviteCode.shouldOpen(code, initial: initial) || PendingInviteCode.current == code) return;
     PendingInviteCode.set(code);
+    if (mounted) setState(() {});
   }
 
   @override
@@ -535,7 +527,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
   /// - В любой момент пришёл `liza://register-callback` (старый
   ///   инсталлер, OS-кеш) — глобальный [_legacyRegisterLink] listener
   ///   в `initState` подхватит его и стартует `authProxyLoginAction`.
-  void registerAction() async {
+  void registerAction({String? registrationToken}) async {
     Logs().i('[Register] === Registration flow started ===');
     setState(() {
       error = null;
@@ -562,16 +554,16 @@ class HomeserverPickerController extends State<HomeserverPicker> {
       AuthLoginResponse authResponse;
       try {
         final pendingInvite = await inviteCodeAfterRestore(_pendingRestore);
-        Logs().i(
-          '[Register] Initiating via auth-proxy, redirect_url=$redirectUrl'
-          '${pendingInvite != null ? ', invite_code=${pendingInvite.substring(0, pendingInvite.length.clamp(0, 4))}...' : ''}',
-        );
+        if (pendingInvite != null && registrationToken == null) {
+          throw AuthProxyException('Missing registration consent');
+        }
         authResponse = await _authProxyService.initiateRegistration(
           redirectUrl,
           inviteCode: pendingInvite,
+          registrationToken: registrationToken,
         );
       } on AuthProxyException catch (e) {
-        if (e.statusCode == 501 || e.statusCode == 404) {
+        if (registrationToken == null && (e.statusCode == 501 || e.statusCode == 404)) {
           Logs().w(
             '[Register] Server has no /api/auth/registration '
             '(${e.statusCode}), falling back to legacy flow',
@@ -581,9 +573,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
         }
         rethrow;
       }
-      Logs().i(
-        '[Register] Got registration URL: ${authResponse.authorizationUrl}',
-      );
+
 
       if (PlatformInfos.isAndroid) {
         final sdk = await AuthDiagnostics.getAndroidSdkVersion();
@@ -726,21 +716,13 @@ class HomeserverPickerController extends State<HomeserverPicker> {
           ? '${AppConfig.appOpenUrlScheme.toLowerCase()}://auth/callback'
           : 'https://${AppConfig.authProxyBaseUrl}/done';
 
-      // Если юзер пришёл по инвайт-ссылке — передаём invite_code в auth-proxy,
-      // чтобы тот после OIDC-callback вызвал register_via_invite.
+      // Вход под существующим аккаунтом не даёт согласия на регистрацию.
       final pendingInvite = await inviteCodeAfterRestore(_pendingRestore);
-      Logs().i(
-        '[AuthProxy] Initiating login, redirect_url=$redirectUrl'
-        '${pendingInvite != null ? ', invite_code=${pendingInvite.substring(0, pendingInvite.length.clamp(0, 4))}...' : ''}',
-      );
       final authResponse = await _authProxyService.initiateLogin(
         redirectUrl,
         inviteCode: pendingInvite,
       );
-      Logs().i(
-        '[AuthProxy] Got authorization URL: '
-        '${authResponse.authorizationUrl}',
-      );
+
 
       if (PlatformInfos.isAndroid) {
         final sdkVersion = await AuthDiagnostics.getAndroidSdkVersion();
@@ -844,6 +826,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
                 fresh.loginToken,
                 sessionState: authResponse.sessionState,
               );
+              await _redeemPendingInvite(client);
               return;
             } catch (refreshErr) {
               Logs().w('[AuthProxy] Refresh failed too', refreshErr);
@@ -1055,11 +1038,6 @@ class HomeserverPickerController extends State<HomeserverPicker> {
         tr.loginToken,
         sessionState: result.sessionState,
       );
-      // Для invite-сессий: backend возвращает inviteCode в polling-ответе.
-      // Если он есть — устанавливаем как pending, redeem сделает навигацию.
-      if (tr.inviteCode != null) {
-        PendingInviteCode.set(tr.inviteCode);
-      }
       await _redeemPendingInvite(client);
       return;
     }
@@ -1171,6 +1149,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
                 fresh.loginToken,
                 sessionState: authResponse.sessionState,
               );
+              await _redeemPendingInvite(client);
               return;
             } catch (refreshErr) {
               Logs().w('[AuthProxy] desktop: refresh failed too', refreshErr);
@@ -1288,20 +1267,7 @@ class HomeserverPickerController extends State<HomeserverPicker> {
         }
         await _loginWithRetry(client, token, sessionState: sessionState);
 
-        // Инвайт через deep-link: backend прокидывает inviteRoomId напрямую.
-        // Если он есть — навигируем без лишнего redeem-запроса.
-        final inviteRoomId = callback.inviteRoomId;
-        if (inviteRoomId != null && inviteRoomId.isNotEmpty) {
-          Logs().i(
-            '[InviteRedeem] Deep-link provided inviteRoomId: $inviteRoomId',
-          );
-          PendingInviteCode.clear();
-          if (mounted) {
-            context.go('/rooms/${Uri.encodeComponent(inviteRoomId)}');
-          }
-          return;
-        }
-        // Иначе — если есть pending invite-код, делаем redeem.
+        // Старый callback с inviteRoomId не заменяет просмотр условий.
         await _redeemPendingInvite(client);
 
       case 'register':
@@ -1345,7 +1311,37 @@ class HomeserverPickerController extends State<HomeserverPicker> {
   }
 
   @override
-  Widget build(BuildContext context) => HomeserverPickerView(this);
+  Widget build(BuildContext context) {
+    final code = PendingInviteCode.current;
+    if (code == null || authOutcome != null) return HomeserverPickerView(this);
+    return InvitationLogin(
+      key: ValueKey(code),
+      code: code,
+      service: _authProxyService,
+      onSignIn: authProxyLoginAction,
+      onRegister: (token) => registerAction(registrationToken: token),
+      busy: isLoading,
+      error: error == null ? null : L10n.of(context).inviteCheckFailed,
+      onClose: () {
+        PendingInviteCode.clear();
+        normalizeWebUrlAfterDeepLink(widget.addMultiAccount ? '/rooms' : '/home');
+        setState(() => error = null);
+        if (widget.addMultiAccount) cancelAddAccountAction();
+      },
+      expandPhone: widget.initialPhone != null,
+      phone: AppConfig.phoneAuthEnabled
+          ? LoginEntryActions(
+              isLoading: isLoading,
+              onRegister: registerAction,
+              onSignIn: authProxyLoginAction,
+              onSubmitPhone: submitPhoneAction,
+              countryResolver: countryResolver,
+              initialPhone: widget.initialPhone,
+              initialPhoneError: phoneEntryError,
+            )
+          : null,
+    );
+  }
 
   Future<void> restoreBackup() async {
     final picked = await selectFiles(context);

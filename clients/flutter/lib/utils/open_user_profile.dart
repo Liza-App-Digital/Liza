@@ -2,6 +2,8 @@ import 'package:flutter/widgets.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/widgets/adaptive_dialogs/show_ok_cancel_alert_dialog.dart';
+import 'package:liza/l10n/l10n.dart';
 import 'package:liza/widgets/adaptive_dialogs/user_dialog.dart';
 import 'package:liza/widgets/liza_app.dart';
 
@@ -29,24 +31,25 @@ void openUserProfile(
   WidgetsBinding.instance.addPostFrameCallback((_) async {
     final navContext = navigatorContext();
     if (navContext == null) return;
-    var noProfileWarning = false;
-    final profile = await client
-        .getProfileFromUserId(mxid)
-        .timeout(profileTimeout)
-        .catchError((Object e) {
-      // Любой сбой (таймаут, сеть, ошибка SDK) деградирует в карточку без
-      // профиля, но причина обязана попасть в лог — иначе регресс профиля
-      // неотличим от обычного сетевого сбоя.
-      Logs().w('[UserProfile] профиль $mxid не подтянулся: $e');
-      noProfileWarning = true;
-      return Profile(userId: mxid);
-    });
+    // Здесь только ссылки на профиль с целью, подтверждённой auth-proxy.
+    // Сетевой сбой не должен превращать голый MXID в карточку.
+    Profile? profile;
+    try {
+      profile = await client.getProfileFromUserId(mxid).timeout(profileTimeout);
+    } catch (_) {
+      Logs().w('[UserProfile] не удалось получить профиль');
+    }
     if (!navContext.mounted) return;
-    await UserDialog.show(
-      context: navContext,
-      profile: profile,
-      noProfileWarning: noProfileWarning,
-    );
+    if (profile == null || profile.userId != mxid) {
+      final l = L10n.of(navContext);
+      await showOkAlertDialog(
+        context: navContext,
+        title: l.profileNotFound,
+        okLabel: l.close,
+      );
+      return;
+    }
+    await UserDialog.show(context: navContext, profile: profile);
   });
 }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/invite_link_parser.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/utils/custom_http_client.dart';
 
@@ -31,7 +32,7 @@ class AuthTokenResponse {
   final String userId;
 
   /// Возвращается backend'ом при polling invite-сессии (inviteCode),
-  /// чтобы клиент мог вызвать redeemInvite после логина.
+  /// чтобы клиент мог заново проверить условия после входа.
   final String? inviteCode;
 
   const AuthTokenResponse({
@@ -192,6 +193,7 @@ class MemberBlockInfo {
 /// Response from POST /invite/v1/links/<code>/redeem
 class InviteRedeemResult {
   final String status;
+  final bool chatRequest;
   final String? roomId;
   final String? serverName;
   final String? inviteCode;
@@ -220,6 +222,7 @@ class InviteRedeemResult {
 
   const InviteRedeemResult({
     required this.status,
+    this.chatRequest = false,
     this.roomId,
     this.serverName,
     this.inviteCode,
@@ -236,6 +239,7 @@ class InviteRedeemResult {
   factory InviteRedeemResult.fromJson(Map<String, dynamic> j) =>
       InviteRedeemResult(
         status: j['status'] as String,
+        chatRequest: j['chat_request'] == true,
         roomId: j['room_id'] as String?,
         serverName: j['server_name'] as String?,
         inviteCode: j['invite_code'] as String?,
@@ -368,7 +372,7 @@ class AuthProxyService {
   Map<String, dynamic> _decodeResponse(http.Response response) {
     Map<String, dynamic> body;
     try {
-      body = jsonDecode(response.body) as Map<String, dynamic>;
+      body = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     } on FormatException {
       if (response.statusCode != 200) {
         throw AuthProxyException(
@@ -403,7 +407,7 @@ class AuthProxyService {
       path: '/api/auth/login',
       queryParameters: queryParameters,
     );
-    Logs().i('[AuthProxy] Initiating login: $url');
+    Logs().i('[AuthProxy] Initiating login');
     final sw = Stopwatch()..start();
     final response = await _get(url);
     Logs().i(
@@ -425,6 +429,7 @@ class AuthProxyService {
   Future<AuthLoginResponse> initiateRegistration(
     String redirectUrl, {
     String? inviteCode,
+    String? registrationToken,
   }) async {
     final queryParameters = {'return_url': redirectUrl};
     if (inviteCode != null) {
@@ -434,9 +439,14 @@ class AuthProxyService {
       path: '/api/auth/registration',
       queryParameters: queryParameters,
     );
-    Logs().i('[AuthProxy] Initiating registration: $url');
+    Logs().i('[AuthProxy] Initiating registration');
     final sw = Stopwatch()..start();
-    final response = await _get(url);
+    final response = await _get(
+      url,
+      headers: registrationToken == null
+          ? null
+          : {'Authorization': 'Bearer $registrationToken'},
+    );
     Logs().i(
       '[AuthProxy] initiateRegistration: ${response.statusCode} '
       'in ${sw.elapsedMilliseconds}ms',
@@ -535,7 +545,14 @@ class AuthProxyService {
     required String roomId,
     required String accessToken,
     String? appStartPath,
+    String? expectedCode,
+    bool? requireApproval,
   }) async {
+    if ((expectedCode == null) != (requireApproval == null)) {
+      throw ArgumentError(
+        'Expected link code and approval mode must be supplied together',
+      );
+    }
     final url = _baseUri.replace(path: '/invite/v1/links');
     Logs().i('[AuthProxy] createInvite: room=$roomId server=$serverName');
     final sw = Stopwatch()..start();
@@ -548,6 +565,10 @@ class AuthProxyService {
       body: jsonEncode({
         'server_name': serverName,
         'room_id': roomId,
+        if (requireApproval != null) ...{
+          'expected_code': expectedCode,
+          'creates_join_request': requireApproval,
+        },
         if (appStartPath != null && appStartPath.isNotEmpty)
           'app_start_path': appStartPath,
       }),
@@ -646,24 +667,44 @@ class AuthProxyService {
     return result;
   }
 
-  /// POST /invite/v1/links/<code>/redeem — apply invite for current user.
+  /// Чтение ссылки никогда не создаёт членство или заявку.
+  Future<Map<String, dynamic>> previewInvite({
+    required String code,
+    String? accessToken,
+  }) async {
+    if (!isSafeInviteCode(code)) throw const FormatException();
+    final url = _baseUri.replace(
+      pathSegments: ['invite', 'v1', 'links', code, 'preview'],
+    );
+    final response = await _get(
+      url,
+      headers: {
+        if (accessToken != null) 'Authorization': 'Bearer $accessToken',
+      },
+    );
+    return _decodeResponse(response);
+  }
+
+  /// Только из обработчика подтверждения. После обрыва читаем статус через preview.
   Future<InviteRedeemResult> redeemInvite({
     required String code,
     required String accessToken,
+    required String consentToken,
   }) async {
-    final url = _baseUri.replace(path: '/invite/v1/links/$code/redeem');
-    Logs().i('[AuthProxy] redeemInvite: code=${_codePreview(code)}');
-    final sw = Stopwatch()..start();
+    if (consentToken.isEmpty) throw const FormatException();
+    if (!isSafeInviteCode(code)) throw const FormatException();
+    final url = _baseUri.replace(
+      pathSegments: ['invite', 'v1', 'links', code, 'redeem'],
+    );
     final response = await _httpClient.post(
       url,
-      headers: {'Authorization': 'Bearer $accessToken'},
-    );
-    Logs().i(
-      '[AuthProxy] redeemInvite: ${response.statusCode} '
-      'in ${sw.elapsedMilliseconds}ms',
-    );
-    final body = _decodeResponse(response);
-    return InviteRedeemResult.fromJson(body);
+      headers: {
+        'Authorization': 'Bearer $accessToken',
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode({'confirm': true, 'consent_token': consentToken}),
+    ).timeout(_getDeadline);
+    return InviteRedeemResult.fromJson(_decodeResponse(response));
   }
 
   /// POST /invite/v1/links/<code>/revoke — revoke invite link.
@@ -671,7 +712,8 @@ class AuthProxyService {
     required String code,
     required String accessToken,
   }) async {
-    final url = _baseUri.replace(path: '/invite/v1/links/$code/revoke');
+    if (!isSafeInviteCode(code)) throw const FormatException();
+    final url = _baseUri.replace(pathSegments: ['invite', 'v1', 'links', code, 'revoke']);
     Logs().i('[AuthProxy] revokeInvite: code=${_codePreview(code)}');
     final sw = Stopwatch()..start();
     final response = await _httpClient.post(

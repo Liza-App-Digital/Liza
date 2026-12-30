@@ -227,10 +227,13 @@ void main() {
       throwsA(anything),
     );
     for (var i = 0; i < 5; i++) {
+      now = now.add(const Duration(minutes: 2));
       await sync();
     }
     expect(outbox.openCount(client), 1);
+    expect(api.bodies.length, greaterThanOrEqualTo(6));
     api.status = 200;
+    now = now.add(const Duration(minutes: 2));
     await sync();
     expect(api.bodies.last['m.read.private'], r'$flaky');
     room.notificationCount = 0;

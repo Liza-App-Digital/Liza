@@ -150,7 +150,7 @@ Future<DeepLinkTarget> resolveInviteTargetFromResult({
       // карточки профиля (черновик), а своя ссылка иначе давала бы 403.
       final targetUserId = result.targetUserId;
       if (targetUserId == null || targetUserId.isEmpty) {
-        Logs().w('[DeepLink] user_invite без target_user_id (code=$code)');
+        Logs().w('[DeepLink] user_invite без target_user_id');
         return const DeepLinkNeutral();
       }
       return DeepLinkUser(targetUserId);
@@ -160,13 +160,13 @@ Future<DeepLinkTarget> resolveInviteTargetFromResult({
     case 'ok':
       final roomId = result.roomId;
       if (roomId == null || roomId.isEmpty) {
-        Logs().w('[DeepLink] status=${result.status} без room_id (code=$code)');
+        Logs().w('[DeepLink] status=${result.status} без room_id');
         return const DeepLinkNeutral();
       }
       final expectSpace = result.targetKind == 'space';
       final arrived = await awaitRoom(roomId, expectSpace: expectSpace);
       if (!arrived) {
-        Logs().w('[DeepLink] room $roomId не появился в sync (code=$code)');
+        Logs().w('[DeepLink] room $roomId не появился в sync');
         return const DeepLinkNeutral();
       }
       final isSpace = expectSpace || (lookupRoomIsSpace(roomId) ?? false);
@@ -179,12 +179,12 @@ Future<DeepLinkTarget> resolveInviteTargetFromResult({
   }
 }
 
-/// Полный резолв инвайт-кода: сетевой redeem + ожидание sync + ветка
-/// mini-app, требующая живого клиента.
+/// Переход к уже доступной цели. Чтение ссылки не выдаёт нового доступа.
 Future<DeepLinkTarget> resolveInviteTarget({
   required Client client,
   required AuthProxyService service,
   required String code,
+  InviteRedeemResult? resolved,
 }) async {
   final accessToken = client.accessToken ?? '';
   if (accessToken.isEmpty) {
@@ -192,9 +192,8 @@ Future<DeepLinkTarget> resolveInviteTarget({
     return const DeepLinkNeutral();
   }
   try {
-    final result = await service.redeemInvite(
-      code: code,
-      accessToken: accessToken,
+    final result = resolved ?? InviteRedeemResult.fromJson(
+      await service.previewInvite(code: code, accessToken: accessToken),
     );
     if (result.status == 'miniapp_invite') {
       final outcome = await handleMiniAppInviteRedeem(client, result);
@@ -210,6 +209,7 @@ Future<DeepLinkTarget> resolveInviteTarget({
         client,
         roomId,
         expectSpace: expectSpace,
+        requireJoin: result.status != 'invited',
         timeout: const Duration(seconds: 15),
       ),
       lookupRoomIsSpace: (roomId) => client.getRoomById(roomId)?.isSpace,
@@ -222,7 +222,7 @@ Future<DeepLinkTarget> resolveInviteTarget({
       _ => '/invite/$code/error',
     });
   } catch (e) {
-    Logs().e('[DeepLink] resolveInviteTarget failed: $e');
+    Logs().e('[DeepLink] resolveInviteTarget failed');
     return DeepLinkFailure('/invite/$code/error');
   }
 }

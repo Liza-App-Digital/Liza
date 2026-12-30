@@ -1,13 +1,13 @@
 """Интеграционные тесты KnockNotifyModule._on_new_event (без реального Synapse).
 
 ledger:RL-knock-push-to-inviters
-Модуль конструируется через __new__ + подстановку _api (минуем __init__, который
-регистрирует callback на реальном api). state_events — dict (type, state_key)->_Ev,
+Модуль регистрирует callback на тестовом api. state_events — dict (type, state_key)->_Ev,
 как в stories_membership/tests.
 """
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 
 from synapse_modules.knock_notify import KnockNotifyModule
 
@@ -33,6 +33,9 @@ class _FakeApi:
     def is_mine(self, user_id: str) -> bool:
         return user_id.endswith(self._suffix)
 
+    def register_third_party_rules_callbacks(self, **kwargs):
+        self.callback = kwargs["on_new_event"]
+
     async def send_http_push_notification(self, user_id, device_id, content,
                                           tweaks=None, default_payload=None):
         self.pushes.append((user_id, device_id, content))
@@ -40,9 +43,7 @@ class _FakeApi:
 
 
 def _make_module(api):
-    mod = KnockNotifyModule.__new__(KnockNotifyModule)
-    mod._api = api
-    return mod
+    return KnockNotifyModule({}, api)
 
 
 def _group_state(knocker="@knocker:local.test"):
@@ -85,6 +86,19 @@ def _knock_event(knocker="@knocker:local.test", display="Гость"):
 
 
 class KnockNotifyModuleTest(unittest.TestCase):
+    def test_v12_creators_but_not_legacy_demoted_owner(self):
+        state = _group_state()
+        state[("m.room.power_levels", "")].content = {"users": {}, "invite": 99}
+        create = _Ev("m.room.create", "", {"additional_creators": ["@mod:local.test"]},
+                     sender="@admin:local.test")
+        state[("m.room.create", "")] = create
+        for enabled in (False, True):
+            create.room_version = SimpleNamespace(msc4289_creator_power_enabled=enabled)
+            api = _FakeApi()
+            asyncio.run(_make_module(api)._on_new_event(_knock_event(), state))
+            expected = ["@admin:local.test", "@mod:local.test"] if enabled else []
+            self.assertEqual([u for u, _, _ in api.pushes], expected)
+
     def test_ac1_pushes_to_admin_and_moderator(self):
         """AC:RL-knock-push-to-inviters/1 — пуш обоим локальным PL>=50."""
         api = _FakeApi()

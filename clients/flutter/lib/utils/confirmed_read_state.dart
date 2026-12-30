@@ -21,7 +21,13 @@ class ConfirmedReadState {
   }
 
   final revision = ValueNotifier<int>(0);
+  int _syncRevision = 0;
   bool _projectionNotificationPending = false;
+
+  /// Монотонный счётчик реальных `onSync`-изменений (в отличие от [revision],
+  /// который также уведомляет UI при ACK-якоре и проекции). Нужен экрану чата,
+  /// чтобы не переотправлять `setReadMarker` в ответ на собственный ACK.
+  int get syncRevision => _syncRevision;
 
   /// Сигнал пересчёта UI без изменения строгого ACK/счётчиков/receipt-state.
   /// Один event-loop пакет гидратации даёт одно уведомление строкам и nav.
@@ -121,8 +127,89 @@ class ConfirmedReadState {
       for (final id in sync.rooms?.leave?.keys ?? <String>[]) {
         changed = _rooms.remove(id) != null || changed;
       }
-      if (changed) revision.value++;
+      if (changed) {
+        _syncRevision++;
+        revision.value++;
+      }
     });
+  }
+
+  /// Зафиксировать подтверждённый HTTP 200 курсор чтения для комнаты.
+  ///
+  /// Принципиально отделён от [confirmed] (полное покрытие комнаты): при новом
+  /// сообщении [confirmed] сбрасывается, а [acknowledgedCursorId] остаётся
+  /// валидным якорем для точного счёта непрочитанных и защиты от `own_empty`,
+  /// пока `/sync` не принесёт эхо `m.receipt` / `m.fully_read` от сервера.
+  /// Никогда не мутирует `room.receiptState` и `room.fullyRead`.
+  void recordAcknowledgedCursor(
+    Room room,
+    String eventId, {
+    bool notify = false,
+  }) {
+    if (eventId.isEmpty ||
+        !eventId.startsWith(r'$') ||
+        room.membership != Membership.join) {
+      return;
+    }
+    _checkAccount(room.client);
+    final state = _rooms.putIfAbsent(room.id, _RoomReadState.new);
+    final sdkReceipt = room.receiptState.global.latestOwnReceipt?.eventId;
+    final sdkFully = room.fullyRead;
+    if (state.acknowledgedCursorId == eventId &&
+        identical(state.acknowledgedRoom, room) &&
+        state.sdkReceiptAtAck == sdkReceipt &&
+        state.sdkFullyReadAtAck == sdkFully) {
+      return;
+    }
+    state.acknowledgedRoom = room;
+    state.acknowledgedCursorId = eventId;
+    state.acknowledgedAtMs = DateTime.now().millisecondsSinceEpoch;
+    state.sdkReceiptAtAck = sdkReceipt;
+    state.sdkFullyReadAtAck = sdkFully;
+    if (notify) revision.value++;
+  }
+
+  /// Подтверждённый сервером (HTTP 200) курсор чтения для этой комнаты и
+  /// текущего аккаунта, если клиент ещё состоит в комнате.
+  String? acknowledgedCursorFor(Room room) {
+    if (_userId != room.client.userID || room.membership != Membership.join) {
+      return null;
+    }
+    final state = _rooms[room.id];
+    if (state == null ||
+        state.acknowledgedCursorId == null ||
+        !identical(state.acknowledgedRoom, room)) {
+      return null;
+    }
+    return state.acknowledgedCursorId;
+  }
+
+  /// Доказывает, что локально подтверждённый HTTP 200 курсор новее текущего
+  /// снимка SDK (`latestOwnReceipt` / `fullyRead`): `/sync` ещё не доставил
+  /// более свежую квитанцию после нашего HTTP 200 ACK.
+  bool isAcknowledgedNewerThanSdk(Room room) {
+    final acked = acknowledgedCursorFor(room);
+    if (acked == null) return false;
+    final state = _rooms[room.id];
+    if (state == null) return false;
+    final sdkReceipt = room.receiptState.global.latestOwnReceipt?.eventId;
+    final sdkFully = room.fullyRead;
+    // Если latestOwnReceipt уже догнал ACK — расхождения нет.
+    if (sdkReceipt == acked) return false;
+    if ((sdkReceipt == null || sdkReceipt.isEmpty) && sdkFully.isEmpty) {
+      return true;
+    }
+    // Если m.receipt сдвинулся на новую квитанцию (отличную от снимка на момент
+    // ACK и отличную от самого ACK) — пришло более свежее прочтение с другого
+    // устройства, приоритет у SDK.
+    final sdkReceiptMoved =
+        sdkReceipt != null &&
+        sdkReceipt.isNotEmpty &&
+        sdkReceipt != state.sdkReceiptAtAck;
+    if (sdkReceiptMoved) return false;
+    // Иначе m.receipt всё ещё на прежнем m0 (или пуст): если m.fully_read уже
+    // догнал ACK или тоже не сдвинулся, ACK доказательно новее устаревшего m0.
+    return sdkFully == acked || sdkFully == state.sdkFullyReadAtAck;
   }
 
   /// Меню списка знает превью, но не видит весь таймлайн. Оно не должно
@@ -249,6 +336,11 @@ class ConfirmedReadState {
     room.highlightCount = 0;
     state.unknown = false;
     state.confirmed = snapshot;
+    state.acknowledgedRoom = room;
+    state.acknowledgedCursorId = snapshot.targetEventId;
+    state.acknowledgedAtMs = DateTime.now().millisecondsSinceEpoch;
+    state.sdkReceiptAtAck = room.receiptState.global.latestOwnReceipt?.eventId;
+    state.sdkFullyReadAtAck = room.fullyRead;
     revision.value++;
     return true;
   }
@@ -289,4 +381,9 @@ class _RoomReadState {
   bool gap = false;
   int? provenGeneration;
   ReadCoverageSnapshot? confirmed;
+  Room? acknowledgedRoom;
+  String? acknowledgedCursorId;
+  int? acknowledgedAtMs;
+  String? sdkReceiptAtAck;
+  String? sdkFullyReadAtAck;
 }

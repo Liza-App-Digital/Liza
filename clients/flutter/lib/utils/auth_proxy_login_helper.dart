@@ -87,8 +87,8 @@ Future<void> completeAuthProxyLogin({
 
 /// После успешного login проверяет, есть ли ожидающая ссылка в
 /// [PendingDeepLinkStore], и если да — маршрутизирует по её типу. Возвращает
-/// true если навигация произошла (вызывающий не должен делать свою). Всегда
-/// сбрасывает [PendingDeepLinkStore] до возврата.
+/// true если навигация произошла (вызывающий не должен делать свою). Приглашение
+/// остаётся в хранилище до решения пользователя.
 ///
 /// Используется из всех путей завершения OIDC-логина: homeserver_picker
 /// (WebView/polling/deep-link) и auth_select (выбор сервера).
@@ -109,13 +109,13 @@ Future<bool> redeemPendingInviteAfterLogin() async {
     Logs().i('[InviteRedeem] no pending deep link, skipping');
     return false;
   }
-  PendingDeepLinkStore.clear();
+  // Для приглашения сохраняем только цель до закрытия или открытия чата.
+  if (pending.kind != DeepLinkKind.invite) PendingDeepLinkStore.clear();
 
   final router = LizaApp.router;
   switch (pending.kind) {
     case DeepLinkKind.invite:
-      // Резолв идёт на экране ожидания: он показывает прогресс, пока
-      // отрабатывает авто-инвайт и комната доезжает в sync.
+      // После входа заново получаем условия для выбранного аккаунта.
       router.go('/opening/${pending.code}');
     case DeepLinkKind.story:
       router.go('/s/${pending.code}');

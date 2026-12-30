@@ -23,6 +23,7 @@ class PendingDeepLink {
 /// полная перезагрузка страницы, статика в памяти обнуляется.
 class PendingDeepLinkStore {
   static PendingDeepLink? _pending;
+  static int _revision = 0;
   static Set<String>? _consumed;
 
   static const _currentKey = 'pending_deep_link.current';
@@ -39,18 +40,22 @@ class PendingDeepLinkStore {
   static PendingDeepLink? get current => _pending;
 
   static void set(DeepLinkKind kind, String code) {
+    _revision++;
     _pending = PendingDeepLink(kind, code);
     unawaited(_persist(_pending));
   }
 
   static void clear() {
+    _revision++;
     _pending = null;
     unawaited(_persist(null));
   }
 
   static Future<PendingDeepLink?> restore() async {
     if (_pending != null) return _pending;
+    final revision = _revision;
     final prefs = await SharedPreferences.getInstance();
+    if (revision != _revision) return _pending;
     final stored = prefs.getString(_currentKey);
     if (stored == null || stored.isEmpty) {
       return _restoreLegacyInvite(prefs);
@@ -91,8 +96,10 @@ class PendingDeepLinkStore {
 
   static Future<void> _persist(PendingDeepLink? pending) async {
     final prefs = await SharedPreferences.getInstance();
+    if (!identical(_pending, pending)) return;
     if (pending == null) {
       await prefs.remove(_currentKey);
+      await prefs.remove(_legacyInviteKey);
     } else {
       await prefs.setString(_currentKey, '${pending.kind.name}:${pending.code}');
     }

@@ -47,10 +47,12 @@ class SyncStallWatch {
     required Future<String> Function() probeReach,
     required Future<NetSnapshot?> Function() takeSnapshot,
     required Future<Set<String>?> Function() netSignature,
+    bool Function()? isSleepingOrLocked,
     this.tick = const Duration(seconds: 10),
   }) : _statuses = statuses,
        _isActive = isActive,
        _isOnScreen = isOnScreen,
+       _isSleepingOrLocked = isSleepingOrLocked,
        _onSwitchStack = onSwitchStack,
        _probeStack = probeStack,
        _probeReach = probeReach,
@@ -76,6 +78,7 @@ class SyncStallWatch {
   final Stream<SyncStatusUpdate> _statuses;
   final bool Function() _isActive;
   final bool Function() _isOnScreen;
+  final bool Function()? _isSleepingOrLocked;
   final void Function() _onSwitchStack;
   final Future<bool> Function(HttpStack stack) _probeStack;
   final Future<String> Function() _probeReach;
@@ -85,6 +88,11 @@ class SyncStallWatch {
 
   StreamSubscription<SyncStatusUpdate>? _sub;
   Timer? _timer;
+  bool _disposed = false;
+  int _probeGeneration = 0;
+
+  bool get _effectivelyOnScreen =>
+      !_disposed && _isOnScreen() && !(_isSleepingOrLocked?.call() ?? false);
 
   bool _firstSyncDone = false;
 
@@ -115,14 +123,26 @@ class SyncStallWatch {
   }
 
   void dispose() {
+    _disposed = true;
+    _probeGeneration++;
+    _attempt = null;
     _sub?.cancel();
     _timer?.cancel();
   }
 
-  /// Вызывать на каждую смену состояния приложения.
+  /// Инвалидировать пробы в полёте при смене сети (LABA-3372 P1-7).
+  void onNetworkChanged() {
+    _probeGeneration++;
+  }
+
+  /// Вызывать на каждую смену состояния приложения или сна/блокировки Mac.
   void onLifecycle() {
     final now = Journey.clock();
-    if (!_isOnScreen()) {
+    if (!_effectivelyOnScreen) {
+      // Уход с экрана / блокировка Mac инвалидируют все пробы в полёте,
+      // чтобы устаревший результат после быстрого возврата не переключил стек
+      // (LABA-3372 P1-7).
+      _probeGeneration++;
       _count(now);
       _countedAt = null;
       _leftAt ??= now;
@@ -175,7 +195,7 @@ class SyncStallWatch {
 
   @visibleForTesting
   void check() {
-    if (!_isOnScreen() || !_isActive()) return;
+    if (!_effectivelyOnScreen || !_isActive()) return;
     if (_countedAt == null) onLifecycle();
     _count(Journey.clock());
     if (!_isStall) return;
@@ -215,10 +235,17 @@ class SyncStallWatch {
   /// Ответ пробы попадает и в открытую запись: если процесс убьют посреди
   /// простоя, на сервер уйдёт `abandoned_unknown` уже с причиной.
   Future<void> _reach(JourneyAttempt attempt, Map<String, Object> base) async {
+    final gen = _probeGeneration;
     final String reach;
     try {
       reach = await _probeReach();
     } catch (_) {
+      return;
+    }
+    if (_disposed ||
+        gen != _probeGeneration ||
+        !_effectivelyOnScreen ||
+        !identical(attempt, _attempt)) {
       return;
     }
     Logs().w('[sync-stall] проба: $reach');
@@ -230,6 +257,7 @@ class SyncStallWatch {
     JourneyAttempt attempt,
     Map<String, Object> base,
   ) async {
+    final gen = _probeGeneration;
     _snapshotting = true;
     NetSnapshot? shot;
     try {
@@ -238,8 +266,15 @@ class SyncStallWatch {
     } finally {
       _snapshotting = false;
     }
-    // Простой мог кончиться, пока шёл снимок: в счёт следующего он не идёт.
-    if (shot == null || !identical(attempt, _attempt)) return;
+    // Простой мог кончиться, приложение уснуть, вернуться из фона или
+    // наблюдатель уничтожиться — сверяем поколение пробы (LABA-3372 P1-7).
+    if (shot == null ||
+        _disposed ||
+        gen != _probeGeneration ||
+        !_effectivelyOnScreen ||
+        !identical(attempt, _attempt)) {
+      return;
+    }
     final n = ++_snapshots;
     // Подробности — от первого снимка, дальше важна только смена вывода.
     if (n == 1) base.addAll(shot.toFields());
@@ -288,6 +323,7 @@ class SyncStallWatch {
   Future<void> _trySwitch(JourneyAttempt attempt) async {
     final other = HttpStackState.other;
     if (other == null) return;
+    final gen = _probeGeneration;
     _probingStack = true;
     var ok = false;
     try {
@@ -296,8 +332,14 @@ class SyncStallWatch {
     } finally {
       _probingStack = false;
     }
-    // Пока проба шла, sync мог пройти.
-    if (!identical(attempt, _attempt)) return;
+    // Пока проба шла, sync мог пройти, приложение уйти в фон и вернуться
+    // или виджет закрыться — сверяем поколение пробы (LABA-3372 P1-7).
+    if (_disposed ||
+        gen != _probeGeneration ||
+        !_effectivelyOnScreen ||
+        !identical(attempt, _attempt)) {
+      return;
+    }
     if (!ok) {
       Logs().i('[sync-stall] стек ${other.name} тоже не проходит');
       _nextSwitchMs = _stalledMs + stallAfter.inMilliseconds;
@@ -311,6 +353,7 @@ class SyncStallWatch {
   }
 
   void _close(String outcome) {
+    _probeGeneration++;
     final attempt = _attempt;
     if (attempt != null) {
       Logs().i('[sync-stall] $outcome через ${_stalledMs ~/ 1000} с');

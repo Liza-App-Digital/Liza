@@ -866,6 +866,30 @@ class FederationServer(FederationBase):
         self, origin: str, content: JsonDict, room_id: str
     ) -> dict:
         logger.debug("on_send_leave_request: content: %s", content)
+        payload = content.get("content")
+        if isinstance(payload, dict) and EventContentFields.WITHDRAW_KNOCK in payload:
+            actor = content.get("state_key")
+            if (not isinstance(actor, str) or actor != content.get("sender")
+                    or get_domain_from_id(actor) != origin):
+                raise SynapseError(403, "Invalid applicant", Codes.FORBIDDEN)
+            async with self._worker_lock_handler.acquire_lock("liza_knock_decision", room_id):
+                current = await self._state_storage_controller.get_current_state_event(
+                    room_id, EventTypes.Member, actor
+                )
+                if (not current or current.membership != Membership.KNOCK
+                        or current.event_id != payload[EventContentFields.WITHDRAW_KNOCK]):
+                    raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
+                event, _ = await self._on_send_membership_event(
+                    origin, content, Membership.LEAVE, room_id
+                )
+                # Persisting a soft-failed or superseded event isn't a withdrawal.
+                after = await self._state_storage_controller.get_current_state_event(
+                    room_id, EventTypes.Member, actor
+                )
+                if (not after or after.membership != Membership.LEAVE
+                        or after.event_id != event.event_id):
+                    raise SynapseError(409, "Join request changed", Codes.BAD_STATE)
+                return {}
         await self._on_send_membership_event(origin, content, Membership.LEAVE, room_id)
         return {}
 
