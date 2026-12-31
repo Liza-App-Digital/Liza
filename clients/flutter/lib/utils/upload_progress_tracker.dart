@@ -6,8 +6,16 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/media_qoe_session.dart';
 import 'package:liza/utils/pending_media_ledger.dart';
+import 'package:liza/utils/staged_media_sender.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 import 'package:liza/utils/pending_send_echo.dart';
+
+/// Единый предикат отмены отправки (память трекера + tombstone на диске).
+/// Проверяется перед и после каждой асинхронной границы жизненного цикла
+/// отправки (LABA-3440 P0-4).
+bool isSendCanceled(String txid) =>
+    UploadProgressTracker.instance.isCancelled(txid) ||
+    PendingMediaLedger.instance.isCanceled(txid);
 
 /// Отменить отправку ещё не ушедшего сообщения — ЕДИНАЯ точка для крестика на
 /// пузыре и всех «Удалить» у pending/упавших (LABA-2622).
@@ -25,23 +33,46 @@ import 'package:liza/utils/pending_send_echo.dart';
 Future<void> cancelPendingSend(Event event) async {
   final txid = event.eventId;
   final rawTxid = event.transactionId;
-  // Сначала СИНХРОННО фиксируем отмену в памяти и останавливаем активную
-  // серию / HTTP-заливку в тот же кадр (AC:RL-pending-send-cancel/2),
+  // Сначала СИНХРОННО до первого `await` фиксируем отмену в памяти,
+  // атомарно отсоединяем PendingUploadDraft (P0-3 / AC-42) и останавливаем
+  // активную серию / XHR / IO-заливку в тот же кадр (AC:RL-pending-send-cancel/2),
   // затем долговечно записываем tombstone отмены на диск (LABA-3373 P0-4)
   // ДО event.cancelSend() и очистки байтов.
   PendingMediaLedger.instance.markCanceled(txid);
+  PendingUploadDraftStore.instance.detachForCancel(txid);
+  CanceledPutReconciler.instance.registerCancelScope(event.room, txid);
   if (rawTxid != null && rawTxid != txid) {
     PendingMediaLedger.instance.markCanceled(rawTxid);
+    PendingUploadDraftStore.instance.detachForCancel(rawTxid);
+    CanceledPutReconciler.instance.registerCancelScope(event.room, rawTxid);
   }
   // Флаг читает только серия диалога отправки — и снимает его сама
   // (`unregister`). У txid вне серии (текст, давно упавшее событие) снять его
-  // некому: `_cancelledTxids` рос бы до конца процесса.
+  // некому: `_cancelledTxids` рос бы до конца процесса. Однако активные
+  // cancel-хендлеры (например, XHR/IO-заливка голосового или ручной повтор)
+  // обязаны сработать синхронно для ЛЮБОГО txid (LABA-3440 P0-3/P0-4).
   if (UploadProgressTracker.instance.byId(txid) != null) {
-    UploadProgressTracker.instance.requestCancel(txid);
+    UploadProgressTracker.instance.requestCancel(txid, room: event.room);
+  } else {
+    UploadProgressTracker.instance.triggerCancelHandlers(txid);
+  }
+  if (rawTxid != null && rawTxid != txid) {
+    if (UploadProgressTracker.instance.byId(rawTxid) != null) {
+      UploadProgressTracker.instance.requestCancel(rawTxid, room: event.room);
+    } else {
+      UploadProgressTracker.instance.triggerCancelHandlers(rawTxid);
+    }
   }
   await PendingMediaLedger.instance.markCanceledAsync(txid);
   if (rawTxid != null && rawTxid != txid) {
     await PendingMediaLedger.instance.markCanceledAsync(rawTxid);
+  }
+  // Двусторонняя сверка PUT: если реальное событие уже успело прийти по /sync
+  // или PUT уже уходил с неизвестным результатом — запускаем компенсацию/ожидание
+  // (LABA-3440 P0-1 / AC-45).
+  unawaited(CanceledPutReconciler.instance.onCanceled(event.room, txid));
+  if (rawTxid != null && rawTxid != txid) {
+    unawaited(CanceledPutReconciler.instance.onCanceled(event.room, rawTxid));
   }
   if (!event.status.isSent) {
     try {
@@ -51,25 +82,32 @@ Future<void> cancelPendingSend(Event event) async {
       Logs().v('[cancel-send] $txid: ${e.runtimeType}');
     }
   }
-  await dropPendingSendBytes(event.room, txid);
+  await dropPendingSendBytes(
+    event.room,
+    txid,
+    preserveCancelBarrier: true,
+  );
 }
 
 /// Отмена опоздала: файл залит, событие [eventId] уже ушло (крестик нажат,
-/// пока шёл `PUT /send`; на Web отдачу рвать нечем вовсе). Отзываем
-/// отправленное redact-ом — иначе SDK вернёт его в ленту и собеседник его
-/// получит. true — отмена была и redact запущен. Звать, пока флаг жив
-/// (`unregister` его снимает).
+/// пока шёл `PUT /send`). Отзываем отправленное через единую идемпотентную
+/// компенсацию с ретраями и диагностикой ([CanceledPutReconciler]).
 bool revokeIfCancelledAfterSend(Room room, String txid, String eventId) {
-  if (!UploadProgressTracker.instance.isCancelled(txid)) return false;
-  unawaited(
-    room
-        .redactEvent(eventId)
-        .then<void>(
-          (_) {},
-          onError: (Object e) =>
-              Logs().w('[cancel-send] redact отменённого $eventId: $e'),
-        ),
-  );
+  final reconciler = CanceledPutReconciler.instance;
+  // Fail-closed (P0): компенсация разрешена ТОЛЬКО если подтверждена именно
+  // отмена конкретной тройки `(room.client.clientName, room.id, txid)`.
+  // Глобальный `isSendCanceled(txid)` от чужой комнаты/аккаунта или без
+  // подтверждённого владельца не запускает `redactEvent`.
+  if (!reconciler.isCanceledForRoom(room, txid)) {
+    if (isSendCanceled(txid)) {
+      Logs().w(
+        '[cancel-reconcile] revokeIfCancelledAfterSend пропущен для '
+        '$txid/$eventId: отмена для комнаты ${room.id} не подтверждена',
+      );
+    }
+    return false;
+  }
+  unawaited(reconciler.compensateCanceledEvent(room, txid, eventId));
   return true;
 }
 
@@ -106,7 +144,16 @@ class SendCancelledAfterUploadException implements Exception {
 /// Этап `waitingNetwork` — серия отправки альбома стоит на паузе до возврата
 /// связи (`AlbumSendSeries`): файл либо ещё не начат, либо упал на обрыве и
 /// будет дослан самой серией. Это НЕ ошибка — повтор руками не нужен.
-enum UploadPhase { preparing, compressing, uploading, waitingNetwork }
+/// Этап `waitingServer` — тело файла полностью отдано браузером/сокетом,
+/// клиент ждёт подтверждение `mxc://` от сервера (MMR/S3). Проценты на этом
+/// этапе не рисуются, чтобы не застревать на ложных `95%`/`99%` (LABA-3440).
+enum UploadPhase {
+  preparing,
+  compressing,
+  uploading,
+  waitingServer,
+  waitingNetwork,
+}
 
 class UploadProgressTracker {
   UploadProgressTracker._();
@@ -124,6 +171,13 @@ class UploadProgressTracker {
   final Set<String> _realProgressTxids = {};
   final Set<String> _cancelledTxids = {};
   final Map<String, String> _errorReasons = {};
+  // Монотонный идентификатор активной попытки по txid (LABA-3440 P0-1):
+  // поздние progress/phase/abort колбэки попытки A после старта B отбрасываются.
+  final Map<String, int> _attemptIds = {};
+  // Активные колбэки немедленной отмены (xhr.abort / watch.abortForCancel),
+  // привязанные к (txid, attemptId).
+  final Map<String, List<({int? attemptId, VoidCallback callback})>>
+  _cancelHandlers = {};
   // Класс последней ошибки отправки по txid (terminal/transient). Читает
   // `FailedSendRetryService`: авто-ретрай при возврате связи досылает ТОЛЬКО
   // transient, а terminal (403/413/диск) НЕ трогает (иначе retry-шторм,
@@ -173,13 +227,71 @@ class UploadProgressTracker {
     return _notifiers.putIfAbsent(txid, () => ValueNotifier<double>(0));
   }
 
+  /// Начать новую попытку отправки [txid] и вернуть её неизменяемый
+  /// монотонный [attemptId]. Все поздние колбэки предыдущих попыток с меньшим
+  /// `attemptId` игнорируются во всех слоях (LABA-3440 P0-1).
+  int beginAttempt(String txid) {
+    final next = (_attemptIds[txid] ?? 0) + 1;
+    _attemptIds[txid] = next;
+    return next;
+  }
+
+  /// Текущий `attemptId` по [txid] (0 — попытка ещё не начиналась).
+  int currentAttempt(String txid) => _attemptIds[txid] ?? 0;
+
+  /// Актуальна ли попытка [attemptId] для [txid]. Если `attemptId == null`
+  /// (legacy-вызов без явного id), возвращает `true`.
+  bool isAttemptCurrent(String txid, int? attemptId) {
+    if (attemptId == null) return true;
+    return _attemptIds[txid] == attemptId;
+  }
+
+  /// Зарегистрировать обработчик немедленной отмены (например, `xhr.abort()`).
+  /// Если [txid] уже отменён — [onCancel] вызывается синхронно немедленно и
+  /// возвращается `false` (LABA-3440 P0-4 / AC-27).
+  bool registerCancelHandler(
+    String txid,
+    VoidCallback onCancel, {
+    int? attemptId,
+  }) {
+    if (isSendCanceled(txid) || !isAttemptCurrent(txid, attemptId)) {
+      try {
+        onCancel();
+      } catch (_) {}
+      return false;
+    }
+    final list = _cancelHandlers.putIfAbsent(txid, () => []);
+    list.add((attemptId: attemptId, callback: onCancel));
+    return true;
+  }
+
+  /// Снять ранее зарегистрированный обработчик отмены.
+  void unregisterCancelHandler(String txid, VoidCallback onCancel) {
+    final list = _cancelHandlers[txid];
+    if (list == null) return;
+    list.removeWhere((e) => identical(e.callback, onCancel));
+    if (list.isEmpty) _cancelHandlers.remove(txid);
+  }
+
+  /// Синхронно дернуть и очистить все активные cancel-хендлеры по [txid].
+  void triggerCancelHandlers(String txid) {
+    final handlers = _cancelHandlers.remove(txid);
+    if (handlers == null || handlers.isEmpty) return;
+    for (final entry in handlers) {
+      try {
+        entry.callback();
+      } catch (_) {}
+    }
+  }
+
   /// Этап по id события (`txid` до подтверждения сервером). null — отправка
   /// по этому id не идёт.
   ValueNotifier<UploadPhase>? phaseFor(String id) => _phases[id];
 
   /// Перевести отправку на новый этап и обнулить прогресс: шкала внутри
   /// этапа своя (см. [UploadPhase]).
-  void reportPhase(String txid, UploadPhase phase) {
+  void reportPhase(String txid, UploadPhase phase, {int? attemptId}) {
+    if (!isAttemptCurrent(txid, attemptId)) return;
     final notifier = _phases[txid];
     if (notifier == null || notifier.value == phase) return;
     qoe.phase(txid, phase.name);
@@ -213,6 +325,7 @@ class UploadProgressTracker {
     _phases.remove(txid)?.dispose();
     _realProgressTxids.remove(txid);
     _cancelledTxids.remove(txid);
+    _cancelHandlers.remove(txid);
     if (_activeTxid == txid) _activeTxid = null;
     // ВНИМАНИЕ: _errorReasons НЕ чистим здесь. `_UploadRetryOverlay`/значок
     // ошибки бабла читают причину ПОСЛЕ того, как событие ушло в
@@ -273,9 +386,14 @@ class UploadProgressTracker {
   /// `room.sendFileEvent` — иначе SDK повторял бы заливку до
   /// `sendTimelineEventTimeout`). Удаление самого pending-события из ленты —
   /// отдельно — [cancelPendingSend] делает оба шага разом.
-  void requestCancel(String txid) {
+  void requestCancel(String txid, {Room? room}) {
     _cancelledTxids.add(txid);
+    if (room != null) {
+      CanceledPutReconciler.instance.registerCancelScope(room, txid);
+    }
+    PendingUploadDraftStore.instance.detachForCancel(txid);
     qoe.canceled(txid);
+    triggerCancelHandlers(txid);
   }
 
   /// Файл серии ушёл на сервер — итог попытки для маяка.
@@ -303,8 +421,10 @@ class UploadProgressTracker {
   /// Реальный прогресс отдачи тела запроса (`sent`/`total` байт) для
   /// конкретного `txid` (используется из zone `UploadStallGuard.currentTxid` —
   /// исключает гонку глобального `_activeTxid` при параллельных отправках).
-  void reportProgressFor(String txid, int sent, int total) {
+  void reportProgressFor(String txid, int sent, int total, {int? attemptId}) {
     if (total <= 0) return;
+    if (!isAttemptCurrent(txid, attemptId)) return;
+    if (isSendCanceled(txid)) return;
     final notifier = _notifiers[txid];
     if (notifier == null) return;
     _realProgressTxids.add(txid);

@@ -9,6 +9,7 @@ from synapse.api.errors import SynapseError
 from synapse.handlers.federation_event import FederationEventHandler
 from synapse_modules.user_search_guard import (
     UserSearchGuardModule,
+    _DirectTargetResource,
     _InviteContextResource,
     _InviteTargetResource,
     _RegistrationContextResource,
@@ -42,6 +43,7 @@ from synapse_modules.user_search_guard.tests.test_scope_enforcement import (
 pytest_plugins = ("synapse_modules.user_search_guard.tests.test_scope_enforcement",)
 
 GUEST = "@petr:personal"
+PERSONAL_USER = "@maxim:user.liza.ru"
 
 
 def _request(api, actor=ME, **params):
@@ -77,6 +79,100 @@ def personal(guard):
     module, _, states, _ = guard
     module._is_company = False
     states[PERSONAL][("m.room.name", "")] = event({"name": "Компания"})
+
+
+@pytest.fixture
+def direct(guard):
+    module, _, _, _ = guard
+    module._federation_whitelist = lambda: ["elsewhere", "user.liza.ru"]
+    module._fed_client.invite_query = AsyncMock(return_value={"account": {
+        "user_id": PERSONAL_USER, "account_type": "personal",
+        "homeserver": "user.liza.ru", "display_name": "Максим",
+    }})
+    return guard
+
+
+@pytest.mark.parametrize("query", [PERSONAL_USER, PERSONAL_USER[1:]])
+def test_direct_target_is_exact_and_separate_from_directory(direct, query):
+    module, api, _, _ = direct
+    assert "/_synapse/client/user_search/v1/direct_target" in api.web_resources
+    result = _get(direct, _DirectTargetResource, user_id=query)
+    assert result["requester"] == ME and result["profile"]["user_id"] == PERSONAL_USER
+    assert result["profile"]["account_type"] == "personal"
+    module._fed_client.invite_query.assert_awaited_once_with(
+        "user.liza.ru", "account", user_id=PERSONAL_USER, searcher=ME,
+    )
+    assert run(module.check_username_for_spam(result["profile"], ME))
+    module._fed_client.search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("query", ["maxim", "@maxim", "Максим", "@max im:user.liza.ru",
+                                    "@maxim:user.liza.r", "@maxim:elsewhere", "@support:user.liza.ru",
+                                    "@@maxim:user.liza.ru", PERSONAL_USER + ":8448"])
+def test_direct_target_does_not_probe_other_directories_or_partial_addresses(direct, query):
+    assert _get(direct, _DirectTargetResource, user_id=query)["profile"] is None
+    direct[0]._fed_client.invite_query.assert_not_awaited()
+
+
+def test_reverse_search_and_direct_creation_are_forbidden(direct):
+    module, api, _, _ = direct
+    personal(direct)
+    api._hs.hostname = "user.liza.ru"
+    module.scope.local = "user.liza.ru"
+    module.invites.local = "user.liza.ru"
+    module._federation_whitelist = lambda: [HOST]
+    module._fed_client.company_scope = AsyncMock(return_value=ROOT)
+    for query in [ME, ME[1:]]:
+        assert _get(direct, _DirectTargetResource, actor=PERSONAL_USER, user_id=query)["profile"] is None
+    assert run(module.check_username_for_spam({"user_id": ME}, PERSONAL_USER))
+    request = SimpleNamespace(user=SimpleNamespace(to_string=lambda: PERSONAL_USER))
+    for flag in [True, False]:
+        with pytest.raises(SynapseError) as err:
+            run(module.invites.check_initial_invites(request, {
+                "is_direct": flag, "invite": [ME], "creation_content": {"io.liza.direct_to": ME},
+            }, False))
+        assert err.value.code == 403
+    module._fed_client.invite_query.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", [{"user_id": ME}, {"account_type": "company"},
+                                     {"homeserver": HOST}, None])
+def test_direct_lookup_and_first_message_recheck_remote_answer(direct, change):
+    module = direct[0]
+    assert _get(direct, _DirectTargetResource, user_id=PERSONAL_USER)["profile"]
+    answer = module._fed_client.invite_query.return_value
+    answer["account"] = {**answer["account"], **change} if change else None
+    assert _get(direct, _DirectTargetResource, user_id=PERSONAL_USER)["profile"] is None
+    with pytest.raises(SynapseError) as err:
+        _create(direct, is_direct=True, invite=[PERSONAL_USER])
+    assert err.value.code == 403
+
+
+def test_direct_pair_cannot_be_extended_or_invited_back(direct):
+    module, api, states, _ = direct
+    cfg = _create(direct, is_direct=True, invite=[PERSONAL_USER])
+    assert "initial_state" not in cfg
+    assert cfg["creation_content"]["io.liza.direct_to"] == PERSONAL_USER
+    state = states[PERSONAL]
+    state["m.room.create", ""] = event(cfg["creation_content"])
+    assert invite(direct, PERSONAL_USER, PERSONAL)
+    assert _entry(direct, PERSONAL, PERSONAL_USER, "join")
+    assert not invite(direct, LOCAL_GUEST, PERSONAL)
+    assert not _entry(direct, PERSONAL, LOCAL_GUEST, "join")
+    api._store.ignored_users.return_value = {PERSONAL_USER}
+    assert not invite(direct, PERSONAL_USER, PERSONAL)
+    assert _get(direct, _DirectTargetResource, user_id=PERSONAL_USER)["profile"] is None
+    state["m.room.member", PERSONAL_USER] = event({"membership": "join"})
+    state["m.room.member", ME] = event({"membership": "leave"})
+    state["m.room.power_levels", ""] = event({"invite": 0})
+    # Исходящие приглашения фильтрует домашний сервер отправителя.
+    api._hs.hostname = "user.liza.ru"
+    assert not invite(direct, ME, PERSONAL, sender=PERSONAL_USER)
+    api._hs.hostname = HOST
+    with pytest.raises(SynapseError):
+        _create(direct, is_direct=True, invite=[PERSONAL_USER, LOCAL_GUEST])
+    with pytest.raises(SynapseError):
+        _create(direct, is_direct=True, name="Группа", invite=[PERSONAL_USER])
 
 
 def test_only_reviewers_get_the_current_request_id_and_can_approve(guard):

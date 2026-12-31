@@ -32,6 +32,8 @@ import 'package:liza/utils/mp4_send_prep.dart';
 import 'package:liza/utils/mpv_property.dart';
 import 'package:liza/utils/other_party_can_receive.dart';
 import 'package:liza/utils/pending_send_echo.dart';
+import 'package:liza/utils/staged_media_sender.dart';
+import 'package:liza/utils/upload_stall_guard.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/scheduled_media.dart';
 import 'package:liza/utils/scheduled_messages.dart';
@@ -926,6 +928,7 @@ Future<void> executeAttachmentSend({
         e2ee: room.encrypted,
         album: sources.length > 1,
       );
+      UploadPostBudget.resetSession(client.clientName, room.id, txid);
       if (!preEmitBubbles) continue;
       notHandedToSdk.add(txid);
       final preMeta = videoMetas[i];
@@ -956,7 +959,6 @@ Future<void> executeAttachmentSend({
             total: sources.length,
             caption: caption,
           ),
-          shrinkImageMaxDimension: shrinkImageMaxDimension,
           threadRootEventId: threadRootEventId,
           threadLastEventId: threadLastEventId,
         ),
@@ -965,13 +967,17 @@ Future<void> executeAttachmentSend({
 
     UploadProgressTracker.instance.claimForSeries(txids);
 
-    var maxUploadSize = 100 * 1000 * 1000;
+    // Если `getConfig()` недоступен/упал по таймауту, серверный лимит
+    // неизвестен (`null`): не отсекаем локально крупные файлы вроде 146 МБ
+    // искусственным порогом 100 МБ — реальный лимит проверит HTTP 413
+    // (LABA-3440 AC-43).
+    int? maxUploadSize;
     try {
       final clientConfig = await client.getConfig();
-      maxUploadSize = clientConfig.mUploadSize ?? maxUploadSize;
+      maxUploadSize = clientConfig.mUploadSize;
     } catch (e) {
       Logs().w(
-        '[send-file] getConfig недоступен, использую лимит по умолчанию: '
+        '[send-file] getConfig недоступен, локальный лимит не ограничиваю: '
         '${e.runtimeType}',
       );
     }
@@ -1029,15 +1035,18 @@ Future<void> executeAttachmentSend({
       VideoSendMeta? resolvedVideoMeta;
       if (isVideo && !PlatformInfos.isMobile) {
         resolvedVideoMeta = videoMetas[index];
-        if (kIsWeb &&
-            (resolvedVideoMeta == null || !resolvedVideoMeta.hasAny)) {
+        // Не повторяем `extractWebVideoMetadata`, если метаданные для этого
+        // индекса уже пробовали извлечь при предпросмотре (даже если файл
+        // без видеодорожки/постера вернул пустой VideoSendMeta).
+        if (kIsWeb && !videoMetas.containsKey(index)) {
           resolvedVideoMeta = await extractWebVideoMetadata(xfile);
+          videoMetas[index] = resolvedVideoMeta;
         }
         thumbnail = resolvedVideoMeta?.thumbnail ?? videoThumbnails[index];
       }
 
       if (PlatformInfos.isMobile && isVideo) {
-        if (!compress && length > maxUploadSize) {
+        if (!compress && maxUploadSize != null && length > maxUploadSize) {
           throw FileTooBigMatrixException(length, maxUploadSize);
         }
         final willCompress =
@@ -1069,7 +1078,7 @@ Future<void> executeAttachmentSend({
         banner?.update(l10n.generatingVideoThumbnail);
         thumbnail = await xfile.getVideoThumbnail(sourcePath: compressedPath);
       } else {
-        if (length > maxUploadSize) {
+        if (maxUploadSize != null && length > maxUploadSize) {
           throw FileTooBigMatrixException(length, maxUploadSize);
         }
         late final Uint8List bytes;
@@ -1102,13 +1111,16 @@ Future<void> executeAttachmentSend({
             accessLost: true,
           );
         }
+        // Запечатываем свежепрочитанный буфер без копирования (исключительное
+        // владение: 0 байт доп. памяти и невозможность мутации на Web — AC-40).
+        final sealedBytes = sealOwnedMediaBytes(bytes);
         if (isGif) {
-          final gif = await prepareGifForSending(bytes, name: xfile.name);
+          final gif = await prepareGifForSending(sealedBytes, name: xfile.name);
           file = gif.file;
           thumbnail = gif.thumbnail;
         } else {
           file = MatrixFile(
-            bytes: bytes,
+            bytes: sealedBytes,
             name: xfile.name,
             mimeType: mimeType,
           ).detectFileType;
@@ -1120,7 +1132,14 @@ Future<void> executeAttachmentSend({
         }
       }
 
-      if (file.bytes.length > maxUploadSize) {
+      final dimension = shrinkImageMaxDimensionFor(
+        isGif: isGif,
+        batch: shrinkImageMaxDimension,
+      );
+      if (file is MatrixImageFile && dimension != null) {
+        file = await prepareImageForUpload(client, file, dimension);
+      }
+      if (maxUploadSize != null && file.bytes.length > maxUploadSize) {
         throw FileTooBigMatrixException(length, maxUploadSize);
       }
       if (file.bytes.isEmpty && length > 0) {
@@ -1156,7 +1175,6 @@ Future<void> executeAttachmentSend({
       return _PreparedAttachment(
         file: file,
         thumbnail: thumbnail,
-        isGif: isGif,
         extraContent: buildAlbumExtra(
           albumIds: albumIds,
           index: index,
@@ -1169,10 +1187,14 @@ Future<void> executeAttachmentSend({
     Future<void> upload(int index, _PreparedAttachment p, int attempt) async {
       refreshSendingTxidHolds(room, txids);
       final txid = txids[index];
-      UploadProgressTracker.instance.reportPhase(txid, UploadPhase.uploading);
-      final uploadProgress = _UploadProgressReporter.start(
-        txid: txid,
-        totalBytes: p.file.bytes.length,
+      if (isSendCanceled(txid)) {
+        throw const SendCancelledAfterUploadException();
+      }
+      var currentAttemptId = UploadProgressTracker.instance.beginAttempt(txid);
+      UploadProgressTracker.instance.reportPhase(
+        txid,
+        UploadPhase.uploading,
+        attemptId: currentAttemptId,
       );
       UploadProgressTracker.instance.markActive(txid);
 
@@ -1182,11 +1204,8 @@ Future<void> executeAttachmentSend({
           room,
           p.file,
           txid: txid,
+          attemptId: currentAttemptId,
           thumbnail: p.thumbnail,
-          shrinkImageMaxDimension: shrinkImageMaxDimensionFor(
-            isGif: p.isGif,
-            batch: shrinkImageMaxDimension,
-          ),
           extraContent: p.extraContent,
           inReplyTo: inReplyTo,
           threadRootEventId: threadRootEventId,
@@ -1194,48 +1213,55 @@ Future<void> executeAttachmentSend({
         );
       }
 
+      String? eventId;
       try {
-        String? eventId;
-        try {
-          eventId = await sendOnce();
-        } on MatrixException catch (e) {
-          final retryAfterMs = e.retryAfterMs;
-          if (e.error != MatrixError.M_LIMIT_EXCEEDED || retryAfterMs == null) {
-            rethrow;
-          }
-          uploadProgress.pause();
-          final retryAfter = Duration(milliseconds: retryAfterMs + 1000);
-          showAppToastFromHost(
-            overlay: overlay,
-            fallbackMessenger: scaffoldMessenger,
-            message: l10n.serverLimitReached(retryAfter.inSeconds),
-            tone: AppToastTone.info,
-          );
-          await Future.delayed(retryAfter);
-          uploadProgress.reset();
-          eventId = await sendOnce();
+        eventId = await sendOnce();
+      } on MatrixException catch (e) {
+        final retryAfterMs = e.retryAfterMs;
+        if (e.error != MatrixError.M_LIMIT_EXCEEDED || retryAfterMs == null) {
+          rethrow;
         }
-        if (eventId == null) {
-          if (UploadProgressTracker.instance.isCancelled(txid)) {
-            throw const SendCancelledAfterUploadException();
-          }
-          room.pendingSendFiles[txid] = p.file;
-          final thumbnail = p.thumbnail;
-          if (thumbnail != null) {
-            room.pendingSendThumbnails[txid] = thumbnail;
-          }
-          throw const SendEventDroppedException();
-        }
-        UploadProgressTracker.instance.qoe.identified(
-          txid,
-          roomId: room.id,
-          eventId: eventId,
-        );
-        if (revokeIfCancelledAfterSend(room, txid, eventId)) {
+        if (isSendCanceled(txid)) {
           throw const SendCancelledAfterUploadException();
         }
-      } finally {
-        uploadProgress.complete();
+        final retryAfter = Duration(milliseconds: retryAfterMs + 1000);
+        showAppToastFromHost(
+          overlay: overlay,
+          fallbackMessenger: scaffoldMessenger,
+          message: l10n.serverLimitReached(retryAfter.inSeconds),
+          tone: AppToastTone.info,
+        );
+        final completed = await _cancelableDelay(txid, retryAfter);
+        if (!completed || isSendCanceled(txid)) {
+          throw const SendCancelledAfterUploadException();
+        }
+        currentAttemptId = UploadProgressTracker.instance.beginAttempt(txid);
+        UploadProgressTracker.instance.reportPhase(
+          txid,
+          UploadPhase.uploading,
+          attemptId: currentAttemptId,
+        );
+        eventId = await sendOnce();
+      }
+      if (eventId == null) {
+        if (UploadProgressTracker.instance.isCancelled(txid) ||
+            isSendCanceled(txid)) {
+          throw const SendCancelledAfterUploadException();
+        }
+        room.pendingSendFiles[txid] = p.file;
+        final thumbnail = p.thumbnail;
+        if (thumbnail != null) {
+          room.pendingSendThumbnails[txid] = thumbnail;
+        }
+        throw const SendEventDroppedException();
+      }
+      UploadProgressTracker.instance.qoe.identified(
+        txid,
+        roomId: room.id,
+        eventId: eventId,
+      );
+      if (revokeIfCancelledAfterSend(room, txid, eventId)) {
+        throw const SendCancelledAfterUploadException();
       }
     }
 
@@ -1246,6 +1272,7 @@ Future<void> executeAttachmentSend({
       upload: upload,
       sizeOf: (p) => p.file.bytes.length,
       isCancelled: (i) => UploadProgressTracker.instance.isCancelled(txids[i]),
+      isSyncHealthy: () => !UploadStallGuard.syncDown,
       waitForReconnect: () => _waitForReconnect(
         client,
         // Проверяем отмену только среди НЕзавершённых элементов альбома, чтобы
@@ -1721,13 +1748,11 @@ bool _isTransientUploadError(Object e) =>
 class _PreparedAttachment {
   final MatrixFile file;
   final MatrixImageFile? thumbnail;
-  final bool isGif;
   final Map<String, dynamic>? extraContent;
 
   const _PreparedAttachment({
     required this.file,
     required this.thumbnail,
-    required this.isGif,
     required this.extraContent,
   });
 }
@@ -1788,69 +1813,30 @@ String _uploadErrorReason(Object e, L10n l10n) {
   return l10n.couldNotSendMessage;
 }
 
-class _UploadProgressReporter {
-  final String _txid;
-  final int _totalBytes;
-  final Stopwatch _elapsed = Stopwatch();
-  Timer? _timer;
-  bool _completed = false;
-
-  static const double _assumedMbPerSec = 4.0;
-  static const double _maxRatio = 0.95;
-  static const Duration _tickPeriod = Duration(milliseconds: 500);
-
-  _UploadProgressReporter._(this._txid, this._totalBytes);
-
-  factory _UploadProgressReporter.start({
-    required String txid,
-    required int totalBytes,
-  }) {
-    final reporter = _UploadProgressReporter._(txid, totalBytes);
-    reporter._tick();
-    reporter._startTimer();
-    return reporter;
+/// Прерываемая по отмене [txid] задержка (например, 429 `M_LIMIT_EXCEEDED`
+/// backoff): возвращает `false` немедленно, если пользователь нажал отмену
+/// во время ожидания (LABA-3440 P0-4 / AC-27).
+Future<bool> _cancelableDelay(String txid, Duration duration) {
+  if (isSendCanceled(txid)) return Future.value(false);
+  if (duration <= Duration.zero) return Future.value(true);
+  final completer = Completer<bool>();
+  late Timer timer;
+  void onCancel() {
+    timer.cancel();
+    if (!completer.isCompleted) completer.complete(false);
   }
 
-  void _startTimer() {
-    if (_completed || _timer != null) return;
-    _elapsed.start();
-    _timer = Timer.periodic(_tickPeriod, (_) => _tick());
+  timer = Timer(duration, () {
+    UploadProgressTracker.instance.unregisterCancelHandler(txid, onCancel);
+    if (!completer.isCompleted) completer.complete(!isSendCanceled(txid));
+  });
+  final registered = UploadProgressTracker.instance.registerCancelHandler(
+    txid,
+    onCancel,
+  );
+  if (!registered) {
+    timer.cancel();
+    if (!completer.isCompleted) completer.complete(false);
   }
-
-  void reset() {
-    if (_completed) return;
-    _timer?.cancel();
-    _timer = null;
-    _elapsed
-      ..stop()
-      ..reset();
-    _startTimer();
-    _tick();
-  }
-
-  void pause() {
-    _elapsed.stop();
-    _timer?.cancel();
-    _timer = null;
-  }
-
-  void complete() {
-    if (_completed) return;
-    _completed = true;
-    _elapsed.stop();
-    _timer?.cancel();
-    _timer = null;
-  }
-
-  void _tick() {
-    if (_completed) return;
-    if (UploadProgressTracker.instance.hasRealProgress(_txid)) return;
-    final mb = _totalBytes / (1024 * 1024);
-    final assumedTotalSec = mb / _assumedMbPerSec;
-    final elapsedSec = _elapsed.elapsedMilliseconds / 1000;
-    final rawRatio = assumedTotalSec > 0 ? elapsedSec / assumedTotalSec : 0;
-    final ratio = rawRatio.clamp(0.0, _maxRatio);
-    final notifier = UploadProgressTracker.instance.byId(_txid);
-    notifier?.value = ratio.toDouble();
-  }
+  return completer.future;
 }

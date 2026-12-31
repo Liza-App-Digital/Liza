@@ -3,12 +3,12 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show SelectionRegistrar;
-import 'package:flutter/services.dart';
 
 import 'package:flutter_linkify/flutter_linkify.dart' show LinkCallback;
 import 'package:linkify/linkify.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/utils/url_launcher.dart';
 import 'package:liza/widgets/adaptive_dialogs/show_modal_action_popup.dart';
 import 'package:liza/widgets/copy_toast.dart';
@@ -42,7 +42,8 @@ Future<void> showLinkContextMenu(BuildContext context, String url) async {
     case _LinkMenuAction.open:
       if (context.mounted) UrlLauncher(context, url).launchUrl();
     case _LinkMenuAction.copy:
-      await Clipboard.setData(ClipboardData(text: url));
+      final copied = await copyTextToClipboard(url);
+      if (!copied) break;
       if (context.mounted) {
         showCopyToast(context, l10n.linkCopied, overlay: overlay);
       } else if (overlay != null && overlay.mounted) {

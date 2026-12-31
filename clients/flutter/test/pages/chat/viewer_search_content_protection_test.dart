@@ -239,14 +239,16 @@ void main() {
     test('copyEventsAction гейтится', () {
       final source = compact('lib/pages/chat/chat.dart');
       expect(
-        source.contains('void copyEventsAction() { // Гейт в самом методе'),
+        source.contains(
+          'Future<void> copyEventsAction() async { // Гейт в самом методе',
+        ),
         isTrue,
         reason: 'новая точка вызова иначе снова обойдёт запрет',
       );
       expect(
         source.contains(
-          'if (room.isContentProtected) return; unawaited( '
-          'Clipboard.setData(ClipboardData(text: _getSelectedEventString())), );',
+          'if (room.isContentProtected) return; final ok = await '
+          'copyTextToClipboard(_getSelectedEventString());',
         ),
         isTrue,
         reason: 'проверка должна стоять ПЕРЕД записью в буфер обмена',

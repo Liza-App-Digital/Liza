@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/background_http_request.dart';
+import 'package:liza/utils/http_stack.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/miniapp_start_path.dart';
 
@@ -18,7 +21,9 @@ import 'package:liza/utils/miniapp_start_path.dart';
 /// откуда строим карту `botMxid → MiniAppLaunch`. Скоуп — только СВОИ приложения
 /// владельца (как и весь mini-app-функционал).
 class BotMiniAppRegistry {
-  BotMiniAppRegistry._();
+  BotMiniAppRegistry._() {
+    HttpStackState.notifier.addListener(_onHttpStackChanged);
+  }
 
   static final BotMiniAppRegistry instance = BotMiniAppRegistry._();
 
@@ -27,39 +32,83 @@ class BotMiniAppRegistry {
   /// (сам `/liza/mybots` не эмитит Matrix-события).
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
-  // botMxid → MiniAppLaunch, раздельно по homeserver host (в одном приложении
-  // бывают и локальный, и prod-аккаунт — эндпоинты у них разные).
-  final Map<String, Map<String, MiniAppLaunch>> _byHost = {};
+  final Set<http.Client> _activeClients = {};
+  http.Client? _testHttpClient;
+  int _generation = 0;
+
+  @visibleForTesting
+  set httpClient(http.Client? value) {
+    _testHttpClient = value;
+  }
+
+  /// Создать клиент на запрос (поддерживает зону `http.runWithClient` в тестах)
+  /// и зарегистрировать его для физической отмены при смене `HttpStackState`.
+  ({http.Client client, bool owned}) _acquireHttpClient() {
+    final injected = _testHttpClient;
+    if (injected != null) return (client: injected, owned: false);
+    final created = http.Client();
+    _activeClients.add(created);
+    return (client: created, owned: true);
+  }
+
+  void _releaseHttpClient(http.Client client, bool owned) {
+    if (!owned) return;
+    if (_activeClients.remove(client)) {
+      client.close();
+    }
+  }
+
+  void _onHttpStackChanged() {
+    _generation++;
+    final toClose = List<http.Client>.of(_activeClients);
+    _activeClients.clear();
+    for (final c in toClose) {
+      c.close();
+    }
+  }
+
+  // botMxid → MiniAppLaunch, раздельно по (homeserver host, userID), чтобы
+  // два аккаунта на одном homeserver не делили список «своих» ботов.
+  final Map<String, Map<String, MiniAppLaunch>> _byScope = {};
   final Map<String, DateTime> _fetchedAt = {};
-  final Set<String> _inFlight = {};
+  final Map<String, Future<void>> _inFlight = {};
 
   static const Duration _ttl = Duration(seconds: 45);
+
+  String _scopeKey(Client client) =>
+      '${client.homeserver?.host ?? ''}|${client.userID ?? ''}';
 
   /// Конфиг запуска mini App для бота (или `null`, если у бота нет приложения
   /// либо карта ещё не загружена).
   MiniAppLaunch? launchForBotMxid(Client client, String? botMxid) {
     if (botMxid == null) return null;
-    final host = client.homeserver?.host ?? '';
-    return _byHost[host]?[botMxid];
+    return _byScope[_scopeKey(client)]?[botMxid];
   }
 
   /// То же по комнате: mini App партнёра DM (бота). Для групп/не-DM — `null`.
   MiniAppLaunch? launchForRoom(Room room) =>
       launchForBotMxid(room.client, room.directChatMatrixID);
 
-  /// Лениво подгружает карту для клиента (один запрос на homeserver, дедуп +
+  /// Лениво подгружает карту для клиента (один запрос на аккаунт, дедуп +
   /// TTL). Безопасно звать из `build` — повторные вызовы схлопываются.
   void ensureLoaded(Client client, {bool force = false}) {
     final host = client.homeserver?.host;
     final token = client.accessToken;
     if (host == null || host.isEmpty || token == null) return;
-    if (_inFlight.contains(host)) return;
-    final last = _fetchedAt[host];
+    final scope = _scopeKey(client);
+    if (_inFlight.containsKey(scope)) return;
+    final last = _fetchedAt[scope];
     if (!force && last != null && DateTime.now().difference(last) < _ttl) {
       return;
     }
-    _inFlight.add(host);
-    _fetch(client, host, token).whenComplete(() => _inFlight.remove(host));
+    final gen = _generation;
+    late final Future<void> future;
+    future = _fetch(client, host, scope, token, gen).whenComplete(() {
+      if (identical(_inFlight[scope], future)) {
+        _inFlight.remove(scope);
+      }
+    });
+    _inFlight[scope] = future;
   }
 
   /// Форс-обновление после действия, меняющего привязку app↔бот (кнопка
@@ -76,59 +125,96 @@ class BotMiniAppRegistry {
   }
 
   /// Beacon аналитики активности: пользователь открыл mini App (LABA-2364
-  /// Блок D, D-γ). Fire-and-forget POST в liza-bot-api — ошибки/оффлайн глотаем,
-  /// на открытие приложения это не влияет. Личность берёт сервер из
-  /// Matrix-токена (не из тела), поэтому шлём только app_id.
+  /// Блок D, D-γ). Fire-and-forget POST в liza-bot-api с физической отменой
+  /// по таймауту (без авто-ретрая POST) — ошибки/оффлайн глотаем.
   void recordOpen(Client client, String appId) {
     final host = client.homeserver?.host;
     final token = client.accessToken;
     if (host == null || host.isEmpty || token == null || appId.isEmpty) return;
     final base = AppConfig.lizaBotApiBaseForHomeserver(host);
     final hs = client.homeserver?.toString();
-    Future(() async {
-      try {
-        await http.post(
-          Uri.parse('$base/liza/miniapp-open'),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json',
-            if (hs != null) 'X-Liza-Homeserver': hs,
-          },
-          body: jsonEncode({'app_id': appId}),
-        ).timeout(const Duration(seconds: 8));
-      } catch (e) {
-        Logs().v('[BotMiniAppRegistry] open beacon failed: $e');
-      }
-    });
+    unawaited(
+      (() async {
+        final (:client, :owned) = _acquireHttpClient();
+        try {
+          await sendBackgroundHttpRequest(
+            client: client,
+            method: 'POST',
+            url: Uri.parse('$base/liza/miniapp-open'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+              if (hs != null) 'X-Liza-Homeserver': hs,
+            },
+            body: jsonEncode({'app_id': appId}),
+            timeout: const Duration(seconds: 8),
+          );
+        } catch (e) {
+          Logs().v('[BotMiniAppRegistry] open beacon failed: $e');
+        } finally {
+          _releaseHttpClient(client, owned);
+        }
+      })(),
+    );
   }
 
-  Future<void> _fetch(Client client, String host, String token) async {
+  Future<void> _fetch(
+    Client client,
+    String host,
+    String scope,
+    String token,
+    int gen,
+  ) async {
     final base = AppConfig.lizaBotApiBaseForHomeserver(host);
     final url = '$base/liza/mybots';
+    final (client: httpClient, :owned) = _acquireHttpClient();
     try {
-      final resp = await http.get(
-        Uri.parse(url),
+      final resp = await sendBackgroundHttpRequest(
+        client: httpClient,
+        method: 'GET',
+        url: Uri.parse(url),
         headers: {
           'Authorization': 'Bearer $token',
           if (client.homeserver != null)
             'X-Liza-Homeserver': client.homeserver!.toString(),
         },
-      ).timeout(const Duration(seconds: 12));
+        timeout: const Duration(seconds: 12),
+      );
+      if (gen != _generation) return;
       if (resp.statusCode != 200) {
         Logs().w('[BotMiniAppRegistry] $url → ${resp.statusCode}');
         // Помечаем время попытки, чтобы не долбить эндпоинт каждым build при
         // ошибке (например, у аккаунта без liza-bot-api). Retry — по TTL.
-        _fetchedAt[host] = DateTime.now();
+        _fetchedAt[scope] = DateTime.now();
         return;
       }
       final data =
           jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-      _byHost[host] = parseBotMiniApps(data);
-      _fetchedAt[host] = DateTime.now();
+      if (gen != _generation) return;
+      _byScope[scope] = parseBotMiniApps(data);
+      _fetchedAt[scope] = DateTime.now();
       revision.value++;
     } catch (e) {
       Logs().w('[BotMiniAppRegistry] load failed ($url): $e');
-      _fetchedAt[host] = DateTime.now();
+      if (gen == _generation) {
+        _fetchedAt[scope] = DateTime.now();
+      }
+    } finally {
+      _releaseHttpClient(httpClient, owned);
+    }
+  }
+
+  @visibleForTesting
+  void reset() {
+    _generation++;
+    _byScope.clear();
+    _fetchedAt.clear();
+    _inFlight.clear();
+    _testHttpClient = null;
+    final toClose = List<http.Client>.of(_activeClients);
+    _activeClients.clear();
+    for (final c in toClose) {
+      c.close();
     }
   }
 }

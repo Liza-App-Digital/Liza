@@ -172,6 +172,124 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  // ledger:RL-chat-markdown-links
+  const url = 'https://blog.example.org/code-mode-mcp/';
+  final platforms = TargetPlatformVariant(<TargetPlatform>{
+    TargetPlatform.iOS,
+    TargetPlatform.android,
+    TargetPlatform.macOS,
+    TargetPlatform.windows,
+  });
+  for (final link in [
+    '[пример ссылки]($url)',
+    r'[пример ссылки]\(https\://blog.example.org/code-mode-mcp/)',
+  ]) {
+    testWidgets('LABA-3444, нажатие по подписи $link', (tester) async {
+      await pumpMessage(tester, 'Вот $link, в тексте.');
+      // AC:RL-chat-markdown-links/1
+      expect(
+        find.text('Вот пример ссылки, в тексте.', findRichText: true),
+        findsOneWidget,
+      );
+
+      await tester.tapAt(letter(tester, 5));
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+      // AC:RL-chat-markdown-links/2
+      expect(find.text('Открыть ссылку в браузере'), findsOneWidget);
+      expect(find.text(url, findRichText: true), findsOneWidget);
+    }, variant: platforms);
+  }
+
+  testWidgets('LABA-3444, копируется адрес именно второй ссылки', (
+    tester,
+  ) async {
+    const target = 'https://example.org/a_(b)?n=1&x=2#part';
+    await pumpMessage(tester, '[раз]($url), [два]($target)!', own: true);
+    expect(find.text('раз, два!', findRichText: true), findsOneWidget);
+    final click = await tester.startGesture(
+      letter(tester, 6),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await click.up();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Копировать ссылку'));
+    await tester.pumpAndSettle();
+    expect(copied, target);
+    expect(opened, isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  // AC:RL-chat-markdown-links/3
+  testWidgets('LABA-3444, ссылки из редактора и текста видны одинаково', (
+    tester,
+  ) async {
+    await pumpMessage(
+      tester,
+      'Вот [пример ссылки]($url) и [ссылка]($url).',
+      formatted: 'Вот <a href="$url">пример ссылки</a> и [ссылка]($url).',
+      own: true,
+    );
+    final message = find.byType(HtmlMessage);
+    final linkStyle = tester.widget<HtmlMessage>(message).linkStyle;
+    final labels = <String, TextStyle>{};
+
+    // У готовой ссылки на десктопе стиль наследуется от родителя.
+    void collect(InlineSpan span, TextStyle parent) {
+      if (span is! TextSpan) return;
+      final style = parent.merge(span.style);
+      if (span.text != null) labels[span.text!] = style;
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        collect(child, style);
+      }
+    }
+
+    for (final text in tester.widgetList<RichText>(
+      find.descendant(of: message, matching: find.byType(RichText)),
+    )) {
+      collect(text.text, const TextStyle());
+    }
+    for (final label in ['пример ссылки', 'ссылка']) {
+      expect(
+        labels[label]?.decoration,
+        TextDecoration.underline,
+        reason: label,
+      );
+      expect(labels[label]?.color, linkStyle.color, reason: label);
+    }
+  }, variant: platforms);
+
+  testWidgets('LABA-3444, разметка внутри готовой ссылки не меняет адрес', (
+    tester,
+  ) async {
+    const literal = '[пример](https://example.org)';
+    await pumpMessage(
+      tester,
+      literal,
+      formatted: '<a href="$url"><strong>$literal</strong></a>',
+    );
+    expect(find.text(literal, findRichText: true), findsOneWidget);
+    final link = find.descendant(
+      of: find.byType(HtmlMessage),
+      matching: find.byType(InkWell),
+    );
+    await tester.tap(link);
+    await tester.pumpAndSettle();
+    expect(find.text(url, findRichText: true), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('LABA-3444, простой адрес и символы рядом с подписью', (
+    tester,
+  ) async {
+    const text = '**текст** _код_ https://example.org и ';
+    await pumpMessage(tester, '$text[ссылка]($url).');
+    expect(find.text('$textссылка.', findRichText: true), findsOneWidget);
+    await tester.longPressAt(letter(tester, text.length + 2));
+    await tester.pumpAndSettle();
+    expect(find.text(url), findsOneWidget);
+    expect(opened, isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   // AC:RL-chat-audit-december/12
   testWidgets(
     'В длинной ленте меню адресовано нужному сообщению, позиция сохраняется',

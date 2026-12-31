@@ -749,6 +749,36 @@ class ChatListController extends State<ChatList>
         matrix.client == client &&
         searchController.text.trim() == searchQuery;
 
+    // Проверяем один личный адрес независимо от фильтра компании.
+    // Ответ не объединяется с каталогом, подсказками и поиском комнат.
+    final direct = externalPersonalAddress(client.userID, searchQuery);
+    if (direct != null) {
+      var people = const <Profile>[];
+      try {
+        people = await matrix.federatedUserSearchService.directTarget(direct);
+      } catch (e) {
+        if (!current()) return;
+        showAppToast(
+          context,
+          e.toLocalizedString(context),
+          tone: AppToastTone.error,
+        );
+      }
+      if (!current()) return;
+      setState(() {
+        this.roomSearchResult = null;
+        this.userSearchResult = SearchUserDirectoryResponse(
+          results: people,
+          limited: false,
+        );
+        userSearchSections = PeopleAndBots(people: people);
+        companySearchResult = const [];
+        handleSearchResult = null;
+        isSearching = false;
+      });
+      return;
+    }
+
     // Внутри компании (fail-closed) не делаем глобального поиска по чужим
     // компаниям и публичным комнатам; при сбое загрузки состава компании
     // выдачу людей оставляем пустой до повтора.

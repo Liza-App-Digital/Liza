@@ -54,18 +54,27 @@ int unreadBelowDivider(
 bool countsAsUnread(Event event, String? myUserId) =>
     event.senderId != myUserId && !event.isState;
 
-/// Число в строке списка чатов: видимые чужие сообщения новее [anchorId].
-/// [newestFirst] — все события ленты от новых к старым, включая скрытые
-/// (якорь-квитанция может стоять на реакции или правке). `-1` — якоря нет.
+/// Число в строке списка чатов: видимые чужие сообщения новее [anchorId]
+/// (и не новее [untilEventId], если зафиксирована верхняя граница снимка на
+/// момент входа). [newestFirst] — все события ленты от новых к старым, включая
+/// скрытые (якорь-квитанция может стоять на реакции или правке). `-1` — якоря
+/// или указанной верхней границы нет в непрерывной ленте.
 int countUnreadAfter(
   List<Event> newestFirst,
   String anchorId,
-  String? myUserId,
-) {
+  String? myUserId, {
+  String? untilEventId,
+}) {
   final at = newestFirst.indexWhere((e) => e.eventId == anchorId);
   if (at == -1) return -1;
+  var start = 0;
+  if (untilEventId != null && untilEventId.isNotEmpty) {
+    final untilIdx = newestFirst.indexWhere((e) => e.eventId == untilEventId);
+    if (untilIdx == -1 || untilIdx > at) return -1;
+    start = untilIdx;
+  }
   return newestFirst
-      .take(at)
+      .sublist(start, at)
       .where((e) => e.isVisibleInGui && countsAsUnread(e, myUserId))
       .length;
 }
@@ -152,16 +161,17 @@ bool newestMessagesVisible({
 ///
 /// Правило теперь: квитанция при открытии ОБЯЗАНА уйти (корень LABA-1894
 /// сохраняем), но КУДА — зависит от позиции:
-/// - сепаратор у низа (`index <= 1`) или его нет → на последнее событие
-///   ([markLastEvent]), сепаратор снимается штатно;
-/// - сепаратор уехал вверх (`index > 1`) → скроллим к нему
-///   ([scrollToDivider]) и после позиционирования шлём квитанцию на новейшее
-///   ВИДИМОЕ событие ([markVisibleAfterPosition]); сепаратор сохраняем
-///   ([preserveDivider]) — он показывает, где мы остановились, и снимется,
-///   когда пользователь докрутит до низа.
+/// - маркера нет или он на самом новейшем событии (`index <= 0`) → на последнее
+///   событие ([markLastEvent]), сепаратор снимается штатно;
+/// - есть хотя бы одно непрочитанное (`index >= 1`, включая ровно 1 длинное
+///   сообщение, LABA-3364) → позиционируемся на отсечке ([scrollToDivider]) и
+///   после показа шлём квитанцию на новейшее ВИДИМОЕ событие
+///   ([markVisibleAfterPosition]). Если 1 непрочитанное короткое и помещается
+///   целиком, clamp оставляет ленту у низа и оно честно засчитывается.
 ///
 /// [readMarkerEventIndex] — позиция сепаратора в окне (как считает
-/// `_tryLoadTimeline`): `-1` нет/не найден, `0`/`1` у низа, `>1` уехал вверх.
+/// `_tryLoadTimeline`): `-1` нет/не найден, `0` на последнем, `>=1` есть
+/// непрочитанные ниже него.
 /// [canMarkLastEvent] — есть последнее событие и `timeline.allowNewEvent`.
 typedef OpenChatReadMarkerPlan = ({
   bool scrollToDivider,
@@ -176,13 +186,81 @@ OpenChatReadMarkerPlan openChatReadMarkerPlan({
   bool inReadFragment = false,
 }) {
   // Край куска — не низ живой ленты: и у самого края встаём на отсечку.
-  final scrollToDivider = inReadFragment || readMarkerEventIndex > 1;
+  // При >= 1 (включая ровно 1 длинное сообщение) позиционируемся на начале
+  // непрочитанного; для короткого clamp оставит ленту у низа.
+  final scrollToDivider = inReadFragment || readMarkerEventIndex >= 1;
   return (
     scrollToDivider: scrollToDivider,
     markLastEvent: canMarkLastEvent && !scrollToDivider,
     markVisibleAfterPosition: scrollToDivider,
     preserveDivider: scrollToDivider,
   );
+}
+
+/// Единый выбор актуальной позиции чтения комнаты для отсечки, фрагмента и
+/// повторного открытия (LABA-3364): согласован со счётчиком непрочитанных
+/// (`Room.unreadCountAnchor`) и не откатывается к устаревшему `m.fully_read`,
+/// если подтверждённый HTTP 200 ACK или собственная квитанция SDK уже ушли
+/// вперёд.
+///
+/// - Если переданы [timelineEvents] (от новых к старым) и хотя бы один из
+///   доказанных курсоров присутствует в ленте, выбирается самый НОВЫЙ из них
+///   (минимальный индекс в [timelineEvents]).
+/// - Иначе (до загрузки ленты или когда якорь дальше окна) используется тот же
+///   приоритет, что у `unreadCountAnchor`: подтверждённый ACK, если он
+///   доказательно новее SDK ([acknowledgedIsNewerThanSdk]), затем собственная
+///   квитанция SDK, затем `fullyRead`, затем ACK.
+String resolveReadPositionEventId({
+  required String fullyRead,
+  String? ownPrivateReceiptId,
+  String? ownPublicReceiptId,
+  String? latestOwnReceiptId,
+  String? acknowledgedCursorId,
+  bool acknowledgedIsNewerThanSdk = false,
+  List<Event>? timelineEvents,
+}) {
+  final candidates = <String>[
+    if (acknowledgedCursorId != null && acknowledgedCursorId.isNotEmpty)
+      acknowledgedCursorId,
+    if (ownPrivateReceiptId != null && ownPrivateReceiptId.isNotEmpty)
+      ownPrivateReceiptId,
+    if (ownPublicReceiptId != null && ownPublicReceiptId.isNotEmpty)
+      ownPublicReceiptId,
+    if (latestOwnReceiptId != null && latestOwnReceiptId.isNotEmpty)
+      latestOwnReceiptId,
+    if (fullyRead.isNotEmpty) fullyRead,
+  ];
+  if (candidates.isEmpty) return '';
+
+  if (timelineEvents != null && timelineEvents.isNotEmpty) {
+    String? newest;
+    var newestIdx = -1;
+    for (final id in candidates.toSet()) {
+      final idx = timelineEvents.indexWhere((e) => e.eventId == id);
+      if (idx >= 0 && (newestIdx < 0 || idx < newestIdx)) {
+        newest = id;
+        newestIdx = idx;
+      }
+    }
+    if (newest != null) return newest;
+  }
+
+  if (acknowledgedIsNewerThanSdk &&
+      acknowledgedCursorId != null &&
+      acknowledgedCursorId.isNotEmpty) {
+    return acknowledgedCursorId;
+  }
+  if (latestOwnReceiptId != null && latestOwnReceiptId.isNotEmpty) {
+    return latestOwnReceiptId;
+  }
+  if (ownPrivateReceiptId != null && ownPrivateReceiptId.isNotEmpty) {
+    return ownPrivateReceiptId;
+  }
+  if (ownPublicReceiptId != null && ownPublicReceiptId.isNotEmpty) {
+    return ownPublicReceiptId;
+  }
+  if (fullyRead.isNotEmpty) return fullyRead;
+  return acknowledgedCursorId ?? '';
 }
 
 /// Откуда открывать чат с непрочитанным — по загруженной ленте и месту чтения.

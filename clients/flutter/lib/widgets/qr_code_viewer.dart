@@ -1,6 +1,5 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:image/image.dart';
 import 'package:matrix/matrix.dart';
@@ -11,6 +10,7 @@ import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/liza_share.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_file_extension.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import '../config/themes.dart';
@@ -53,8 +53,8 @@ class QrCodeViewer extends StatelessWidget {
 
   void _copyLink(BuildContext context) async {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    await Clipboard.setData(ClipboardData(text: _link));
-    if (!context.mounted) return;
+    final copied = await copyTextToClipboard(_link);
+    if (!context.mounted || !copied) return;
     showCopyToast(
       context,
       L10n.of(context).copiedToClipboard,

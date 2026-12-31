@@ -9,6 +9,7 @@ import 'package:matrix/matrix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/background_http_request.dart';
 import 'package:liza/utils/custom_http_client.dart';
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/mirror_manifest.dart';
@@ -53,13 +54,13 @@ abstract final class EndpointSource {
     return out;
   }
 
-  /// Активное зеркало для [host]: если контур уже закреплён на конкретном
-  /// [contourId] — берём адрес из него; иначе — из наиболее приоритетного
-  /// контура.
+  /// Активное зеркало для [host]: учитывает асимметричный контур (глобальный
+  /// Matrix-контур или локальный контур вспомогательного хоста); при отсутствии
+  /// активного — возвращает адрес из наиболее приоритетного контура.
   static String? aliasFor(String host, {String? contourId}) {
     final ov = override;
     if (ov != null) return ov[host];
-    final activeId = contourId ?? FailoverState.activeContourId;
+    final activeId = contourId ?? FailoverState.activeContourIdForHost(host);
     if (activeId != null) {
       return MirrorManifestStore.instance.current
           .contourById(activeId)
@@ -74,8 +75,53 @@ abstract final class EndpointSource {
   static String? sameEdgeAliasFor(String host) =>
       override?[host] ?? AppConfig.homeserverAliases[host];
 
+  /// Проверенные health-эндпоинты вспомогательных сервисов Лизы (P2-4).
+  /// Возвращает `null`, если у хоста нет подтверждённого health-эндпоинта.
+  static Uri? probeUriForHostOrNull(
+    String host, {
+    String? canonicalPrimaryHost,
+  }) {
+    final canonical = (canonicalPrimaryHost ?? host).toLowerCase();
+    if (!FailoverState.isAuxiliaryHost(canonical)) {
+      return Uri.https(host, '/_matrix/client/versions');
+    }
+    return switch (canonical) {
+      'auth.tech.liza.ru' => Uri.https(host, '/healthz'),
+      'bot.tech.liza.ru' ||
+      'versions.tech.liza.ru' ||
+      'transcribe.tech.liza.ru' => Uri.https(host, '/health'),
+      _ => null,
+    };
+  }
+
+  /// Сервис-специфичный путь лёгкой пробы для [host] (основного или зеркального).
+  ///
+  /// Для Matrix homeserver — `/_matrix/client/versions`, для вспомогательных
+  /// сервисов с подтверждённым health-эндпоинтом (`auth`, `bot`, `versions`,
+  /// `transcribe`) — их реальные health-эндпоинты.
+  static Uri probeUriForHost(String host, {String? canonicalPrimaryHost}) =>
+      probeUriForHostOrNull(
+        host,
+        canonicalPrimaryHost: canonicalPrimaryHost,
+      ) ??
+      Uri.https(host, '/health');
+
   /// URL лёгкой пробы для кандидата [candidate].
-  static Uri probeUriForCandidate(MirrorCandidate candidate) {
+  ///
+  /// Если передан [canonicalPrimaryHost] вспомогательного сервиса, строит
+  /// сервис-специфичный URI именно на [candidate.host], не подменяя его
+  /// Matrix `probeUrl` контура.
+  static Uri probeUriForCandidate(
+    MirrorCandidate candidate, {
+    String? canonicalPrimaryHost,
+  }) {
+    if (canonicalPrimaryHost != null &&
+        FailoverState.isAuxiliaryHost(canonicalPrimaryHost)) {
+      return probeUriForHost(
+        candidate.host,
+        canonicalPrimaryHost: canonicalPrimaryHost,
+      );
+    }
     if (override == null) {
       final raw = MirrorManifestStore.instance.current
           .contourById(candidate.contourId)
@@ -161,6 +207,17 @@ abstract final class FailoverState {
   @visibleForTesting
   static Duration staggerDelay = const Duration(seconds: 3);
 
+  /// Задержка обратного stagger (зеркало → primary) для безопасных запросов,
+  /// чтобы при деградации/зависании зеркала быстро вернуться на здоровый primary.
+  @visibleForTesting
+  static Duration reverseStaggerDelay = const Duration(milliseconds: 1500);
+
+  /// Дедлайн ожидания HTTP-заголовков для Matrix `PUT /send/.../<txnId>`:
+  /// `matrix` SDK таймаутит поток ответа только ПОСЛЕ заголовков, поэтому
+  /// зависший `inner.send()` блокировал бы очередь комнаты на 30+ секунд.
+  @visibleForTesting
+  static Duration sendHeaderDeadline = const Duration(seconds: 8);
+
   @visibleForTesting
   static Duration staggerProbeTimeout = const Duration(seconds: 3);
 
@@ -181,13 +238,32 @@ abstract final class FailoverState {
   static ContourModeOverride _modeOverride = ContourModeOverride.auto;
   static ContourModeOverride get modeOverride => _modeOverride;
 
-  /// Контурная липкость: помним, какой именно контур ответил
-  /// (например `vk-w-liza-ru` или `selectel-hc-alias`).
+  /// Классификация: относится ли [host] к вспомогательным сервисам, чей отказ
+  /// НЕ должен переключать глобальный Matrix-контур (но которые всё равно
+  /// переводятся на зеркало, когда сам Matrix-контур переключён —
+  /// `RL-whitelist-contour-routing` AC-4).
+  ///
+  /// Корпоративные Matrix homeserver (`synapse.liza.laba.prodamus.tech`,
+  /// `liza.cyber-agro.ru`, `<company>.liza.ru`) и тестовые override-хосты
+  /// НЕ являются вспомогательными и управляют глобальным контуром.
+  static bool isAuxiliaryHost(String host) {
+    final h = host.trim().toLowerCase();
+    if (h.isEmpty) return false;
+    if (h == 'web.liza.ru' || h == 'me.liza.ru') return true;
+    return h.endsWith('.tech.liza.ru');
+  }
+
+  /// Контурная липкость Matrix (глобальная): помним, какой именно контур
+  /// ответил (например `vk-w-liza-ru` или `selectel-hc-alias`).
   static int? _contourStickyUntil;
   static String? _activeContourId;
   static String? _lastPrimaryHost;
   static int _lastProbeAt = 0;
+  static int _globalGeneration = 0;
   static Future<bool>? _probingPrimary;
+  static String? _probingPrimaryHost;
+  static ({int global, int aux})? _probingPrimaryGen;
+  static final Map<String, _AuxHostFailoverState> _auxStates = {};
   static final Map<String, Future<bool>> _probingMirrors = {};
   static final Set<String> _bothDown = {};
 
@@ -212,6 +288,31 @@ abstract final class FailoverState {
     return null;
   }
 
+  /// Активный контур с учётом асимметрии: для Matrix — глобальный, для
+  /// вспомогательных хостов — глобальный (если Matrix на зеркале) либо
+  /// локальный контур самого вспомогательного хоста.
+  static String? activeContourIdForHost(String host) {
+    if (_modeOverride == ContourModeOverride.forcePrimary) return null;
+    final globalCid = activeContourId;
+    if (globalCid != null) return globalCid;
+    if (!isAuxiliaryHost(host)) return null;
+    return _auxActiveContourId(host);
+  }
+
+  static String? _auxActiveContourId(String host) {
+    final h = host.toLowerCase();
+    final state = _auxStates[h];
+    if (state == null) return null;
+    final until = state.stickyUntil;
+    if (until == null) return null;
+    if (clock() < until) return state.contourId;
+    state.stickyUntil = null;
+    state.contourId = null;
+    return null;
+  }
+
+  static bool _isAuxOnMirror(String host) => _auxActiveContourId(host) != null;
+
   /// Загрузить скрытый QA/debug override из SharedPreferences.
   static Future<void> loadModeOverride({SharedPreferences? prefs}) async {
     try {
@@ -232,9 +333,14 @@ abstract final class FailoverState {
   }) async {
     final prevMirror = isOnMirror;
     _modeOverride = mode;
+    _globalGeneration++;
+    for (final aux in _auxStates.values) {
+      aux.generation++;
+    }
     if (mode == ContourModeOverride.forcePrimary) {
       _contourStickyUntil = null;
       _activeContourId = null;
+      _auxStates.clear();
     }
     try {
       final p = prefs ?? await SharedPreferences.getInstance();
@@ -296,8 +402,12 @@ abstract final class FailoverState {
 
   /// Запросы к [host] сейчас должны идти на зеркальный адрес активного контура.
   static bool onAlias(String host) {
-    if (!isOnMirror) return false;
-    final cid = activeContourId;
+    if (_modeOverride == ContourModeOverride.forcePrimary) return false;
+    final globalOn = isOnMirror;
+    if (!globalOn && !(isAuxiliaryHost(host) && _isAuxOnMirror(host))) {
+      return false;
+    }
+    final cid = activeContourIdForHost(host);
     if (cid != null && EndpointSource.override == null) {
       return EndpointSource.aliasFor(host, contourId: cid) != null;
     }
@@ -311,15 +421,42 @@ abstract final class FailoverState {
     int? switchMs,
     String? errClass,
   }) {
-    final wasOnMirror = isOnMirror;
     final resolvedCid =
         contourId ??
         EndpointSource.aliasesFor(host).firstOrNull?.contourId ??
         MirrorManifestStore.instance.current.primaryContour?.id;
+
+    // Асимметричная липкость: отказ вспомогательного хоста (`bot.tech.liza.ru`,
+    // `versions.tech.liza.ru` и т.п.) закрепляет ТОЛЬКО этот хост и не
+    // переводит Matrix-контур на зеркало.
+    if (isAuxiliaryHost(host)) {
+      final h = host.toLowerCase();
+      final state = _auxStates.putIfAbsent(h, _AuxHostFailoverState.new);
+      final wasAuxOnMirror = _isAuxOnMirror(h);
+      final changedContour = state.contourId != resolvedCid;
+      state.stickyUntil = clock() + stickyFor.inMilliseconds;
+      state.contourId = resolvedCid;
+      state.generation++;
+      // Сбрасываем in-flight пробу прошлого поколения, чтобы новый stagger
+      // никогда не подхватил её устаревший результат (P1-4).
+      state.probingPrimary = null;
+      if (!wasAuxOnMirror || changedContour) {
+        Logs().w(
+          '[failover] $host (aux) недоступен для соединения — зеркало ${resolvedCid ?? "mirror"}',
+        );
+      }
+      return;
+    }
+
+    final wasOnMirror = isOnMirror;
     final changedContour = _activeContourId != resolvedCid;
     _contourStickyUntil = clock() + stickyFor.inMilliseconds;
     _activeContourId = resolvedCid;
     _lastPrimaryHost = host;
+    _globalGeneration++;
+    // Сбрасываем in-flight пробы прошлого поколения (P1-4).
+    _probingPrimary = null;
+    _probingMirrors.clear();
     if (!wasOnMirror || changedContour) {
       Logs().w(
         '[failover] $host недоступен для соединения — контур ${resolvedCid ?? "mirror"}',
@@ -337,13 +474,76 @@ abstract final class FailoverState {
   }
 
   static void unstick(String host, {String reason = 'primary_probe'}) {
+    // Ответ/проба вспомогательного сервиса снимает ТОЛЬКО его локальную
+    // липкость и никогда не отменяет глобальный Matrix-контур.
+    if (isAuxiliaryHost(host)) {
+      final h = host.toLowerCase();
+      final state = _auxStates[h];
+      if (state != null &&
+          (state.stickyUntil != null || state.contourId != null)) {
+        state.stickyUntil = null;
+        state.contourId = null;
+        state.generation++;
+        Logs().i('[failover] $host (aux) снова доступен — основной адрес');
+      }
+      return;
+    }
     if (_contourStickyUntil != null || _activeContourId != null) {
       _contourStickyUntil = null;
       _activeContourId = null;
+      _globalGeneration++;
       Logs().i('[failover] $host снова доступен — основной контур');
       _recordSwitch('to_primary', reason: reason);
       onStateChanged?.call();
     }
+  }
+
+  static ({int global, int aux}) generationForHost(String host) {
+    final auxGen = isAuxiliaryHost(host)
+        ? (_auxStates[host.toLowerCase()]?.generation ?? 0)
+        : 0;
+    return (global: _globalGeneration, aux: auxGen);
+  }
+
+  /// Единая single-flight проба primary-хоста, привязанная к текущему поколению
+  /// и хосту (P1-4): сброс при `stick()`/`onNetworkChanged()` гарантирует, что
+  /// новый stagger никогда не примет устаревшую in-flight пробу за актуальную.
+  static Future<bool> checkPrimaryAlive(String host) {
+    final gen = generationForHost(host);
+    if (isAuxiliaryHost(host)) {
+      final h = host.toLowerCase();
+      final state = _auxStates.putIfAbsent(h, _AuxHostFailoverState.new);
+      final existing = state.probingPrimary;
+      if (existing != null && state.probingGeneration == gen) return existing;
+      state.probingGeneration = gen;
+      final probe = state.probingPrimary = probePrimary(h)
+          .catchError((_) => false);
+      probe.whenComplete(() {
+        if (identical(state.probingPrimary, probe)) {
+          state.probingPrimary = null;
+          state.probingGeneration = null;
+        }
+      });
+      return probe;
+    }
+    final existing = _probingPrimary;
+    if (existing != null &&
+        _probingPrimaryHost == host &&
+        _probingPrimaryGen == gen) {
+      return existing;
+    }
+    _probingPrimaryHost = host;
+    _probingPrimaryGen = gen;
+    final probe = _probingPrimary = probePrimary(host)
+        .catchError((_) => false);
+    probe.whenComplete(() {
+      if (identical(_probingPrimary, probe)) {
+        _probingPrimary = null;
+        _probingPrimaryHost = null;
+        _probingPrimaryGen = null;
+      }
+    });
+    return probe;
   }
 
   /// Пока на зеркале (в режиме `auto`) — фоновая проба основного контура,
@@ -354,40 +554,91 @@ abstract final class FailoverState {
       return;
     }
     final now = clock();
-    if (_probingPrimary != null) return;
+    if (isAuxiliaryHost(host)) {
+      // Если Matrix-контур глобально на зеркале, вспомогательный хост
+      // подчиняется глобальному контуру; локально пробуем только если он сам
+      // застрял на зеркале при здоровом Matrix.
+      if (isOnMirror || !_isAuxOnMirror(host)) return;
+      final h = host.toLowerCase();
+      final state = _auxStates[h];
+      if (state == null) return;
+      if (!force && state.probingPrimary != null) return;
+      if (!force && now - state.lastProbeAt < probeEvery.inMilliseconds) return;
+      state.lastProbeAt = now;
+      final gen = generationForHost(h);
+      final reason = force ? 'net_change' : 'primary_probe';
+      if (force) state.probingPrimary = null;
+      final probe = checkPrimaryAlive(h);
+      probe.then((ok) {
+        if (ok && generationForHost(h) == gen) unstick(h, reason: reason);
+      }, onError: (_) {});
+      return;
+    }
+
+    if (!force && _probingPrimary != null) return;
     if (!force && now - _lastProbeAt < probeEvery.inMilliseconds) return;
     _lastProbeAt = now;
     final target = _lastPrimaryHost ?? host;
+    final gen = generationForHost(target);
     final reason = force ? 'net_change' : 'primary_probe';
-    final probe = _probingPrimary = probePrimary(target);
-    probe
-        .then((ok) {
-          if (ok) unstick(target, reason: reason);
-        }, onError: (_) {})
-        .whenComplete(() => _probingPrimary = null);
+    if (force) _probingPrimary = null;
+    final probe = checkPrimaryAlive(target);
+    probe.then((ok) {
+      if (ok && generationForHost(target) == gen) {
+        unstick(target, reason: reason);
+      }
+    }, onError: (_) {});
   }
 
-  /// Вызывается при смене сети (Wi-Fi ↔ LTE): если сейчас на белом контуре,
-  /// немедленно перепроверяем доступность Selectel, чтобы не залипать на VK.
+  /// Вызывается при смене сети (Wi-Fi ↔ LTE): инвалидирует устаревшие пробы
+  /// (включая in-flight ссылки — P1-3) и немедленно перепроверяет доступность
+  /// Selectel, чтобы не залипать на VK.
   static void onNetworkChanged() {
     if (_modeOverride != ContourModeOverride.auto ||
         _webLockedContourId != null) {
       return;
     }
-    if (!isOnMirror) return;
-    final host = _lastPrimaryHost ?? 'synapse.liza.laba.prodamus.tech';
-    maybeProbePrimary(host, force: true);
+    _globalGeneration++;
+    _probingPrimary = null;
+    _probingMirrors.clear();
+    for (final aux in _auxStates.values) {
+      aux.generation++;
+      aux.probingPrimary = null;
+    }
+    if (isOnMirror) {
+      final host = _lastPrimaryHost ?? 'synapse.liza.laba.prodamus.tech';
+      maybeProbePrimary(host, force: true);
+    } else {
+      for (final auxHost in List<String>.from(_auxStates.keys)) {
+        if (_isAuxOnMirror(auxHost)) {
+          maybeProbePrimary(auxHost, force: true);
+        }
+      }
+    }
   }
 
-  /// Single-flight проба одного зеркального хоста.
-  static Future<bool> checkMirrorAlive(String aliasHost) {
-    final existing = _probingMirrors[aliasHost];
+  /// Single-flight проба одного зеркального хоста (с учётом типа сервиса).
+  static Future<bool> checkMirrorAlive(
+    String aliasHost, {
+    String? canonicalPrimaryHost,
+  }) {
+    final isAux =
+        canonicalPrimaryHost != null && isAuxiliaryHost(canonicalPrimaryHost);
+    final key = isAux ? '$aliasHost|aux:$canonicalPrimaryHost' : aliasHost;
+    final existing = _probingMirrors[key];
     if (existing != null) return existing;
-    final future = _probingMirrors[aliasHost] = probeMirror(aliasHost)
+    final future = _probingMirrors[key] = (isAux &&
+                identical(probeMirror, _probeMirror)
+            ? _probeAuxHost(
+                aliasHost,
+                canonicalPrimaryHost: canonicalPrimaryHost,
+                timeout: staggerProbeTimeout,
+              )
+            : probeMirror(aliasHost))
         .catchError((_) => false);
     future.whenComplete(() {
-      if (identical(_probingMirrors[aliasHost], future)) {
-        _probingMirrors.remove(aliasHost);
+      if (identical(_probingMirrors[key], future)) {
+        _probingMirrors.remove(key);
       }
     });
     return future;
@@ -395,10 +646,14 @@ abstract final class FailoverState {
 
   /// Перебирает кандидатов в порядке приоритета и возвращает первый живой.
   static Future<MirrorCandidate?> findAliveCandidate(
-    List<MirrorCandidate> candidates,
-  ) async {
+    List<MirrorCandidate> candidates, {
+    String? canonicalPrimaryHost,
+  }) async {
     for (final candidate in candidates) {
-      final ok = await checkMirrorAlive(candidate.host);
+      final ok = await checkMirrorAlive(
+        candidate.host,
+        canonicalPrimaryHost: canonicalPrimaryHost,
+      );
       if (ok) return candidate;
     }
     return null;
@@ -437,12 +692,72 @@ abstract final class FailoverState {
     }
   }
 
-  static Future<bool> _probePrimary(String host) async {
+  /// Валидатор ответа health-пробы вспомогательного API-сервиса (P2-4):
+  /// строгий HTTP 200 JSON-контракт сервисов Лизы (`{"status": "ok"|"healthy"}`
+  /// или `{"ok": true}` без ключа `error`). Произвольный текст, HTML-заглушки
+  /// и JSON с ключом `error` (в т.ч. `null`) отклоняются.
+  static bool isValidAuxProbeResponse(http.Response response) {
+    if (response.statusCode != 200) return false;
+    final contentType =
+        (response.headers['content-type'] ?? '').toLowerCase();
+    if (contentType.contains('text/html')) return false;
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) return false;
+      if (decoded.containsKey('error')) return false;
+      if (decoded['ok'] == true) return true;
+      final status = decoded['status'];
+      if (status is String) {
+        return const {'ok', 'healthy'}.contains(status.trim().toLowerCase());
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> _probeAuxHost(
+    String host, {
+    required String canonicalPrimaryHost,
+    required Duration timeout,
+  }) async {
+    final uri = EndpointSource.probeUriForHostOrNull(
+      host,
+      canonicalPrimaryHost: canonicalPrimaryHost,
+    );
+    if (uri == null) return false;
     final client = CustomHttpClient.probeTransport();
     try {
-      final response = await client
-          .get(Uri.https(host, '/_matrix/client/versions'))
-          .timeout(probeTimeout);
+      final response = await sendBackgroundHttpRequest(
+        client: client,
+        method: 'GET',
+        url: uri,
+        timeout: timeout,
+      );
+      return isValidAuxProbeResponse(response);
+    } catch (_) {
+      return false;
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<bool> _probePrimary(String host) async {
+    if (isAuxiliaryHost(host)) {
+      return _probeAuxHost(
+        host,
+        canonicalPrimaryHost: host,
+        timeout: probeTimeout,
+      );
+    }
+    final client = CustomHttpClient.probeTransport();
+    try {
+      final response = await sendBackgroundHttpRequest(
+        client: client,
+        method: 'GET',
+        url: Uri.https(host, '/_matrix/client/versions'),
+        timeout: probeTimeout,
+      );
       return isValidVersionsResponse(response);
     } catch (_) {
       return false;
@@ -454,9 +769,12 @@ abstract final class FailoverState {
   static Future<bool> _probeMirror(String aliasHost) async {
     final client = CustomHttpClient.probeTransport();
     try {
-      final response = await client
-          .get(Uri.https(aliasHost, '/_matrix/client/versions'))
-          .timeout(staggerProbeTimeout);
+      final response = await sendBackgroundHttpRequest(
+        client: client,
+        method: 'GET',
+        url: Uri.https(aliasHost, '/_matrix/client/versions'),
+        timeout: staggerProbeTimeout,
+      );
       return isValidVersionsResponse(response);
     } catch (_) {
       return false;
@@ -471,18 +789,33 @@ abstract final class FailoverState {
     _activeContourId = null;
     _lastPrimaryHost = null;
     _lastProbeAt = 0;
+    _globalGeneration = 0;
     _probingPrimary = null;
+    _probingPrimaryHost = null;
+    _probingPrimaryGen = null;
+    _auxStates.clear();
     _probingMirrors.clear();
     _bothDown.clear();
     _modeOverride = ContourModeOverride.auto;
     _webLockedContourId = null;
     onStateChanged = null;
     staggerDelay = const Duration(seconds: 3);
+    reverseStaggerDelay = const Duration(milliseconds: 1500);
+    sendHeaderDeadline = const Duration(seconds: 8);
     staggerProbeTimeout = const Duration(seconds: 3);
     clock = () => DateTime.now().millisecondsSinceEpoch;
     probePrimary = _probePrimary;
     probeMirror = _probeMirror;
   }
+}
+
+class _AuxHostFailoverState {
+  int? stickyUntil;
+  String? contourId;
+  int lastProbeAt = 0;
+  int generation = 0;
+  Future<bool>? probingPrimary;
+  ({int global, int aux})? probingGeneration;
 }
 
 /// Контурный роутер переключения «обычный Selectel ↔ белый контур VK Cloud»
@@ -509,33 +842,72 @@ class FailoverRoutingHttpClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final host = request.url.host;
+    final startedAt = FailoverState.clock();
+    // Единый абсолютный дедлайн на логическую отправку PUT /send (P1-5):
+    // первичный + резервные кандидаты делят общий бюджет, не умножая его на N.
+    final deadlineAtMs =
+        isMatrixSendRequest(request) &&
+            FailoverState.sendHeaderDeadline > Duration.zero
+        ? startedAt + FailoverState.sendHeaderDeadline.inMilliseconds
+        : null;
+
     final candidates = _isEnabled ? EndpointSource.aliasesFor(host) : const <MirrorCandidate>[];
-    if (candidates.isEmpty) return _inner.send(request);
+    if (candidates.isEmpty) {
+      return _sendWithOptionalHeaderDeadline(
+        request,
+        deadlineAtMs: deadlineAtMs,
+      );
+    }
 
     final override = FailoverState.modeOverride;
     if (override == ContourModeOverride.forcePrimary) {
-      return _inner.send(request);
+      return _sendWithOptionalHeaderDeadline(
+        request,
+        deadlineAtMs: deadlineAtMs,
+      );
     }
     if (override == ContourModeOverride.forceMirror ||
         FailoverState.isWebMirrorActive) {
       final target = EndpointSource.aliasFor(host) ?? candidates.first.host;
-      return _inner.send(_copy(request, target, request.finalize()));
+      return _sendWithOptionalHeaderDeadline(
+        _copy(request, target, request.finalize()),
+        deadlineAtMs: deadlineAtMs,
+      );
     }
 
     final body = _ReplayableBody(request.finalize());
     final viaAlias = FailoverState.onAlias(host);
+    final routeGen = FailoverState.generationForHost(host);
     if (viaAlias) FailoverState.maybeProbePrimary(host);
-    final startedAt = FailoverState.clock();
 
     if (!viaAlias && FailoverState.staggerDelay > Duration.zero) {
-      return _sendPrimaryWithStagger(request, host, candidates, body, startedAt);
+      return _sendPrimaryWithStagger(
+        request,
+        host,
+        candidates,
+        body,
+        startedAt,
+        routeGen: routeGen,
+        deadlineAtMs: deadlineAtMs,
+      );
     }
 
     if (viaAlias) {
       final activeAlias = EndpointSource.aliasFor(host) ?? candidates.first.host;
+      if (FailoverState.reverseStaggerDelay > Duration.zero) {
+        return _sendMirrorWithReverseStagger(
+          request,
+          host,
+          activeAlias,
+          body,
+          routeGen: routeGen,
+          deadlineAtMs: deadlineAtMs,
+        );
+      }
       try {
-        final response = await _inner.send(
+        final response = await _sendWithOptionalHeaderDeadline(
           _copy(request, activeAlias, body.attempt()),
+          deadlineAtMs: deadlineAtMs,
         );
         FailoverState.answered(host);
         return response;
@@ -545,10 +917,16 @@ class FailoverRoutingHttpClient extends http.BaseClient {
           rethrow;
         }
         try {
-          final response = await _inner.send(
+          final response = await _sendWithOptionalHeaderDeadline(
             _copy(request, host, body.attempt()),
+            deadlineAtMs: deadlineAtMs,
           );
-          FailoverState.unstick(host, reason: 'mirror_down');
+          if (_isHealthyResponseForStick(response) &&
+              FailoverState.generationForHost(host) == routeGen &&
+              FailoverState.modeOverride == ContourModeOverride.auto &&
+              !FailoverState.isWebMirrorActive) {
+            FailoverState.unstick(host, reason: 'mirror_down');
+          }
           FailoverState.answered(host);
           return response;
         } catch (e2) {
@@ -561,7 +939,10 @@ class FailoverRoutingHttpClient extends http.BaseClient {
 
     // Последовательный режим (staggerDelay == 0).
     try {
-      final response = await _inner.send(_copy(request, host, body.attempt()));
+      final response = await _sendWithOptionalHeaderDeadline(
+        _copy(request, host, body.attempt()),
+        deadlineAtMs: deadlineAtMs,
+      );
       FailoverState.answered(host);
       return response;
     } catch (e) {
@@ -576,8 +957,242 @@ class FailoverRoutingHttpClient extends http.BaseClient {
         body,
         startedAt,
         e,
+        routeGen: routeGen,
+        deadlineAtMs: deadlineAtMs,
       );
     }
+  }
+
+  /// Не закрепляем маршрут/контур по ошибочному HTTP-ответу зеркала (5xx или
+  /// 404 — сломанный апстрим/прокси не должен прибивать контур на 10 минут).
+  static bool _isHealthyResponseForStick(http.StreamedResponse response) =>
+      response.statusCode < 500 && response.statusCode != 404;
+
+  static final RegExp _matrixSendPathRe = RegExp(
+    r'^/_matrix/client/(?:v3|r0)/rooms/[^/]+/send/[^/]+/[^/]+$',
+  );
+
+  /// Является ли запрос отправкой Matrix-события (`PUT /rooms/.../send/.../<txnId>`).
+  @visibleForTesting
+  static bool isMatrixSendRequest(http.BaseRequest request) =>
+      request.method == 'PUT' && _matrixSendPathRe.hasMatch(request.url.path);
+
+  /// Для `PUT /send` ограничивает время ожидания HTTP-заголовков общим
+  /// абсолютным дедлайном [deadlineAtMs] через физическую отмену `abortTrigger`,
+  /// чтобы зависший сокет не держал очередь комнаты 30+ с.
+  Future<http.StreamedResponse> _sendWithOptionalHeaderDeadline(
+    http.BaseRequest request, {
+    int? deadlineAtMs,
+  }) {
+    if (deadlineAtMs == null || !isMatrixSendRequest(request)) {
+      return _inner.send(request);
+    }
+    final remainingMs = deadlineAtMs - FailoverState.clock();
+    if (remainingMs <= 0) {
+      return Future<http.StreamedResponse>.error(
+        TimeoutException(
+          'Matrix send header deadline exceeded',
+          FailoverState.sendHeaderDeadline,
+        ),
+      );
+    }
+    final remaining = Duration(milliseconds: remainingMs);
+
+    final abort = Completer<void>();
+    final callerAbort = request is http.Abortable ? request.abortTrigger : null;
+    if (callerAbort != null) {
+      unawaited(
+        callerAbort.then((_) {
+          if (!abort.isCompleted) abort.complete();
+        }, onError: (_) {}),
+      );
+    }
+
+    final wrapped = _copy(
+      request,
+      request.url.host,
+      request.finalize(),
+      abortTrigger: abort.future,
+    );
+    final result = Completer<http.StreamedResponse>();
+    var timedOut = false;
+    final timer = Timer(remaining, () {
+      timedOut = true;
+      if (!abort.isCompleted) abort.complete();
+      if (!result.isCompleted) {
+        result.completeError(
+          TimeoutException('Matrix send header deadline exceeded', remaining),
+        );
+      }
+    });
+
+    unawaited(
+      _inner.send(wrapped).then(
+        (resp) {
+          timer.cancel();
+          if (timedOut || result.isCompleted) {
+            final sub = resp.stream.listen((_) {}, onError: (_) {});
+            unawaited(sub.cancel().catchError((_) {}));
+            return;
+          }
+          result.complete(resp);
+        },
+        onError: (Object e, StackTrace st) {
+          timer.cancel();
+          if (!result.isCompleted) {
+            result.completeError(e, st);
+          }
+        },
+      ),
+    );
+    return result.future;
+  }
+
+  static bool _routeUnchanged(
+    String host,
+    ({int global, int aux}) routeGen,
+  ) =>
+      FailoverState.generationForHost(host) == routeGen &&
+      FailoverState.modeOverride == ContourModeOverride.auto &&
+      !FailoverState.isWebMirrorActive;
+
+  /// Обратный stagger (`mirror → primary`): пока клиент на зеркале, если
+  /// безопасный запрос (GET/HEAD или ещё не начавший передавать тело) висит на
+  /// зеркале дольше [FailoverState.reverseStaggerDelay], проверяем primary через
+  /// single-flight и при неизменном поколении маршрута возвращаемся на primary.
+  Future<http.StreamedResponse> _sendMirrorWithReverseStagger(
+    http.BaseRequest request,
+    String host,
+    String activeAlias,
+    _ReplayableBody body, {
+    required ({int global, int aux}) routeGen,
+    int? deadlineAtMs,
+  }) async {
+    final mirrorAbort = Completer<void>();
+    final callerAbort = request is http.Abortable ? request.abortTrigger : null;
+    if (callerAbort != null) {
+      unawaited(
+        callerAbort.then((_) {
+          if (!mirrorAbort.isCompleted) mirrorAbort.complete();
+        }, onError: (_) {}),
+      );
+    }
+
+    final result = Completer<http.StreamedResponse>();
+    var mirrorDone = false;
+    var switchedBack = false;
+
+    final mirrorFuture = _sendWithOptionalHeaderDeadline(
+      _copy(request, activeAlias, body.attempt(), abortTrigger: mirrorAbort.future),
+      deadlineAtMs: deadlineAtMs,
+    );
+
+    final timer = Timer(FailoverState.reverseStaggerDelay, () async {
+      if (mirrorDone || result.isCompleted) return;
+      if (FailoverState.modeOverride != ContourModeOverride.auto ||
+          FailoverState.isWebMirrorActive) {
+        return;
+      }
+      // Если поколение изменилось из-за того, что фоновая проба УЖЕ вернула
+      // маршрут на primary (`!onAlias(host)`), мы не должны бросать зависший
+      // запрос на мёртвом зеркале — переотправляем его на primary. Но если
+      // поколение изменилось из-за нового `stick()` или смены сети и мы всё
+      // ещё на зеркале, устаревший stagger отменяется (P1-4).
+      final alreadyBackOnPrimary = !FailoverState.onAlias(host);
+      if (!alreadyBackOnPrimary && !_routeUnchanged(host, routeGen)) return;
+      if (!_safeForStaggerAbort(request, body)) return;
+      // Штатный long-poll `/sync` может законно ждать до 30 с на живом зеркале.
+      if (!alreadyBackOnPrimary && isLongPollSyncRequest(request)) {
+        final mirrorAlive = await FailoverState.checkMirrorAlive(
+          activeAlias,
+          canonicalPrimaryHost: host,
+        );
+        if (mirrorAlive ||
+            mirrorDone ||
+            result.isCompleted ||
+            (!_routeUnchanged(host, routeGen) && FailoverState.onAlias(host))) {
+          return;
+        }
+      }
+
+      if (!alreadyBackOnPrimary) {
+        var primaryAlive = false;
+        try {
+          primaryAlive = await FailoverState.checkPrimaryAlive(host);
+        } catch (_) {}
+        if (!primaryAlive || mirrorDone || result.isCompleted) return;
+        if (FailoverState.modeOverride != ContourModeOverride.auto ||
+            FailoverState.isWebMirrorActive) {
+          return;
+        }
+        if (!_routeUnchanged(host, routeGen) && FailoverState.onAlias(host)) {
+          return;
+        }
+      }
+      if (!_safeForStaggerAbort(request, body)) return;
+
+      switchedBack = true;
+      if (!mirrorAbort.isCompleted) mirrorAbort.complete();
+      try {
+        final resp = await _sendWithOptionalHeaderDeadline(
+          _copy(request, host, body.attempt()),
+          deadlineAtMs: deadlineAtMs,
+        );
+        if (_isHealthyResponseForStick(resp) && _routeUnchanged(host, routeGen)) {
+          FailoverState.unstick(host, reason: 'mirror_stagger');
+        }
+        FailoverState.answered(host);
+        if (!result.isCompleted) result.complete(resp);
+      } catch (e, st) {
+        body.dispose();
+        if (isConnectFailure(e)) FailoverState.bothDown(host);
+        if (!result.isCompleted) result.completeError(e, st);
+      }
+    });
+
+    unawaited(
+      mirrorFuture.then(
+        (resp) {
+          mirrorDone = true;
+          timer.cancel();
+          if (switchedBack || result.isCompleted) {
+            final sub = resp.stream.listen((_) {}, onError: (_) {});
+            unawaited(sub.cancel().catchError((_) {}));
+            return;
+          }
+          FailoverState.answered(host);
+          result.complete(resp);
+        },
+        onError: (Object e, StackTrace st) async {
+          mirrorDone = true;
+          timer.cancel();
+          if (switchedBack || result.isCompleted) return;
+          if (!_safeToRetry(e, body)) {
+            body.dispose();
+            result.completeError(e, st);
+            return;
+          }
+          try {
+            final resp = await _sendWithOptionalHeaderDeadline(
+              _copy(request, host, body.attempt()),
+              deadlineAtMs: deadlineAtMs,
+            );
+            if (_isHealthyResponseForStick(resp) &&
+                _routeUnchanged(host, routeGen)) {
+              FailoverState.unstick(host, reason: 'mirror_down');
+            }
+            FailoverState.answered(host);
+            if (!result.isCompleted) result.complete(resp);
+          } catch (e2, st2) {
+            body.dispose();
+            if (isConnectFailure(e2)) FailoverState.bothDown(host);
+            if (!result.isCompleted) result.completeError(e2, st2);
+          }
+        },
+      ),
+    );
+
+    return result.future;
   }
 
   Future<http.StreamedResponse> _tryCandidatesAfterPrimaryFail(
@@ -586,23 +1201,29 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     List<MirrorCandidate> candidates,
     _ReplayableBody body,
     int startedAt,
-    Object primaryError,
-  ) async {
+    Object primaryError, {
+    required ({int global, int aux}) routeGen,
+    int? deadlineAtMs,
+  }) async {
     var lastError = primaryError;
     StackTrace? lastStack;
     for (final candidate in candidates) {
       final switchDecisionMs = FailoverState.clock() - startedAt;
       try {
-        final resp = await _inner.send(
+        final resp = await _sendWithOptionalHeaderDeadline(
           _copy(request, candidate.host, body.attempt()),
+          deadlineAtMs: deadlineAtMs,
         );
-        FailoverState.stick(
-          host,
-          contourId: candidate.contourId,
-          reason: 'connect_fail',
-          switchMs: switchDecisionMs,
-          errClass: netErrorClass(primaryError),
-        );
+        if (_isHealthyResponseForStick(resp) &&
+            _routeUnchanged(host, routeGen)) {
+          FailoverState.stick(
+            host,
+            contourId: candidate.contourId,
+            reason: 'connect_fail',
+            switchMs: switchDecisionMs,
+            errClass: netErrorClass(primaryError),
+          );
+        }
         FailoverState.answered(host);
         return resp;
       } catch (e, st) {
@@ -629,8 +1250,10 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     String host,
     List<MirrorCandidate> candidates,
     _ReplayableBody body,
-    int startedAt,
-  ) async {
+    int startedAt, {
+    required ({int global, int aux}) routeGen,
+    int? deadlineAtMs,
+  }) async {
     final primaryAbort = Completer<void>();
     final callerAbort = request is http.Abortable ? request.abortTrigger : null;
     if (callerAbort != null) {
@@ -645,44 +1268,63 @@ class FailoverRoutingHttpClient extends http.BaseClient {
     var primaryDone = false;
     var switchedByStagger = false;
 
-    final primaryFuture = _inner.send(
+    final primaryFuture = _sendWithOptionalHeaderDeadline(
       _copy(request, host, body.attempt(), abortTrigger: primaryAbort.future),
+      deadlineAtMs: deadlineAtMs,
     );
 
     final timer = Timer(FailoverState.staggerDelay, () async {
       if (primaryDone || result.isCompleted) return;
+      if (!_routeUnchanged(host, routeGen)) return;
       if (!_safeForStaggerAbort(request, body)) return;
 
       // Штатный long-poll `/sync?timeout=30000&since=...` законно ждёт
       // события до 30 с при полностью здоровом primary (LABA-3372). Прежде чем
       // рвать такой запрос и уводить весь клиент на зеркало, проверяем сам
-      // primary: если он отвечает `/versions` — long-poll жив, не трогаем.
+      // primary через single-flight: если отвечает — long-poll жив, не трогаем.
       if (isLongPollSyncRequest(request)) {
         var primaryAlive = false;
         try {
-          primaryAlive = await FailoverState.probePrimary(host);
+          primaryAlive = await FailoverState.checkPrimaryAlive(host);
         } catch (_) {}
-        if (primaryAlive || primaryDone || result.isCompleted) return;
+        if (primaryAlive ||
+            primaryDone ||
+            result.isCompleted ||
+            !_routeUnchanged(host, routeGen)) {
+          return;
+        }
       }
 
-      final alive = await FailoverState.findAliveCandidate(candidates);
-      if (alive == null || primaryDone || result.isCompleted) return;
+      final alive = await FailoverState.findAliveCandidate(
+        candidates,
+        canonicalPrimaryHost: host,
+      );
+      if (alive == null ||
+          primaryDone ||
+          result.isCompleted ||
+          !_routeUnchanged(host, routeGen)) {
+        return;
+      }
       if (!_safeForStaggerAbort(request, body)) return;
 
       switchedByStagger = true;
       final switchDecisionMs = FailoverState.clock() - startedAt;
       if (!primaryAbort.isCompleted) primaryAbort.complete();
       try {
-        final resp = await _inner.send(
+        final resp = await _sendWithOptionalHeaderDeadline(
           _copy(request, alive.host, body.attempt()),
+          deadlineAtMs: deadlineAtMs,
         );
-        FailoverState.stick(
-          host,
-          contourId: alive.contourId,
-          reason: 'staggered_probe',
-          switchMs: switchDecisionMs,
-          errClass: 'timeout',
-        );
+        if (_isHealthyResponseForStick(resp) &&
+            _routeUnchanged(host, routeGen)) {
+          FailoverState.stick(
+            host,
+            contourId: alive.contourId,
+            reason: 'staggered_probe',
+            switchMs: switchDecisionMs,
+            errClass: 'timeout',
+          );
+        }
         FailoverState.answered(host);
         if (!result.isCompleted) result.complete(resp);
       } catch (e, st) {
@@ -698,7 +1340,8 @@ class FailoverRoutingHttpClient extends http.BaseClient {
           primaryDone = true;
           timer.cancel();
           if (switchedByStagger || result.isCompleted) {
-            unawaited(resp.stream.drain<void>().catchError((_) {}));
+            final sub = resp.stream.listen((_) {}, onError: (_) {});
+            unawaited(sub.cancel().catchError((_) {}));
             return;
           }
           FailoverState.answered(host);
@@ -721,6 +1364,8 @@ class FailoverRoutingHttpClient extends http.BaseClient {
               body,
               startedAt,
               e,
+              routeGen: routeGen,
+              deadlineAtMs: deadlineAtMs,
             );
             if (!result.isCompleted) result.complete(resp);
           } catch (e2, st2) {
@@ -814,6 +1459,10 @@ class FailoverRoutingHttpClient extends http.BaseClient {
 }
 
 /// Тело запроса, которое можно отдать второй попытке (буфер ≤ 2 МБ).
+///
+/// Изолирует поколения попыток (`_attemptGen`, P1-5): если старый транспорт
+/// поздно подписывается на отозванный `attempt()` после переключения маршрута,
+/// его контроллер немедленно закрывается и не вмешивается в новую попытку.
 class _ReplayableBody {
   _ReplayableBody(this._source);
 
@@ -825,6 +1474,7 @@ class _ReplayableBody {
   bool _overflow = false;
   bool _done = false;
   bool listened = false;
+  int _attemptGen = 0;
   StreamSubscription<List<int>>? _sub;
   StreamController<List<int>>? _current;
 
@@ -832,23 +1482,42 @@ class _ReplayableBody {
 
   Stream<List<int>> attempt() {
     _hold(true);
-    final replay = listened;
+    final prev = _current;
+    _current = null;
+    if (prev != null && !prev.isClosed && prev.hasListener) {
+      unawaited(prev.close());
+    }
+    final myGen = ++_attemptGen;
     var paused = false;
     late final StreamController<List<int>> c;
     c = StreamController<List<int>>(
       sync: true,
       onListen: () {
+        // Поздняя подписка старого транспорта после переключения маршрута:
+        // не трогаем общий источник и завершаем отозванный поток чисто.
+        if (myGen != _attemptGen) {
+          if (!c.isClosed) unawaited(c.close());
+          return;
+        }
+        final replay = listened;
         listened = true;
+        _current = c;
         if (replay) _read.forEach(c.add);
         if (_done) {
-          c.close();
+          if (!c.isClosed) unawaited(c.close());
         } else if (_sub == null) {
           _sub = _source.listen(
             _onData,
-            onError: (Object e, StackTrace st) => _current?.addError(e, st),
+            onError: (Object e, StackTrace st) {
+              if (_current != null && !_current!.isClosed) {
+                _current!.addError(e, st);
+              }
+            },
             onDone: () {
               _done = true;
-              _current?.close();
+              if (_current != null && !_current!.isClosed) {
+                unawaited(_current!.close());
+              }
             },
           );
         } else {
@@ -856,15 +1525,22 @@ class _ReplayableBody {
         }
       },
       onPause: () {
-        paused = true;
-        _sub?.pause();
+        if (identical(_current, c)) {
+          paused = true;
+          _sub?.pause();
+        }
       },
       onResume: () {
-        paused = false;
-        _sub?.resume();
+        if (identical(_current, c)) {
+          paused = false;
+          _sub?.resume();
+        }
       },
       onCancel: () {
-        if (identical(_current, c)) _hold(true);
+        if (identical(_current, c)) {
+          _current = null;
+          _hold(true);
+        }
         if (paused) _sub?.resume();
       },
     );
@@ -881,7 +1557,15 @@ class _ReplayableBody {
     hold ? sub.pause() : sub.resume();
   }
 
-  void dispose() => _sub?.cancel();
+  void dispose() {
+    _attemptGen++;
+    final prev = _current;
+    _current = null;
+    if (prev != null && !prev.isClosed && prev.hasListener) {
+      unawaited(prev.close());
+    }
+    _sub?.cancel();
+  }
 
   void _onData(List<int> chunk) {
     if (!_overflow) {
@@ -893,7 +1577,10 @@ class _ReplayableBody {
         _read.add(chunk);
       }
     }
-    _current?.add(chunk);
+    final cur = _current;
+    if (cur != null && !cur.isClosed) {
+      cur.add(chunk);
+    }
   }
 }
 

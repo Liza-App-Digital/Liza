@@ -53,8 +53,12 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
     private static var badgeObserver: NSObjectProtocol?
     private static func observeBadgeBeforeDart() {
         let capture = {
-            PrimaryBadgeSnapshot.capturePreShown(UIApplication.shared.applicationIconBadgeNumber,
-                                                 defaults: UserDefaults(suiteName: lizaAppGroup()))
+            let group = lizaAppGroup()
+            PrimaryBadgeSnapshot.capturePreShown(
+                UIApplication.shared.applicationIconBadgeNumber,
+                defaults: UserDefaults(suiteName: group),
+                stateFile: PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
+            )
         }
         capture()
         guard badgeObserver == nil else { return }
@@ -167,9 +171,14 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
             // Выход из аккаунта: токен вышедшего не должен оставаться в App Group.
             let args = call.arguments as? [String: Any]
             if let cn = args?["clientName"] as? String {
-                let defaults = UserDefaults(suiteName: lizaAppGroup())
+                let group = lizaAppGroup()
+                let defaults = UserDefaults(suiteName: group)
                 let remaining = (args?["remaining"] as? [String] ?? []).filter { $0 != cn }
-                PrimaryBadgeSnapshot.setClients(remaining, defaults: defaults)
+                PrimaryBadgeSnapshot.setClients(
+                    remaining,
+                    defaults: defaults,
+                    stateFile: PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
+                )
                 ReadBannerSweep.forgetCredentials(clientName: cn, remaining: remaining, defaults: defaults)
             }
             result(true)
@@ -188,7 +197,12 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
             // своим, только если аккаунт ровно один.
             let args = call.arguments as? [String: Any]
             let names = args?["names"] as? [String] ?? []
-            PrimaryBadgeSnapshot.setClients(names, defaults: UserDefaults(suiteName: lizaAppGroup()))
+            let group = lizaAppGroup()
+            PrimaryBadgeSnapshot.setClients(
+                names,
+                defaults: UserDefaults(suiteName: group),
+                stateFile: PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
+            )
             result(true)
         case "clearingDone":
             let args = call.arguments as? [String: Any]
@@ -198,12 +212,20 @@ public class ApnsPushPlugin: NSObject, FlutterPlugin {
             }
             result(true)
         case "badgeDiagnostics":
-            result(PrimaryBadgeSnapshot.diagnostics(defaults: UserDefaults(suiteName: lizaAppGroup())))
+            let group = lizaAppGroup()
+            result(PrimaryBadgeSnapshot.diagnostics(
+                defaults: UserDefaults(suiteName: group),
+                stateFile: PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
+            ))
         case "saveBadgeCount":
             // Клиент-авторитетное число видимых непрочитанных → App Group, откуда
             // его читает NSE при закрытом приложении (вместо сырого counts.unread).
-            result(PrimaryBadgeSnapshot.save(call.arguments as? [String: Any],
-                                             defaults: UserDefaults(suiteName: lizaAppGroup())))
+            let group = lizaAppGroup()
+            result(PrimaryBadgeSnapshot.save(
+                call.arguments as? [String: Any],
+                defaults: UserDefaults(suiteName: group),
+                stateFile: PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
+            ))
         case "listDeliveredBanners":
             DeliveredBanner.list { rows in DispatchQueue.main.async { result(rows) } }
         case "removeReadBanners":

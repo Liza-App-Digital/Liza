@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:share_plus/share_plus.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/utils/company_invite_gate.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/copy_toast.dart';
@@ -32,8 +32,8 @@ abstract class LizaShare {
       return;
     }
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!context.mounted) return;
+    final copied = await copyTextToClipboard(text);
+    if (!context.mounted || !copied) return;
     showCopyToast(
       context,
       L10n.of(context).copiedToClipboard,

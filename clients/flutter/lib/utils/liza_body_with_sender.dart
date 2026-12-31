@@ -1,5 +1,6 @@
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/markdown_links.dart';
 import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 
@@ -90,19 +91,24 @@ String lizaBodyWithSender(
   if (mediaBody != null) {
     return mediaBody;
   }
-  final body = event.calcLocalizedBody(
+  var body = event.calcLocalizedBody(
     i18n,
     hideReply: hideReply,
     hideEdit: hideEdit,
     plaintextBody: plaintextBody,
     removeMarkdown: removeMarkdown,
   );
-  if (!withSenderNamePrefix ||
+  if (event.type != EventTypes.Message ||
       event.redactedBecause != null ||
-      event.type != EventTypes.Message ||
       !_prefixedMessageTypes.contains(event.messageType)) {
     return body;
   }
+  // В цитате SDK оставляет разметку, а в списке чатов может снять только
+  // экранирование. Для правки и копирования нужна полная исходная строка.
+  if (plaintextBody && body.contains(']')) {
+    body = splitMarkdownLinks(body).map((part) => part.text).join();
+  }
+  if (!withSenderNamePrefix) return body;
   final author = event.historyAuthorLabel;
   if (author != null && locals != null) {
     return '${locals.historyImportAuthor(author)}: $body';

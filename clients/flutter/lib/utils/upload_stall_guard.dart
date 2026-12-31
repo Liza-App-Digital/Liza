@@ -4,6 +4,28 @@ import 'package:flutter/foundation.dart';
 
 import 'package:liza/utils/net_error_class.dart';
 
+/// Явная роль медиа-загрузки в рамках одного `txid` (LABA-3440 P0-2):
+/// позволяет отделить прогресс и подтверждение основного файла от превью без
+/// ненадёжных эвристик по размеру.
+enum UploadMediaRole { main, thumbnail }
+
+/// Контекст попытки отправки, пробрасываемый через Zone по всему асинхронному
+/// пути: `StagedMediaSender` → `UploadProgressHttpClient` → `UploadWatch` →
+/// `WebUploadTransport`.
+class UploadZoneContext {
+  const UploadZoneContext({
+    required this.txid,
+    this.attemptId,
+    this.role,
+    this.hasPendingThumbnail = false,
+  });
+
+  final String txid;
+  final int? attemptId;
+  final UploadMediaRole? role;
+  final bool hasPendingThumbnail;
+}
+
 /// Сторож простоя заливки медиа (LABA-3012, `RL-upload-stall-guard`).
 ///
 /// Ни один слой ниже не ограничивает простой ОТДАЧИ тела: `connectionTimeout`
@@ -43,6 +65,7 @@ abstract final class UploadStallGuard {
   static const waitingHold = Duration(seconds: 3);
 
   static const _txidKey = #lizaSendTxid;
+  static const _contextKey = #lizaSendContext;
   static const _maxStats = 200;
 
   @visibleForTesting
@@ -63,13 +86,49 @@ abstract final class UploadStallGuard {
   /// «начать заново» (true).
   static Stream<StallAbort> get onStallAbort => _stallAborts.stream;
 
+  static UploadZoneContext? get currentContext {
+    final value = Zone.current[_contextKey];
+    return value is UploadZoneContext ? value : null;
+  }
+
   static String? get currentTxid {
+    final ctx = currentContext;
+    if (ctx != null) return ctx.txid;
     final value = Zone.current[_txidKey];
     return value is String ? value : null;
   }
 
+  static int? get currentAttemptId => currentContext?.attemptId;
+
+  static UploadMediaRole? get currentMediaRole => currentContext?.role;
+
+  static bool get currentHasPendingThumbnail =>
+      currentContext?.hasPendingThumbnail ?? false;
+
   static Future<T> runWithTxid<T>(String txid, Future<T> Function() body) =>
-      runZoned(body, zoneValues: {_txidKey: txid});
+      runWithContext(txid: txid, body: body);
+
+  /// Запустить асинхронную операцию с явным контекстом попытки и роли медиа
+  /// (LABA-3440 P0-1/P0-2). Если `attemptId` не задан — наследует его из
+  /// родительской zone с тем же `txid`.
+  static Future<T> runWithContext<T>({
+    required String txid,
+    int? attemptId,
+    UploadMediaRole? role,
+    bool hasPendingThumbnail = false,
+    required Future<T> Function() body,
+  }) {
+    final parent = currentContext;
+    final resolvedAttemptId =
+        attemptId ?? (parent?.txid == txid ? parent?.attemptId : null);
+    final ctx = UploadZoneContext(
+      txid: txid,
+      attemptId: resolvedAttemptId,
+      role: role,
+      hasPendingThumbnail: hasPendingThumbnail,
+    );
+    return runZoned(body, zoneValues: {_txidKey: txid, _contextKey: ctx});
+  }
 
   static SendNetStats? statsFor(String txid) => _stats[txid];
 
@@ -85,13 +144,31 @@ abstract final class UploadStallGuard {
 
   /// Наблюдение за одной media-заливкой. [txid] null — заливка вне отправки
   /// сообщения (аватар): сторож работает, статистика не копится.
-  static UploadWatch watch({String? txid, int? size}) {
+  static UploadWatch watch({
+    String? txid,
+    int? size,
+    int? attemptId,
+    UploadMediaRole? role,
+    bool hasPendingThumbnail = false,
+  }) {
+    final stats = txid == null ? null : statsOrCreate(txid);
     final watch = UploadWatch._(
       txid,
-      txid == null ? null : statsOrCreate(txid),
+      stats,
       size,
+      attemptId: attemptId,
+      role: role,
+      hasPendingThumbnail: hasPendingThumbnail,
     );
-    if (txid != null) _watches[txid] = watch;
+    if (txid != null) {
+      final previous = _watches[txid];
+      if (previous != null && !identical(previous, watch)) {
+        // Смена активного наблюдателя (новая попытка или превью) —
+        // отменяем таймеры старого, не сбрасывая статус нового.
+        previous._cancelTimers();
+      }
+      _watches[txid] = watch;
+    }
     return watch;
   }
 
@@ -158,7 +235,21 @@ class SendNetStats {
   String? errClass;
   int? httpStatus;
 
-  /// prepare → upload_body → upload_wait → send_event (после 2xx заливки).
+  /// Последний активный attemptId (изоляция поздних колбэков, LABA-3440 P0-1).
+  int? activeAttemptId;
+
+  /// Раздельные отметки наблюдаемости стадий (LABA-3440 P1):
+  /// завершение передачи тела браузером/сокетом, подтверждение MXC и доставка.
+  int? bodyUploadedMs;
+  int? mxcConfirmedMs;
+  int? sentMs;
+
+  /// Исход сверки/компенсации отменённого `PUT /send` (`redacted` / `failed`,
+  /// LABA-3440 AC-45).
+  String? cancelReconcileOutcome;
+
+  /// prepare → upload_body → upload_wait → upload_response → upload_thumbnail
+  /// → send_event (только после валидного подтверждения MXC).
   String phase = 'prepare';
   bool uploadDone = false;
   bool waiting = false;
@@ -168,31 +259,57 @@ class SendNetStats {
   int get uploadAttempts =>
       sizeBytes == null ? 0 : _attemptsBySize[sizeBytes] ?? 0;
 
-  void _startAttempt(int? size) {
+  bool isAttemptAllowed(int? attemptId) {
+    if (attemptId == null || activeAttemptId == null) return true;
+    return attemptId >= activeAttemptId!;
+  }
+
+  void _startAttempt(int? size, {int? attemptId, UploadMediaRole? role}) {
+    if (attemptId != null) {
+      if (activeAttemptId != null && attemptId < activeAttemptId!) return;
+      activeAttemptId = attemptId;
+    }
     requests++;
     if (size != null) {
       _attemptsBySize[size] = (_attemptsBySize[size] ?? 0) + 1;
-      if (sizeBytes == null || size > sizeBytes!) sizeBytes = size;
+      // Для явного thumbnail не перетираем размер основного файла.
+      if (role != UploadMediaRole.thumbnail &&
+          (sizeBytes == null || size > sizeBytes!)) {
+        sizeBytes = size;
+      }
     }
-    phase = 'upload_body';
+    phase = role == UploadMediaRole.thumbnail
+        ? 'upload_thumbnail'
+        : 'upload_body';
   }
 
-  /// Начало upload-попытки в режиме без побайтового стрима (Web — LABA-3374).
-  void recordUploadAttemptStart(int? size) => _startAttempt(size);
+  /// Начало upload-попытки в режиме без побайтового стрима (legacy Web).
+  void recordUploadAttemptStart(int? size, {int? attemptId}) =>
+      _startAttempt(size, attemptId: attemptId);
 
-  /// Ответ upload-попытки в режиме без побайтового стрима (Web — LABA-3374).
+  /// Ответ upload-попытки в режиме без побайтового стрима (legacy Web).
+  /// `uploadDone = true` ставится только при `confirmedMxc == true`
+  /// (после валидации `mxc://` — LABA-3440 P0-4 / AC-30).
   void recordUploadResponse({
     required int status,
     required int elapsedMs,
     int? bytesSent,
+    bool confirmedMxc = false,
+    int? attemptId,
   }) {
+    if (!isAttemptAllowed(attemptId)) return;
     if (elapsedMs > 0) uploadMs += elapsedMs;
     if (status >= 200 && status < 300) {
-      if (bytesSent != null && bytesSent > sentBytesMax) {
-        sentBytesMax = bytesSent;
+      if (confirmedMxc) {
+        if (bytesSent != null && bytesSent > sentBytesMax) {
+          sentBytesMax = bytesSent;
+        }
+        mxcConfirmedMs = UploadStallGuard.clock();
+        uploadDone = true;
+        phase = 'send_event';
+      } else {
+        phase = 'upload_response';
       }
-      uploadDone = true;
-      phase = 'send_event';
     } else if (status >= 400) {
       errors++;
       httpStatus = status;
@@ -201,12 +318,24 @@ class SendNetStats {
     }
   }
 
-  /// Сетевая ошибка upload-попытки в режиме без побайтового стрима (Web).
-  void recordUploadError(Object error, {required int elapsedMs}) {
+  /// Сетевая ошибка upload-попытки в режиме без побайтового стрима (legacy Web).
+  void recordUploadError(
+    Object error, {
+    required int elapsedMs,
+    int? attemptId,
+  }) {
+    if (!isAttemptAllowed(attemptId)) return;
     if (elapsedMs > 0) uploadMs += elapsedMs;
     errors++;
     errClass = netErrorClass(error);
     phase = 'upload_body';
+  }
+
+  /// Фиксация успешной доставки `PUT /send`.
+  void recordSendEventConfirmed({int? attemptId}) {
+    if (!isAttemptAllowed(attemptId)) return;
+    sentMs = UploadStallGuard.clock();
+    phase = 'send_event';
   }
 
   /// Ошибка запроса `PUT /send/…/<txid>` (вне заливки).
@@ -242,10 +371,17 @@ class SendNetStats {
 
 /// Один заход заливки: таймеры простоя, триггер обрыва, учёт байт.
 class UploadWatch {
-  UploadWatch._(this.txid, this.stats, this.size) {
+  UploadWatch._(
+    this.txid,
+    this.stats,
+    this.size, {
+    this.attemptId,
+    this.role,
+    this.hasPendingThumbnail = false,
+  }) {
     _startedAt = UploadStallGuard.clock();
     _lastChunkAt = _startedAt;
-    stats?._startAttempt(size);
+    stats?._startAttempt(size, attemptId: attemptId, role: role);
     _armBodyIdle();
     _armWaiting();
   }
@@ -253,6 +389,9 @@ class UploadWatch {
   final String? txid;
   final SendNetStats? stats;
   final int? size;
+  final int? attemptId;
+  final UploadMediaRole? role;
+  final bool hasPendingThumbnail;
   final _abort = Completer<void>();
   late final int _startedAt;
   late int _lastChunkAt;
@@ -267,8 +406,26 @@ class UploadWatch {
   Future<void> get abortTrigger => _abort.future;
   bool get aborted => _abort.isCompleted;
 
+  /// Принадлежит ли этот наблюдатель активной попытке [txid].
+  /// Поздние колбэки попытки A после старта B возвращают `false` и не могут
+  /// мутировать состояние, таймеры или `waiting` попытки B (LABA-3440 P0-1).
+  bool get _isCurrentAttempt {
+    final id = txid;
+    if (id != null && !identical(UploadStallGuard._watches[id], this)) {
+      return false;
+    }
+    final s = stats;
+    if (s != null &&
+        attemptId != null &&
+        s.activeAttemptId != null &&
+        s.activeAttemptId != attemptId) {
+      return false;
+    }
+    return true;
+  }
+
   void onChunk(int bytes) {
-    if (_ended) return;
+    if (_ended || !_isCurrentAttempt) return;
     final now = UploadStallGuard.clock();
     final gap = now - _lastChunkAt;
     _lastChunkAt = now;
@@ -276,7 +433,9 @@ class UploadWatch {
     final s = stats;
     if (s != null) {
       if (gap > s.uploadStallMs) s.uploadStallMs = gap;
-      if (_sent > s.sentBytesMax) s.sentBytesMax = _sent;
+      if (role != UploadMediaRole.thumbnail && _sent > s.sentBytesMax) {
+        s.sentBytesMax = _sent;
+      }
     }
     _armBodyIdle();
     _armWaiting();
@@ -287,9 +446,19 @@ class UploadWatch {
     if (_ended || _bodyDoneAt != null) return;
     final now = UploadStallGuard.clock();
     _bodyDoneAt = now;
-    stats
-      ?..uploadMs += now - _startedAt
-      ..phase = 'upload_wait';
+    // Тело передано — отменяем таймер «Ждёт сети» и снимаем waiting, чтобы
+    // «Ждёт сети» не конкурировал с фазой «Ожидание сервера» (LABA-3440 P0-4 / AC-19).
+    _waitTimer?.cancel();
+    _waitTimer = null;
+    _clearWaitTimer?.cancel();
+    _clearWaitTimer = null;
+    if (_isCurrentAttempt) {
+      _setWaiting(false);
+      stats
+        ?..uploadMs += now - _startedAt
+        ..bodyUploadedMs = now
+        ..phase = 'upload_wait';
+    }
     final drain = (size ?? 0).clamp(0, UploadStallGuard.drainCapBytes);
     _idleTimer?.cancel();
     _idleTimer = Timer(
@@ -301,8 +470,15 @@ class UploadWatch {
     );
   }
 
+  /// Получены HTTP-заголовки ответа.
+  /// На `2xx` НЕ ставит `uploadDone = true` до валидации `content_uri`
+  /// ([onMxcConfirmed]) — AC-17 / AC-30. На `>= 400` завершает наблюдение.
   void onResponse(int status) {
     if (_ended) return;
+    if (!_isCurrentAttempt) {
+      _end();
+      return;
+    }
     final now = UploadStallGuard.clock();
     final s = stats;
     if (s != null) {
@@ -313,13 +489,41 @@ class UploadWatch {
         s.serverWaitMs = now - bodyDone;
       }
       if (status >= 200 && status < 300) {
-        s
-          ..uploadDone = true
-          ..phase = 'send_event';
+        s.phase = 'upload_response';
       } else if (status >= 400) {
         s.errors++;
         s.httpStatus = status;
         s.errClass = netErrorClass(Object(), httpStatus: status);
+        _end();
+        return;
+      }
+    }
+    if (status < 200 || status >= 300) {
+      _end();
+    } else {
+      // Останавливаем таймеры ожидания ответа, ждём быстрого чтения ~80-байт
+      // JSON и подтверждения MXC в `onMxcConfirmed()` / `onError()`.
+      _cancelTimers();
+      _setWaiting(false);
+    }
+  }
+
+  /// Вызывается ПОСЛЕ строгого парсинга и валидации `mxc://` из тела 2xx ответа.
+  void onMxcConfirmed() {
+    if (_ended) return;
+    if (_isCurrentAttempt) {
+      final s = stats;
+      if (s != null) {
+        s.mxcConfirmedMs = UploadStallGuard.clock();
+        if (role == UploadMediaRole.main && hasPendingThumbnail) {
+          // Основной файл подтверждён, но впереди загрузка превью:
+          // `uploadDone` и `send_event` наступят после превью (P0-2).
+          s.phase = 'upload_thumbnail';
+        } else {
+          s
+            ..uploadDone = true
+            ..phase = 'send_event';
+        }
       }
     }
     _end();
@@ -327,23 +531,31 @@ class UploadWatch {
 
   void onError(Object error) {
     if (_ended) return;
-    final s = stats;
-    if (s != null) {
-      if (_bodyDoneAt == null) {
-        s.uploadMs += UploadStallGuard.clock() - _startedAt;
+    if (_isCurrentAttempt) {
+      final s = stats;
+      if (s != null) {
+        if (_bodyDoneAt == null) {
+          s.uploadMs += UploadStallGuard.clock() - _startedAt;
+        }
+        s.errors++;
+        s.errClass = netErrorClass(error);
       }
-      s.errors++;
-      s.errClass = netErrorClass(error);
     }
+    _end();
+  }
+
+  /// Немедленный обрыв по отмене пользователем (не stall и не manual-restart).
+  void abortForCancel() {
+    if (!_abort.isCompleted) _abort.complete();
     _end();
   }
 
   void _fireAbort({required bool stall}) {
     if (_abort.isCompleted || _ended) return;
-    if (stall) stats?.stallAbort = true;
+    if (stall && _isCurrentAttempt) stats?.stallAbort = true;
     _abort.complete();
     final id = txid;
-    if (id != null) {
+    if (id != null && _isCurrentAttempt) {
       UploadStallGuard._stallAborts.add((txid: id, manual: !stall));
     }
   }
@@ -358,9 +570,10 @@ class UploadWatch {
   }
 
   void _armWaiting() {
-    if (stats == null) return;
+    if (stats == null || _bodyDoneAt != null) return;
     _waitTimer?.cancel();
     _waitTimer = Timer(UploadStallGuard.waitingAfter, () {
+      if (_ended || _bodyDoneAt != null || !_isCurrentAttempt) return;
       final s = stats!;
       _clearWaitTimer?.cancel();
       _clearWaitTimer = null;
@@ -374,6 +587,7 @@ class UploadWatch {
 
   /// Прогресс пошёл — подпись снимаем не раньше [UploadStallGuard.waitingHold].
   void _clearWaitingSoon() {
+    if (!_isCurrentAttempt) return;
     final s = stats;
     if (s == null || !s.waiting || _clearWaitTimer != null) return;
     final shown = UploadStallGuard.clock() - (s._waitingSince ?? 0);
@@ -384,11 +598,12 @@ class UploadWatch {
     }
     _clearWaitTimer = Timer(Duration(milliseconds: left), () {
       _clearWaitTimer = null;
-      _setWaiting(false);
+      if (_isCurrentAttempt) _setWaiting(false);
     });
   }
 
   void _setWaiting(bool value) {
+    if (!_isCurrentAttempt) return;
     final s = stats;
     if (s == null || s.waiting == value) return;
     s.waiting = value;
@@ -398,7 +613,10 @@ class UploadWatch {
   void _end() {
     _ended = true;
     _cancelTimers();
-    _setWaiting(false);
+    final isCurrent = _isCurrentAttempt;
+    if (isCurrent) {
+      _setWaiting(false);
+    }
     final id = txid;
     if (id != null && identical(UploadStallGuard._watches[id], this)) {
       UploadStallGuard._watches.remove(id);

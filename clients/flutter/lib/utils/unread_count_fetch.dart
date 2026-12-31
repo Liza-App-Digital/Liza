@@ -43,7 +43,17 @@ abstract final class UnreadCountFetch {
   @visibleForTesting
   static Future<int?> Function(Room room, String anchor) fetcher = _fetch;
 
-  static String _key(String anchor, String lastId) => '$anchor|$lastId';
+  static List<String> _normalizeAnchors(Iterable<String> anchors) {
+    final unique = <String>{
+      for (final a in anchors)
+        if (a.isNotEmpty) a,
+    }.toList()
+      ..sort();
+    return unique;
+  }
+
+  static String _key(List<String> anchors, String lastId) =>
+      '${anchors.join(',')}|$lastId';
 
   static _ClientFetch _scope(Client client) {
     final existing = _clients[client];
@@ -52,20 +62,41 @@ abstract final class UnreadCountFetch {
   }
 
   /// Готовое число для текущей квитанции и последнего события, иначе `null`.
-  static int? lookup(Room room, String anchor, String lastId) {
+  static int? lookup(Room room, String anchor, String lastId) =>
+      lookupAnchors(room, [anchor], lastId);
+
+  /// Готовое число для всех кандидатных квитанций комнаты и [lastId].
+  static int? lookupAnchors(
+    Room room,
+    Iterable<String> anchors,
+    String lastId,
+  ) {
+    final normalized = _normalizeAnchors(anchors);
+    if (normalized.isEmpty) return null;
     final scope = _clients[room.client];
     if (scope == null || scope.user != room.client.userID) return null;
     final entry = scope.results[room.id];
-    if (entry == null || entry.key != _key(anchor, lastId)) return null;
+    if (entry == null || entry.key != _key(normalized, lastId)) return null;
     return entry.count;
   }
 
   /// Попросить число для построенной строки. Повторный вызов с тем же ключом
   /// ничего не делает, пока результат свеж; временная ошибка истекает через
   /// [retryCooldown] и допускает повторную попытку для актуальной строки.
-  static void want(Room room, String anchor, String lastId) {
+  static void want(Room room, String anchor, String lastId) =>
+      wantAnchors(room, [anchor], lastId);
+
+  /// Попросить точный дочёт для всех кандидатных квитанций комнаты до единой
+  /// верхней границы [lastId] (LABA-3366).
+  static void wantAnchors(
+    Room room,
+    Iterable<String> anchors,
+    String lastId,
+  ) {
+    final normalized = _normalizeAnchors(anchors);
+    if (normalized.isEmpty) return;
     final scope = _scope(room.client);
-    final key = _key(anchor, lastId);
+    final key = _key(normalized, lastId);
     final entry = scope.results[room.id];
     if (entry != null && entry.key == key) {
       final retryAt = entry.retryAfterMs;
@@ -80,10 +111,10 @@ abstract final class UnreadCountFetch {
     scope.queue.add(
       _Want(
         room,
-        anchor,
+        normalized,
         lastId,
         key,
-        hadAnchor: room.unreadCountAnchor != null,
+        hadAnchors: room.unreadCountAnchors.isNotEmpty,
         hadLast: room.lastEvent?.eventId != null,
       ),
     );
@@ -127,8 +158,8 @@ abstract final class UnreadCountFetch {
     var failed = false;
     try {
       final future = identical(fetcher, _fetch)
-          ? _fetchUntil(want.room, want.anchor, want.lastId)
-          : fetcher(want.room, want.anchor);
+          ? _fetchAllAnchors(want.room, want.anchors, want.lastId)
+          : _fetchAllWithCustom(want.room, want.anchors);
       count = await future.timeout(timeout);
     } catch (error) {
       failed = true;
@@ -143,17 +174,23 @@ abstract final class UnreadCountFetch {
       if (currentInflight != null && currentInflight.token == token) {
         scope.inflight.remove(want.room.id);
         final currentRoom = client.getRoomById(want.room.id);
-        final currentAnchor = want.room.unreadCountAnchor;
+        final currentAnchors = _normalizeAnchors(want.room.unreadCountAnchors);
+        final currentPrimary = want.room.unreadCountAnchor;
         final currentLast = want.room.lastEvent?.eventId;
-        final anchorMatches = want.hadAnchor
-            ? currentAnchor == want.anchor
-            : (currentAnchor == null || currentAnchor == want.anchor);
+        final singleMatchesPrimary =
+            want.anchors.length == 1 && currentPrimary == want.anchors.single;
+        final anchorsMatch = want.hadAnchors
+            ? (_listEquals(currentAnchors, want.anchors) ||
+                singleMatchesPrimary)
+            : (currentAnchors.isEmpty ||
+                _listEquals(currentAnchors, want.anchors) ||
+                singleMatchesPrimary);
         final lastMatches = want.hadLast
             ? currentLast == want.lastId
             : (currentLast == null || currentLast == want.lastId);
         final stillMatchesRoom =
             (currentRoom == null || identical(currentRoom, want.room)) &&
-            anchorMatches &&
+            anchorsMatch &&
             lastMatches;
         if (stillMatchesRoom) {
           scope.results[want.room.id] = (
@@ -171,6 +208,63 @@ abstract final class UnreadCountFetch {
     _pump();
   }
 
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static Future<int?> _fetchAllWithCustom(
+    Room room,
+    List<String> anchors,
+  ) async {
+    int? best;
+    for (final anchor in anchors) {
+      final n = await fetcher(room, anchor);
+      if (n == null) return null;
+      if (best == null || n < best) best = n;
+    }
+    return best;
+  }
+
+  /// Разрешаем ВСЕ кандидатные якоря до ЕДИНОЙ верхней границы [lastId].
+  /// Берём минимум (новейший по серверной ленте якорь). Если один якорь уже
+  /// точно разрешился в `best`, а при обходе другого вперёд счётчик строго
+  /// превысил `best`, второй якорь гарантированно старее и отсекается без
+  /// срыва результата (например, устаревший `fullyRead` при свежей квитанции).
+  static Future<int?> _fetchAllAnchors(
+    Room room,
+    List<String> anchors,
+    String lastId,
+  ) async {
+    final primary = room.unreadCountAnchor;
+    final ordered = [
+      if (primary != null && anchors.contains(primary)) primary,
+      for (final a in anchors)
+        if (a != primary) a,
+    ];
+    int? best;
+    for (final anchor in ordered) {
+      final n = await _fetchUntil(
+        room,
+        anchor,
+        lastId,
+        stopAfterCount: best,
+      );
+      if (n == null) {
+        // Если более актуальный якорь уже дал достоверный счётчик, недоступность
+        // вспомогательного устаревшего курсора не должна обнулять результат.
+        if (best != null) continue;
+        return null;
+      }
+      if (best == null || n < best) best = n;
+      if (best == 0) return 0;
+    }
+    return best;
+  }
+
   static const _filter = {
     'not_types': [EventTypes.Reaction, EventTypes.Redaction],
     'lazy_load_members': true,
@@ -182,14 +276,21 @@ abstract final class UnreadCountFetch {
   static Future<int?> _fetchUntil(
     Room room,
     String anchor,
-    String? lastId,
-  ) async {
+    String? lastId, {
+    int? stopAfterCount,
+  }) async {
+    if (lastId != null && anchor == lastId) return 0;
     final client = room.client;
     final me = client.userID;
     final context = await client.getEventContext(room.id, anchor, limit: 0);
     var from = context.end;
     if (from == null) return null;
     final filter = jsonEncode(_filter);
+    final lastFilteredOut =
+        lastId != null &&
+        room.lastEvent?.eventId == lastId &&
+        (room.lastEvent!.type == EventTypes.Reaction ||
+            room.lastEvent!.type == EventTypes.Redaction);
     var count = 0;
     for (var page = 0; page < maxPages; page++) {
       final response = await client.getRoomEvents(
@@ -208,15 +309,24 @@ abstract final class UnreadCountFetch {
         }
         if (event.isVisibleInGui && countsAsUnread(event, me)) count++;
         if (count >= enough) return enough;
+        if (stopAfterCount != null && count > stopAfterCount) {
+          return count;
+        }
         // Ограничиваем подсчёт захваченным хвостом снимка: пришедшие позже
-        // сообщения относятся уже к следующему ключу (anchor|newLastId).
+        // сообщения относятся уже к следующему ключу (anchors|newLastId).
         if (lastId != null && event.eventId == lastId) return count;
       }
       final end = response.end;
       // По спецификации Matrix (/messages) пустой chunk с непустым новым
       // токеном end — не конец истории (события могли быть отфильтрованы
       // сервером); идём дальше до отсутствия/повтора end в пределах maxPages.
-      if (end == null || end.isEmpty || end == from) return count;
+      if (end == null || end.isEmpty || end == from) {
+        // Если задана верхняя граница lastId и она не попала в отфильтрованные
+        // типы, но при этом не встретилась на пути вперёд до конца ленты —
+        // граница не подтверждена (возможен разрыв или якорь новее lastId).
+        if (lastId != null && !lastFilteredOut) return null;
+        return count;
+      }
       from = end;
     }
     // Страницы кончились раньше ленты и до сотни не дошли: числа не знаем.
@@ -258,16 +368,16 @@ class _ClientFetch {
 class _Want {
   _Want(
     this.room,
-    this.anchor,
+    this.anchors,
     this.lastId,
     this.key, {
-    required this.hadAnchor,
+    required this.hadAnchors,
     required this.hadLast,
   });
   final Room room;
-  final String anchor;
+  final List<String> anchors;
   final String lastId;
   final String key;
-  final bool hadAnchor;
+  final bool hadAnchors;
   final bool hadLast;
 }

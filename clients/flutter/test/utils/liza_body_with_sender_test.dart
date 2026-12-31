@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/copy_media_eligibility.dart';
 import 'package:liza/utils/liza_body_with_sender.dart';
 import 'package:liza/utils/matrix_sdk_extensions/history_import_event.dart';
 import 'test_client.dart';
@@ -42,6 +43,26 @@ void main() {
     unsigned: unsigned,
     room: room,
   );
+
+  for (final removeMarkdown in [true, false]) {
+    test('LABA-3444, превью ссылки при removeMarkdown=$removeMarkdown', () {
+      const body =
+          r'Вот [пример](https://example.org) и [ссылка]\(https\://example.org/).';
+      final e = msg(MessageTypes.Text, body: body);
+      expect(
+        lizaBodyWithSender(
+          e,
+          i18n,
+          hideReply: true,
+          plaintextBody: true,
+          removeMarkdown: removeMarkdown,
+        ),
+        'Вот пример и ссылка.',
+      );
+      expect(lizaBodyWithSender(e, i18n, hideReply: true), body);
+      expect(copyTextForEvent(e, i18n), body);
+    });
+  }
 
   test('без флага — ровно тело SDK', () {
     final e = msg(MessageTypes.Text);

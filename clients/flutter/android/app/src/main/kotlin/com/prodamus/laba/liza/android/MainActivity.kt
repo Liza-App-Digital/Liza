@@ -14,6 +14,8 @@ import android.provider.OpenableColumns
 import android.view.WindowManager
 import java.io.File
 import java.io.FileInputStream
+import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
@@ -25,9 +27,10 @@ class MainActivity : FlutterActivity() {
     private var clipboardChannel: MethodChannel? = null
     private var pushHealthChannel: MethodChannel? = null
 
-    /** Тап по системному FCM-баннеру (его рисует система, не Dart). */
+    /** Тап по системному FCM-баннеру (его рисует система, не Dart).
+     *  Очередь живёт в `companion object` вместе с singleton `FlutterEngine`,
+     *  чтобы пересоздание Activity до ACK не теряло нажатия (LABA-3363 P2-1). */
     private var pushTapChannel: MethodChannel? = null
-    private var pendingPushTap: Map<String, String>? = null
 
     /** Канал «Сохранить как»: принимает ПУТЬ, а не байты (LABA-3011). */
     private var fileSaveChannel: MethodChannel? = null
@@ -128,18 +131,38 @@ class MainActivity : FlutterActivity() {
                     startSave(call.argument("path"), call.argument("name"), call.argument("mime"), result)
                 }
             }
-        pendingPushTap = pushTap(intent)
+        val coldTap = capturePushTap(intent, launchMode = "cold")
         pushTapChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PUSH_TAP_CHANNEL)
             .also { tap ->
                 tap.setMethodCallHandler { call, result ->
-                    if (call.method != "takeNotificationTap") {
-                        result.notImplemented()
-                        return@setMethodCallHandler
+                    when (call.method) {
+                        "takeNotificationTaps" -> {
+                            result.success(pendingPushTaps.toList())
+                        }
+                        "ackNotificationTap" -> {
+                            val tapId = call.argument<String>("tap_id")
+                            if (!tapId.isNullOrEmpty()) {
+                                val iter = pendingPushTaps.iterator()
+                                while (iter.hasNext()) {
+                                    if (iter.next()["tap_id"] == tapId) iter.remove()
+                                }
+                            }
+                            result.success(null)
+                        }
+                        "takeNotificationTap" -> {
+                            result.success(pendingPushTaps.pollFirst())
+                        }
+                        else -> result.notImplemented()
                     }
-                    result.success(pendingPushTap)
-                    pendingPushTap = null
                 }
             }
+        // Если Activity пересоздана на уже живом singleton FlutterEngine,
+        // Dart уже слушает `notificationTap` и не вызовет `takeNotificationTaps`
+        // повторно; на настоящем холодном старте событие останется в
+        // `pendingPushTaps` до `ackNotificationTap` и дедуплицируется по `tap_id`.
+        if (coldTap != null) {
+            pushTapChannel?.invokeMethod("notificationTap", coldTap)
+        }
         pushHealthChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             "com.prodamus.laba.liza/push_health").also { health ->
             health.setMethodCallHandler { call, result ->
@@ -189,26 +212,48 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        pushTap(intent)?.let { pushTapChannel?.invokeMethod("notificationTap", it) }
+        capturePushTap(intent, launchMode = "warm")?.let { entry ->
+            // Остаётся в pendingPushTaps до явного ackNotificationTap от Dart:
+            // если слушатель ещё не поднят, Dart заберёт его через takeNotificationTaps.
+            pushTapChannel?.invokeMethod("notificationTap", entry)
+        }
     }
 
     /**
      * Extras intent от тапа по системному FCM-баннеру: ключи `data` плюс
      * `google.message_id`. Запуск из «недавних» повторяет старый intent —
      * его не открываем; разобранный помечаем, снимая признак FCM.
+     *
+     * LABA-3363 / LABA-3233: фиксируем КАЖДОЕ нажатие ДО проверки `room_id`
+     * (и на холодном, и на тёплом запуске), чтобы потерянные нажатия попадали
+     * в диагностику.
      */
-    private fun pushTap(intent: Intent?): Map<String, String>? {
+    private fun capturePushTap(intent: Intent?, launchMode: String): Map<String, Any>? {
         if (intent == null ||
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         ) {
             return null
         }
         if (!intent.hasExtra("google.message_id")) return null
-        val roomId = intent.getStringExtra("room_id") ?: return null
         intent.removeExtra("google.message_id")
-        return listOf("event_id", "client_name").fold(mapOf("room_id" to roomId)) { tap, key ->
-            intent.getStringExtra(key)?.let { tap + (key to it) } ?: tap
+        val roomId = intent.getStringExtra("room_id")?.trim() ?: ""
+        val hasRoomId = roomId.isNotEmpty()
+        NativePushDiagnostics.pushTap(applicationContext, launchMode, hasRoomId)
+        val entry = linkedMapOf<String, Any>(
+            "tap_id" to UUID.randomUUID().toString(),
+            "launch_mode" to launchMode,
+            "has_room_id" to hasRoomId,
+            "room_id" to roomId,
+        )
+        for (key in listOf("event_id", "client_name")) {
+            intent.getStringExtra(key)?.takeIf { it.isNotEmpty() }?.let { entry[key] = it }
         }
+        if (pendingPushTaps.size >= MAX_PENDING_PUSH_TAPS) {
+            pendingPushTaps.pollFirst()
+            NativePushDiagnostics.pushTapOverflow(applicationContext)
+        }
+        pendingPushTaps.addLast(entry)
+        return entry
     }
 
     private fun startSave(path: String?, name: String?, mime: String?, result: MethodChannel.Result) {
@@ -325,6 +370,11 @@ class MainActivity : FlutterActivity() {
         /** Совпадает с `E2eeStreamingFallback.storageChannelName`. */
         const val STORAGE_CHANNEL = "liza/storage"
         private const val REQUEST_SAVE = 0x4C53
+        private const val MAX_PENDING_PUSH_TAPS = 16
+
+        /** Очередь нажатий на системный FCM-баннер с временем жизни singleton
+         *  `FlutterEngine` (переживает пересоздание Activity до ACK от Dart). */
+        private val pendingPushTaps: ArrayDeque<Map<String, Any>> = ArrayDeque()
 
         /** Не поле Activity: система убивает её под открытым диалогом, а движок
          *  (и ждущий Dart-future) живёт дальше. */

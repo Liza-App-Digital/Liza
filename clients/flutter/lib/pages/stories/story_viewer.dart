@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
 import 'package:liza/utils/direct_chat_ensure.dart';
 import 'package:matrix/matrix.dart';
@@ -764,7 +765,11 @@ class StoryViewerController extends State<StoryViewer>
       if (ref == null) throw Exception('нет ссылки для текущего сегмента');
       final result = await _storyLinkCopier.copy(
         ref,
-        setClipboard: (text) => Clipboard.setData(ClipboardData(text: text)),
+        setClipboard: (text) async {
+          if (!await copyTextToClipboard(text)) {
+            throw PlatformException(code: 'copy_fail');
+          }
+        },
       );
       if (!mounted) return;
       final copied =

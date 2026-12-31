@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:matrix/matrix.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,6 +12,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 
 /// Persistent file logger that captures all [Logs] output events
@@ -377,7 +377,8 @@ class FileLogger {
       text = '${l10n.logTruncated}${full.substring(cut)}';
       truncated = true;
     }
-    await Clipboard.setData(ClipboardData(text: text));
+    final copied = await copyTextToClipboard(text);
+    if (!copied) return;
     messenger.show(
       truncated ? l10n.logsCopiedTruncated : l10n.logsCopied,
       tone: AppToastTone.success,

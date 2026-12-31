@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:flutter_linkify/flutter_linkify.dart';
 import 'package:go_router/go_router.dart';
@@ -7,6 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/member_room_role.dart';
 import 'package:liza/utils/date_time_extension.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
@@ -149,8 +149,9 @@ class UserDialog extends StatelessWidget {
                       builder: (context, setState) => MouseRegion(
                         cursor: SystemMouseCursors.click,
                         child: GestureDetector(
-                          onTap: () {
-                            Clipboard.setData(ClipboardData(text: identifier));
+                          onTap: () async {
+                            final ok = await copyTextToClipboard(identifier);
+                            if (!context.mounted || !ok) return;
                             setState(() {
                               copied = true;
                             });

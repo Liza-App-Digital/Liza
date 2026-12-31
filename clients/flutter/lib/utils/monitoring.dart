@@ -17,11 +17,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/utils/app_exit/app_exit_boot.dart';
+import 'package:liza/utils/app_exit/app_exit_tracker.dart';
 import 'package:liza/utils/keychain_locked.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_report_outbox.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/push_incident_exporter.dart';
+import 'package:liza/utils/push_subscription_manager.dart';
 import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/ui_responsiveness_monitor.dart';
 
@@ -220,6 +222,48 @@ abstract final class Monitoring {
   static void captureMessage(String message) {
     if (!_active) return;
     Sentry.captureMessage(message, level: SentryLevel.warning);
+  }
+
+  /// Безопасные теги Windows-краша (LABA-3369): закрытый allowlist модулей,
+  /// без путей, содержимого памяти и PII.
+  @visibleForTesting
+  static Map<String, String> windowsCrashTags(
+    CrashEvidence crash, {
+    String? lastScreen,
+    String? stage,
+  }) {
+    final rawStack = crash.stackCandidates.join(',');
+    final stack = rawStack.isEmpty
+        ? 'none'
+        : (rawStack.length <= 180 ? rawStack : rawStack.substring(0, 180));
+    return {
+      'liza.category': 'win-crash',
+      'win.module_class': crash.moduleClass,
+      'win.throw_meta': crash.throwMetadataModule ?? 'none',
+      'win.stack': stack,
+      'win.last_screen': lastScreen ?? 'unknown',
+      'win.stage': stage ?? 'unknown',
+    };
+  }
+
+  /// Отправить нативный Windows-дамп в GlitchTip: title `[win-crash] ...`
+  /// сохраняет прежнюю группировку, а диагностика throw/стека идёт в теги.
+  static void reportWindowsCrash(
+    CrashEvidence crash, {
+    String? lastScreen,
+    String? stage,
+  }) {
+    if (!_active) return;
+    final tags = windowsCrashTags(
+      crash,
+      lastScreen: lastScreen,
+      stage: stage,
+    );
+    Sentry.captureMessage(
+      '[win-crash] ${crash.signature}',
+      level: SentryLevel.warning,
+      withScope: (scope) => tags.forEach(scope.setTag),
+    );
   }
 
   /// ⚠️ GlitchTip физически РЕЖЕТ `issue.title` на 100 символов (99 + «…») —
@@ -1015,9 +1059,11 @@ abstract final class Monitoring {
 
   /// Синхронная копия logged clients до native/network await. Содержимое
   /// custom правил (room id, display name, pattern) никогда не экспортируется.
+  /// [subscriptions] — аддитивные статусы восстановления подписки (LABA-3363 AC #4).
   static List<Map<String, Object?>> collectPushAccounts(
     Iterable<Client> clients, {
     Map<String, bool> registrations = const {},
+    Map<String, Map<String, Object?>> subscriptions = const {},
   }) => [
     for (final c in List<Client>.of(clients))
       if (c.isLogged())
@@ -1030,6 +1076,11 @@ abstract final class Monitoring {
           'registration': registrations[c.clientName] == true
               ? 'client_registered'
               : 'unknown',
+          if (PushSubscriptionManager.sanitizeSubscriptionForReport(
+                subscriptions[c.clientName],
+              )
+              case final sub?)
+            'subscription': sub,
           'push_rules': {
             'status': PushRuleDefaults.deviations(c.globalPushRules) == null
                 ? 'unknown'
@@ -1076,6 +1127,11 @@ abstract final class Monitoring {
         if (account['account_hash128'] case final String hash
             when RegExp(r'^[0-9a-f]{32}$').hasMatch(hash))
           'account_hash128': hash,
+        if (PushSubscriptionManager.sanitizeSubscriptionForReport(
+              account['subscription'],
+            )
+            case final sub?)
+          'subscription': sub,
       };
       final size = utf8.encode(jsonEncode(clean)).length;
       if (bounded.length >= 16 || bytes + size > 32 * 1024) break;

@@ -18,6 +18,7 @@ import 'package:liza/utils/atomic_write.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/foreground_witness.dart';
 import 'package:liza/utils/idle_timeout_stream.dart';
+import 'package:liza/utils/image_attachment_integrity.dart';
 import 'package:liza/utils/media_download_journey.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/size_string.dart';
@@ -37,6 +38,89 @@ import 'matrix_file_extension.dart';
 /// Otherwise, generates a deterministic ASCII base name from the original
 /// filename's [hashCode] and preserves the file extension.
 /// Пишет файл во временный каталог и отдаёт системе. Любой отказ (запись, нет
+int _lockedCopySeq = 0;
+
+/// Потоковое побайтовое сравнение файла на диске с ожидаемым буфером в памяти
+/// (без второй полной копии файла в RAM). При ошибке чтения (например,
+/// эксклюзивная блокировка на Windows) возвращает `false`.
+Future<bool> _fileContentMatchesBytes(File file, Uint8List expected) async {
+  try {
+    if (await file.length() != expected.length) return false;
+    var offset = 0;
+    await for (final chunk in file.openRead()) {
+      final end = offset + chunk.length;
+      if (end > expected.length) return false;
+      for (var i = 0; i < chunk.length; i++) {
+        if (chunk[i] != expected[offset + i]) return false;
+      }
+      offset = end;
+    }
+    return offset == expected.length;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+/// Windows sharing/lock violation (`ERROR_SHARING_VIOLATION = 32`,
+/// `ERROR_LOCK_VIOLATION = 33`). Остальные ошибки ФС (ENOSPC, EACCES и т.д.)
+/// сюда НЕ входят и должны оставаться видимыми.
+bool _isWindowsFileLockError(Object error) {
+  if (error is! FileSystemException) return false;
+  final code = error.osError?.errorCode;
+  return code == 32 || code == 33;
+}
+
+File _uniqueUnlockedCopyFile(Directory dir, String fileName) {
+  final ext = p.extension(fileName);
+  final stem = p.basenameWithoutExtension(fileName);
+  final stamp = '${DateTime.now().microsecondsSinceEpoch}_${_lockedCopySeq++}';
+  return File(p.join(dir.path, '${stem}_$stamp$ext'));
+}
+
+/// Записывает [bytes] в [targetFile], а при уже существующем идентичном файле
+/// переиспользует его без перезаписи. Если на Windows файл занят другим
+/// процессом (errno 32/33) и содержимое отличается или не читается — создаёт
+/// уникальную атомарную копию в той же директории с сохранением расширения
+/// (GT-2243).
+@visibleForTesting
+Future<File> writeOrReuseAttachmentFile(
+  File targetFile,
+  Uint8List bytes, {
+  Future<void> Function(File file, Uint8List bytes) writer = writeFileAtomically,
+  bool? isWindowsOverride,
+}) async {
+  final isWindows = isWindowsOverride ?? Platform.isWindows;
+  if (await targetFile.exists()) {
+    if (await _fileContentMatchesBytes(targetFile, bytes)) {
+      return targetFile;
+    }
+    // На Windows существующий файл с отличающимся содержимым (или недоступный
+    // для чтения из-за блокировки) может быть отредактирован пользователем или
+    // открыт в другом процессе: сразу создаём отдельную копию с сохранением
+    // расширения, не затирая существующий файл (P2-1, GT-2243).
+    if (isWindows) {
+      final fallback = _uniqueUnlockedCopyFile(
+        targetFile.parent,
+        p.basename(targetFile.path),
+      );
+      await writer(fallback, bytes);
+      return fallback;
+    }
+  }
+  try {
+    await writer(targetFile, bytes);
+    return targetFile;
+  } catch (e) {
+    if (!isWindows || !_isWindowsFileLockError(e)) rethrow;
+    final fallback = _uniqueUnlockedCopyFile(
+      targetFile.parent,
+      p.basename(targetFile.path),
+    );
+    await writer(fallback, bytes);
+    return fallback;
+  }
+}
+
 /// приложения, ненулевой код) виден пользователю через [onError].
 @visibleForTesting
 Future<FileActionResult> openDownloadedFile(
@@ -47,6 +131,8 @@ Future<FileActionResult> openDownloadedFile(
   Directory? tmpRoot,
   Future<String?> Function(String path)? opener,
   bool Function()? isStillActive,
+  Future<void> Function(File file, Uint8List bytes)? writer,
+  bool? isWindowsOverride,
 }) async {
   var phase = 'write';
   try {
@@ -69,7 +155,12 @@ Future<FileActionResult> openDownloadedFile(
         Platform.isIOS ? sanitizeFilenameForIOS(safeName) : safeName,
       ),
     );
-    await writeFileAtomically(tmpFile, file.bytes);
+    final readyFile = await writeOrReuseAttachmentFile(
+      tmpFile,
+      file.bytes,
+      writer: writer ?? writeFileAtomically,
+      isWindowsOverride: isWindowsOverride,
+    );
     // Проверка непосредственно перед handoff (LABA-3376 P1-10): если
     // приложение свернули во время записи файла на диск, системный просмотрщик
     // в фоне НЕ вызываем.
@@ -79,7 +170,7 @@ Future<FileActionResult> openDownloadedFile(
     phase = 'handoff';
     // Не `dialog`: человек тут ничего не выбирает, гибель приложения — сбой.
     onStage?.call('handoff');
-    final failure = await (opener ?? _openWithSystem)(tmpFile.path);
+    final failure = await (opener ?? _openWithSystem)(readyFile.path);
     if (failure == null) return const FileActionResult.ok();
     throw Exception(failure);
   } catch (e, s) {
@@ -115,6 +206,20 @@ String sanitizeFilenameForIOS(String filename) {
   final baseName = 'file_${filename.hashCode.abs()}';
 
   return extension.isEmpty ? baseName : '$baseName$extension';
+}
+
+/// У события отсутствует пригодное вложение (удалено / redacted либо sent-событие
+/// без MXC URL и локальных pending-байтов). Ловится до входа в SDK, чтобы
+/// плеер не уходил в бессмысленный `swap-failed` (GT-2501/2502).
+class MediaAttachmentUnavailableException implements Exception {
+  const MediaAttachmentUnavailableException({required this.redacted});
+
+  final bool redacted;
+
+  @override
+  String toString() => redacted
+      ? 'MediaAttachmentUnavailableException(redacted)'
+      : 'MediaAttachmentUnavailableException(missing_attachment)';
 }
 
 /// Голый throw строки в matrix-4.1.0 `event.dart:811` при sha256-mismatch
@@ -891,6 +996,10 @@ extension LocalizedBody on Event {
     Completer<void>? downloadAbort,
     ForegroundWitness? witness,
   }) async {
+    // Удалённое событие не содержит вложения — не передаём его в SDK.
+    if (redacted) {
+      throw const MediaAttachmentUnavailableException(redacted: true);
+    }
     // Неотправленное (`sending`/`error`) и вложение без `url`: байты отдаём
     // сами из реестра отправки / файлового кэша SDK (#2080 — упавшему SDK
     // файл не отдавал). Неотправленное в SDK НЕ пускаем вовсе: matrix 8.1 при
@@ -898,12 +1007,24 @@ extension LocalizedBody on Event {
     // `downloadAndDecryptAttachment` (даже с уже залитым `url` — сбой на
     // PUT /send) — пузырь исчезал бы от одного рендера, а на Web кэша нет.
     final unsent = !status.isSent;
-    if (unsent || (!getThumbnail && attachmentMxcUrl == null)) {
+    final missingMxc =
+        attachmentOrThumbnailMxcUrl(getThumbnail: getThumbnail) == null;
+    if (unsent || missingMxc) {
       final pending = getThumbnail
           ? await pendingSendThumbnail(this)
           : await pendingSendFile(this);
       if (pending != null) return pending;
       if (unsent) throw const PendingMediaBytesMissingException();
+      if (missingMxc) {
+        throw const MediaAttachmentUnavailableException(redacted: false);
+      }
+    }
+    // SDK может выбрать оригинал вместо отсутствующей или более крупной
+    // миниатюры. Сверяем размер именно того файла, который скачивает SDK.
+    if (getThumbnail &&
+        messageType == MessageTypes.Image &&
+        attachmentOrThumbnailMxcUrl(getThumbnail: true) == attachmentMxcUrl) {
+      getThumbnail = false;
     }
     // Инструментовка диагностики (`[MediaDiag]`): оборачиваем эффективный
     // download-callback, чтобы на СБОЕ собрать поля для классификации причины.
@@ -1107,6 +1228,16 @@ extension LocalizedBody on Event {
     // 2) усечённый незашифрованный ответ без Content-Encoding (chunked обрыв);
     // 3) для воспроизводимых медиа — error-body в 200 даже при нестандартном
     //    content-type (легитимные JSON-документы m.file не затрагиваем).
+    final originalImage = msgtype == MessageTypes.Image && !getThumbnail;
+    final errorBody = meta.statusCode == 200 &&
+        _isPlayableMediaMsgtype(msgtype) &&
+        looksLikeMediaErrorBody(bytes);
+    if (errorBody || (originalImage && bytes.isEmpty)) {
+      throw MediaDownloadException(
+        statusCode: meta.statusCode,
+        contentType: meta.contentType,
+      );
+    }
     final info = getThumbnail ? thumbnailInfoMap : infoMap;
     final declaredSize = info['size'] is int ? info['size'] as int : null;
     if (declaredSize != null && declaredSize > 0 && bytes.isEmpty) {
@@ -1128,18 +1259,25 @@ extension LocalizedBody on Event {
         declaredSize != null &&
         declaredSize > 0 &&
         bytes.length != declaredSize) {
-      throw http.ClientException(
-        'Attachment size mismatch: received ${bytes.length}, declared $declaredSize',
-        url,
+      if (!originalImage) {
+        throw http.ClientException(
+          'Attachment size mismatch: received ${bytes.length}, declared $declaredSize',
+          url,
+        );
+      }
+      // LABA-3443: в старых сообщениях размер мог относиться к уменьшенной
+      // копии. Для 206 downloadWithRangeResume уже проверил полный диапазон.
+      final complete = await isCompleteImageAttachment(
+        bytes,
+        transportSizeVerified:
+            meta.statusCode == 206 || meta.contentLength == bytes.length,
       );
-    }
-    if (meta.statusCode == 200 &&
-        _isPlayableMediaMsgtype(msgtype) &&
-        looksLikeMediaErrorBody(bytes)) {
-      throw MediaDownloadException(
-        statusCode: meta.statusCode,
-        contentType: meta.contentType,
-      );
+      if (!complete) {
+        throw MediaDownloadException(
+          statusCode: meta.statusCode,
+          contentType: meta.contentType,
+        );
+      }
     }
     return bytes;
   }
@@ -1200,7 +1338,8 @@ extension LocalizedBody on Event {
     BuildContext context, {
     ForegroundWitness? witness,
   }) async {
-    final ownWitness = witness == null && PlatformInfos.isMobile
+    final ownWitness =
+        witness == null && (PlatformInfos.isMobile || kIsWeb)
         ? ForegroundWitness.attach()
         : null;
     final activeWitness = witness ?? ownWitness;
@@ -1230,7 +1369,8 @@ extension LocalizedBody on Event {
             // не считаем (индетерминантный диалог).
             onDownloadProgress: fileSize == null || fileSize <= 0
                 ? null
-                : (bytes) => onProgress(bytes / fileSize),
+                : (bytes) =>
+                      onProgress(bytes > fileSize ? null : bytes / fileSize),
           );
           return retryOnceAfterSuspension(
             runOnce,
@@ -1290,7 +1430,8 @@ extension LocalizedBody on Event {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final l10n = L10n.of(context);
     final attempt = _downloadAttempt('save');
-    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    final witness =
+        (PlatformInfos.isMobile || kIsWeb) ? ForegroundWitness.attach() : null;
     try {
       final file = await _getFileFor(context, attempt, witness: witness);
       if (file == null) return;
@@ -1320,7 +1461,8 @@ extension LocalizedBody on Event {
     final l10n = L10n.of(context);
     final origin = sharePositionOrigin(context);
     final attempt = _downloadAttempt('share');
-    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    final witness =
+        (PlatformInfos.isMobile || kIsWeb) ? ForegroundWitness.attach() : null;
     try {
       final file = await _getFileFor(context, attempt, witness: witness);
       if (file == null) return;

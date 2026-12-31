@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,38 @@ class PendingOutboxStore {
   static const int maxPersistedBytes = 50 * 1024 * 1024;
 
   static const String _dirName = 'liza_pending_outbox';
+
+  /// Сериализует асинхронные операции `save`/`delete` по одному `txid`
+  /// до фактического завершения I/O, а [_latestGeneration] гарантирует, что
+  /// отложенный `delete(A)` не уничтожит данные, сохранённые новым поколением B
+  /// (LABA-3440 P0-3 / AC-47).
+  final Map<String, Future<void>> _serialQueues = {};
+  final Map<String, int> _latestGeneration = {};
+
+  /// Тестовый хук: позволяет детерминированно задержать физическое удаление
+  /// в тесте AC-47 до завершения сохранения попытки B.
+  @visibleForTesting
+  Future<void> Function(String txid, int? expectedGeneration)?
+  beforeDeleteHookForTest;
+
+  Future<T> _serialized<T>(String txid, Future<T> Function() action) {
+    final key = _safeKey(txid);
+    final prev = _serialQueues[key] ?? Future<void>.value();
+    final completer = Completer<T>();
+    final next = prev.then<void>((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, s) {
+        completer.completeError(e, s);
+      }
+    });
+    _serialQueues[key] = next.whenComplete(() {
+      if (identical(_serialQueues[key], next)) {
+        _serialQueues.remove(key);
+      }
+    });
+    return completer.future;
+  }
 
   /// В `test/flutter_test_config.dart` отключается для виджет-тестов с FakeAsync
   /// (где асинхронный `path_provider`/`dart:io` не завершается без `runAsync`);
@@ -91,44 +124,69 @@ class PendingOutboxStore {
     String txid,
     Uint8List bytes, {
     Uint8List? thumbnailBytes,
+    int? generation,
   }) async =>
-      await saveWithStatus(txid, bytes, thumbnailBytes: thumbnailBytes) ==
+      await saveWithStatus(
+        txid,
+        bytes,
+        thumbnailBytes: thumbnailBytes,
+        generation: generation,
+      ) ==
       PendingOutboxSaveStatus.saved;
 
   /// То же, что [save], но с явным разделением реального сбоя диска
   /// (`failed`) от Web/тестового окружения без хранилища (`unavailable`) и
   /// превышения лимита (`skippedOverLimit`) — LABA-3373 P0-3.
+  ///
+  /// При переданном [generation] сохраняет поколение ДО постановки в очередь,
+  /// чтобы любой уже запланированный `delete(txid, expectedGeneration: old)`
+  /// не стёр новые данные (LABA-3440 P0-3 / AC-47).
   Future<PendingOutboxSaveStatus> saveWithStatus(
     String txid,
     Uint8List bytes, {
     Uint8List? thumbnailBytes,
-  }) async {
-    if (kIsWeb) return PendingOutboxSaveStatus.unavailable;
+    int? generation,
+  }) {
+    if (kIsWeb || (!enabledInTests && directoryOverride == null)) {
+      return Future.value(PendingOutboxSaveStatus.unavailable);
+    }
     if (bytes.isEmpty || bytes.length > maxPersistedBytes) {
-      return PendingOutboxSaveStatus.skippedOverLimit;
+      return Future.value(PendingOutboxSaveStatus.skippedOverLimit);
     }
-    final resolved = await _resolveRootDir(create: true);
-    if (resolved.unavailable) return PendingOutboxSaveStatus.unavailable;
-    final dir = resolved.dir;
-    if (dir == null) return PendingOutboxSaveStatus.failed;
     final key = _safeKey(txid);
-    try {
-      await writeFileAtomically(File(p.join(dir.path, '$key.bin')), bytes);
-      if (thumbnailBytes != null &&
-          thumbnailBytes.isNotEmpty &&
-          thumbnailBytes.length <= 5 * 1024 * 1024) {
-        await writeFileAtomically(
-          File(p.join(dir.path, '$key.thumb.bin')),
-          thumbnailBytes,
-        );
+    if (generation != null) {
+      final current = _latestGeneration[key] ?? 0;
+      if (generation < current) {
+        return Future.value(PendingOutboxSaveStatus.skippedOverLimit);
       }
-      return PendingOutboxSaveStatus.saved;
-    } catch (e) {
-      Logs().w(
-        '[pending-outbox] сбой записи (size=${bytes.length}): ${e.runtimeType}',
-      );
-      return PendingOutboxSaveStatus.failed;
+      _latestGeneration[key] = generation;
     }
+    return _serialized(txid, () async {
+      if (generation != null && generation < (_latestGeneration[key] ?? 0)) {
+        return PendingOutboxSaveStatus.skippedOverLimit;
+      }
+      final resolved = await _resolveRootDir(create: true);
+      if (resolved.unavailable) return PendingOutboxSaveStatus.unavailable;
+      final dir = resolved.dir;
+      if (dir == null) return PendingOutboxSaveStatus.failed;
+      try {
+        await writeFileAtomically(File(p.join(dir.path, '$key.bin')), bytes);
+        if (thumbnailBytes != null &&
+            thumbnailBytes.isNotEmpty &&
+            thumbnailBytes.length <= 5 * 1024 * 1024) {
+          await writeFileAtomically(
+            File(p.join(dir.path, '$key.thumb.bin')),
+            thumbnailBytes,
+          );
+        }
+        return PendingOutboxSaveStatus.saved;
+      } catch (e) {
+        Logs().w(
+          '[pending-outbox] сбой записи (size=${bytes.length}): ${e.runtimeType}',
+        );
+        return PendingOutboxSaveStatus.failed;
+      }
+    });
   }
 
   Future<PendingOutboxReadResult> read(String txid) =>
@@ -202,17 +260,27 @@ class PendingOutboxStore {
     }
   }
 
-  Future<void> delete(String txid) async {
-    if (kIsWeb) return;
-    final dir = await _rootDir();
-    if (dir == null) return;
+  Future<void> delete(String txid, {int? expectedGeneration}) async {
+    if (kIsWeb || (!enabledInTests && directoryOverride == null)) return;
     final key = _safeKey(txid);
-    for (final suffix in const ['.bin', '.thumb.bin']) {
-      try {
-        final f = File(p.join(dir.path, '$key$suffix'));
-        if (await f.exists()) await f.delete();
-      } catch (_) {}
+    final hook = beforeDeleteHookForTest;
+    if (hook != null) {
+      await hook(txid, expectedGeneration);
     }
+    await _serialized(txid, () async {
+      if (expectedGeneration != null &&
+          expectedGeneration < (_latestGeneration[key] ?? 0)) {
+        return;
+      }
+      final dir = await _rootDir();
+      if (dir == null) return;
+      for (final suffix in const ['.bin', '.thumb.bin']) {
+        try {
+          final f = File(p.join(dir.path, '$key$suffix'));
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+    });
   }
 
   Future<void> deleteAll(Iterable<String> txids) async {
@@ -265,5 +333,8 @@ class PendingOutboxStore {
   @visibleForTesting
   void resetForTest() {
     directoryOverride = null;
+    beforeDeleteHookForTest = null;
+    _serialQueues.clear();
+    _latestGeneration.clear();
   }
 }

@@ -23,10 +23,25 @@ void postMiniAppFrameEvent(String viewId, String origin, String event) {
 /// открытого мини-аппа. Возвращает функцию отписки.
 void Function() listenMiniAppFrameMessages(
   String origin,
-  void Function(String rawMessage) onMessage,
-) {
+  void Function(String rawMessage) onMessage, {
+  String? viewId,
+}) {
   void handle(web.MessageEvent event) {
     if (event.origin != origin) return;
+    if (viewId != null) {
+      final frame = web.document.getElementById('flutter_inappwebview-$viewId');
+      // dart2js при != читает служебное поле чужого окна и получает
+      // SecurityError. Сравниваем WindowProxy по ссылке через JS ===.
+      final source = event.source;
+      if (frame == null ||
+          !frame.isA<web.HTMLIFrameElement>() ||
+          source == null ||
+          !source
+              .strictEquals((frame as web.HTMLIFrameElement).contentWindow)
+              .toDart) {
+        return;
+      }
+    }
     final data = event.data;
     if (data.isA<JSString>()) {
       onMessage((data as JSString).toDart);

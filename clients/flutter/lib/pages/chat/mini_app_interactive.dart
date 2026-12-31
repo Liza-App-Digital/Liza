@@ -66,7 +66,7 @@ String miniAppBridgeScript(String? allowedOrigin) =>
   var handler = null;
   window.__lizaBridge = {
     postEvent: function(type, data) {
-      var sensitive = /^(web_app_request_contact|web_app_share_message|web_app_choose_prepared_keyboard_button|web_app_query_result|web_app_cancel_interactive)\$/.test(type);
+      var sensitive = /^(web_app_ask_liza|web_app_request_contact|web_app_share_message|web_app_choose_prepared_keyboard_button|web_app_query_result|web_app_cancel_interactive)\$/.test(type);
       if (sensitive && (!allowed || window.location.origin !== allowed)) return;
       var item = {eventType:type,eventData:data || {},sensitive:sensitive};
       if (handler) handler(item); else queue.push(item);

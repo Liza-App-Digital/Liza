@@ -101,23 +101,29 @@ class CustomHttpClient {
     // начинают с нуля), а `RetryClient` про него не знает.
     final routed = FailoverRoutingHttpClient(syncAbortable);
     // Режим чтения обязательного обновления — снаружи всей цепочки: отказ
-    // собирается локально, ретраи и сеть не нужны. `RetryClient` не повторяет
-    // `POST /upload` на 503 в обход `AlbumSendSeries` (LABA-3372/3374).
+    // собирается локально, ретраи и сеть не нужны.
+    // `POST /_matrix/media/.../upload` направляется в `routed` в обход
+    // `RetryClient`: он и так не повторяется на 503/ошибках, но `RetryClient`
+    // прогонял каждый 49–146 МБ файл через `StreamSplitter` и лишние буферы
+    // (LABA-3440). При этом сохраняются `UpdateReadOnlyHttpClient`,
+    // `FailoverRoutingHttpClient`, `SyncAbortHttpClient` и
+    // `UploadProgressHttpClient`.
+    final retryClient = retry.RetryClient(
+      routed,
+      retries: 2,
+      when: (response) {
+        if (response.statusCode != 503) return false;
+        final req = response.request;
+        if (req != null && UploadProgressHttpClient.isMediaUploadRequest(req)) {
+          return false;
+        }
+        return true;
+      },
+    );
     return UpdateReadOnlyHttpClient(
-      retry.RetryClient(
-        routed,
-        retries: 2,
-        when: (response) {
-          if (response.statusCode != 503) return false;
-          final req = response.request;
-          if (req != null &&
-              req.method == 'POST' &&
-              req.url.path.contains('/_matrix/media/') &&
-              req.url.path.contains('/upload')) {
-            return false;
-          }
-          return true;
-        },
+      _UploadBypassRetryClient(
+        retryClient: retryClient,
+        directClient: routed,
       ),
     );
   }
@@ -169,6 +175,35 @@ class CustomHttpClient {
     // GracefulCloseClient защищает параллельные upload/download от
     // `HttpClient.close(force: true)` при `_refreshHttpClients()` (LABA-3372 P0-5).
     return GracefulCloseClient(IOClient(httpClient));
+  }
+}
+
+/// Направляет `POST /_matrix/media/.../upload` мимо `RetryClient`
+/// (`StreamSplitter`) напрямую в [directClient] (`FailoverRoutingHttpClient`),
+/// сохраняя маршрутизацию, read-only защиту и подсчёт прогресса без лишней
+/// буферизации крупных видеофайлов (LABA-3440).
+class _UploadBypassRetryClient extends http.BaseClient {
+  _UploadBypassRetryClient({
+    required http.Client retryClient,
+    required http.Client directClient,
+  }) : _retryClient = retryClient,
+       _directClient = directClient;
+
+  final http.Client _retryClient;
+  final http.Client _directClient;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    if (UploadProgressHttpClient.isMediaUploadRequest(request)) {
+      return _directClient.send(request);
+    }
+    return _retryClient.send(request);
+  }
+
+  @override
+  void close() {
+    // `_retryClient.close()` закрывает и вложенный `_directClient` (`routed`).
+    _retryClient.close();
   }
 }
 

@@ -504,6 +504,22 @@ class MiniAppWindows {
     );
   }
 
+  Future<void> _showAssistantWindow() async {
+    final channel = switch (defaultTargetPlatform) {
+      TargetPlatform.windows => const MethodChannel('liza/windows_window'),
+      TargetPlatform.macOS => const MethodChannel('liza/macos_window'),
+      _ => null,
+    };
+    try {
+      await channel
+          ?.invokeMethod<void>('bringToFront')
+          .timeout(const Duration(seconds: 2));
+    } catch (error) {
+      // Чат уже открыт. Не показываем ошибку запроса при сбое активации ОС.
+      Logs().w('[MiniAppWindows] Assistant focus: ${error.runtimeType}');
+    }
+  }
+
   Future<void> _refreshVisibility(String appId) async {
     final controller = _windows[appId]?.controller;
     if (controller == null) return; // Тестовый IPC не создаёт настоящее окно.
@@ -552,10 +568,16 @@ class MiniAppWindows {
         return null;
       case 'interactive':
         await _refreshVisibility(appId);
-        return _hostFor(appId, args).interactiveRequest(
-          args['action'] as String,
+        final action = args['action'] as String;
+        final result = await _hostFor(appId, args).interactiveRequest(
+          action,
           Map<String, dynamic>.from(args['data'] as Map),
         );
+        // Перевод фокуса до выбора комнаты отменяет запрос из окна Капсул.
+        if (action == 'askLiza' && result['status'] == 'opened') {
+          await _showAssistantWindow();
+        }
+        return result;
       case 'fetchInitData':
         return _hostFor(appId, args).fetchInitData();
       case 'fetchPageDocument':

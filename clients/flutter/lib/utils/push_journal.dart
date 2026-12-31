@@ -64,6 +64,10 @@ enum PushStage {
   /// APNs callback после успешной локальной отправки: риск двойного баннера,
   /// а не доказательство показа. `value` — мс от отправки до callback.
   collision,
+
+  /// Нажатие на уведомление ДО выбора комнаты и итог перехода (LABA-3363 / LABA-3233):
+  /// позволяет видеть потерянные нажатия на холодном и тёплом старте Android.
+  tap,
 }
 
 /// Только наблюдённый тип; отсутствие метаданных не означает `other`.
@@ -131,6 +135,17 @@ enum PushReason {
   authAuthorized,
   authProvisional,
   authEphemeral,
+  // Переход по нажатию на уведомление (LABA-3363 / LABA-3233).
+  tapCold,
+  tapWarm,
+  tapLocal,
+  tapOpened,
+  tapStory,
+  tapTestPush,
+  tapMissingRoom,
+  tapNoClient,
+  tapRoomTimeout,
+  tapError,
 }
 
 /// Одна запись журнала. Поля — только числа, enum, хэши и ID записи.
@@ -623,6 +638,28 @@ abstract final class PushJournalStats {
           out['sync_gap_count'] = out['sync_gap_count']! + 1;
           final v = e.value ?? 0;
           if (v > out['sync_gap_max_s']!) out['sync_gap_max_s'] = v;
+        case PushStage.tap:
+          switch (e.reason) {
+            case PushReason.tapCold:
+              out['tap_received'] = (out['tap_received'] ?? 0) + 1;
+              out['tap_cold'] = (out['tap_cold'] ?? 0) + 1;
+            case PushReason.tapWarm:
+              out['tap_received'] = (out['tap_received'] ?? 0) + 1;
+              out['tap_warm'] = (out['tap_warm'] ?? 0) + 1;
+            case PushReason.tapLocal:
+              out['tap_received'] = (out['tap_received'] ?? 0) + 1;
+              out['tap_local'] = (out['tap_local'] ?? 0) + 1;
+            case PushReason.tapOpened:
+            case PushReason.tapStory:
+              out['tap_opened'] = (out['tap_opened'] ?? 0) + 1;
+            case PushReason.tapMissingRoom:
+            case PushReason.tapNoClient:
+            case PushReason.tapRoomTimeout:
+            case PushReason.tapError:
+              out['tap_lost'] = (out['tap_lost'] ?? 0) + 1;
+            default:
+              break;
+          }
         case PushStage.gate:
         case PushStage.localSkip:
         case PushStage.config:
@@ -639,7 +676,8 @@ abstract final class PushJournalStats {
               e.stage == PushStage.apns ||
               e.stage == PushStage.authRequest ||
               e.stage == PushStage.authStatus ||
-              e.stage == PushStage.retract)) {
+              e.stage == PushStage.retract ||
+              e.stage == PushStage.tap)) {
         final key = '${_snake(e.stage.name)}.${_snake(e.reason!.name)}';
         out[key] = (out[key] ?? 0) + 1;
       }

@@ -244,7 +244,8 @@ void main() {
         await request.forEach(received.addAll);
         request.response
           ..statusCode = 200
-          ..write('{}');
+          ..headers.contentType = ContentType.json
+          ..write('{"content_uri":"mxc://synapse.example/upload1"}');
         await request.response.close();
       });
       EndpointSource.override = {primaryHost: '127.0.0.1'};

@@ -104,28 +104,34 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
-  Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  if (!window.CreateAndShow(L"Liza", origin, size)) {
-    return EXIT_FAILURE;
-  }
-  window.SetQuitOnClose(true);
+  {
+    FlutterWindow window(project);
+    Win32Window::Point origin(10, 10);
+    Win32Window::Size size(1280, 720);
+    if (!window.CreateAndShow(L"Liza", origin, size)) {
+      ::CoUninitialize();
+      return EXIT_FAILURE;
+    }
+    window.SetQuitOnClose(true);
 
-  ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
-    ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
-  }
+    ::MSG msg;
+    while (::GetMessage(&msg, nullptr, 0, 0)) {
+      ::TranslateMessage(&msg);
+      ::DispatchMessage(&msg);
+    }
 
-  // Поток создаём здесь, а не из деструкторов: под блокировкой загрузчика
-  // новый поток не стартует.
-  ::CreateThread(nullptr, 0, ExitWatchdog, nullptr, 0, nullptr);
-  // Страж RL-miniapp-detached-window AC-18: имитация зависшего выхода в VM.
-  if (::GetEnvironmentVariable(L"LIZA_TEST_HANG_AFTER_LOOP", nullptr, 0)) {
-    ::Sleep(INFINITE);
+    // Поток создаём здесь, а не из деструкторов: под блокировкой загрузчика
+    // новый поток не стартует.
+    ::CreateThread(nullptr, 0, ExitWatchdog, nullptr, 0, nullptr);
+    // Страж RL-miniapp-detached-window AC-18: имитация зависшего выхода в VM.
+    if (::GetEnvironmentVariable(L"LIZA_TEST_HANG_AFTER_LOOP", nullptr, 0)) {
+      ::Sleep(INFINITE);
+    }
   }
 
   ::CoUninitialize();
+  // LABA-3369: окно разрушено, COM деинициализирован, сторож не сработал —
+  // фиксируем штатный чистый выход текущего PID.
+  WriteCleanExitMarkerIfArmed();
   return EXIT_SUCCESS;
 }

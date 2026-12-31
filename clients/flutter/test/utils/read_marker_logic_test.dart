@@ -176,25 +176,27 @@ void main() {
   // при скролле к сепаратору — на новейшее ВИДИМОЕ, а не на последнее.
   // ledger:RL-read-receipt-viewport-based
   group('openChatReadMarkerPlan', () {
-    test('AC:RL-read-receipt-viewport-based/1 маркер уехал вверх (index>1): '
-        'скролл к сепаратору + квитанция на ВИДИМОЕ (не на последнее) + '
-        'сепаратор сохранён', () {
-      final plan = openChatReadMarkerPlan(
-        readMarkerEventIndex: 5,
-        canMarkLastEvent: true,
-      );
-      expect(plan.scrollToDivider, isTrue);
-      // Ядро модели популярных мессенджеров: «всё прочитано» при открытии НЕ шлём…
-      expect(plan.markLastEvent, isFalse);
-      // …но квитанция уходит — на новейшее видимое после позиционирования
-      // (корень LABA-1894 — отсутствие квитанции вовсе — не возвращается).
-      expect(plan.markVisibleAfterPosition, isTrue);
-      expect(plan.preserveDivider, isTrue);
+    test('AC:RL-read-receipt-viewport-based/1 маркер выше низа (index>=1, '
+        'включая ровно 1 непрочитанное): скролл к сепаратору + квитанция на '
+        'ВИДИМОЕ (не на последнее) + сепаратор сохранён', () {
+      for (final idx in [1, 5]) {
+        final plan = openChatReadMarkerPlan(
+          readMarkerEventIndex: idx,
+          canMarkLastEvent: true,
+        );
+        expect(plan.scrollToDivider, isTrue, reason: 'idx=$idx');
+        // Ядро модели популярных мессенджеров: «всё прочитано» при открытии НЕ шлём…
+        expect(plan.markLastEvent, isFalse, reason: 'idx=$idx');
+        // …но квитанция уходит — на новейшее видимое после позиционирования
+        // (корень LABA-1894 — отсутствие квитанции вовсе — не возвращается).
+        expect(plan.markVisibleAfterPosition, isTrue, reason: 'idx=$idx');
+        expect(plan.preserveDivider, isTrue, reason: 'idx=$idx');
+      }
     });
 
-    test('AC:RL-read-receipt-viewport-based/1 маркер у низа (index<=1): '
-        'без скролла, квитанция на последнее, сепаратор снимается', () {
-      for (final idx in [-1, 0, 1]) {
+    test('AC:RL-read-receipt-viewport-based/1 маркера нет или он на новейшем '
+        '(index<=0): без скролла, квитанция на последнее, сепаратор снимается', () {
+      for (final idx in [-1, 0]) {
         final plan = openChatReadMarkerPlan(
           readMarkerEventIndex: idx,
           canMarkLastEvent: true,
@@ -227,6 +229,61 @@ void main() {
         expect(bottom.markVisibleAfterPosition, isFalse);
       },
     );
+  });
+
+  group('resolveReadPositionEventId', () {
+    test('выбирает самый новый курсор по порядку в timelineEvents (ACK/receipt '
+        'побеждает устаревший fullyRead)', () {
+      final events = [
+        ev('E4', _other),
+        ev('E3', _other),
+        ev('E2', _other),
+        ev('E1', _other),
+      ];
+      expect(
+        resolveReadPositionEventId(
+          fullyRead: 'E1',
+          latestOwnReceiptId: 'E2',
+          acknowledgedCursorId: 'E3',
+          timelineEvents: events,
+        ),
+        'E3',
+      );
+      expect(
+        resolveReadPositionEventId(
+          fullyRead: 'E3',
+          latestOwnReceiptId: 'E1',
+          timelineEvents: events,
+        ),
+        'E3',
+      );
+    });
+
+    test('без timelineEvents (дальний якорь): при acknowledgedIsNewerThanSdk '
+        'приоритет у ACK, иначе latestOwnReceipt -> fullyRead', () {
+      expect(
+        resolveReadPositionEventId(
+          fullyRead: 'E1',
+          latestOwnReceiptId: 'E2',
+          acknowledgedCursorId: 'E3',
+          acknowledgedIsNewerThanSdk: true,
+        ),
+        'E3',
+      );
+      expect(
+        resolveReadPositionEventId(
+          fullyRead: 'E1',
+          latestOwnReceiptId: 'E2',
+          acknowledgedCursorId: 'E3',
+          acknowledgedIsNewerThanSdk: false,
+        ),
+        'E2',
+      );
+      expect(
+        resolveReadPositionEventId(fullyRead: 'E1'),
+        'E1',
+      );
+    });
   });
 
   // newestVisibleEventId — геометрия «увидено»: строка дочитана, когда её

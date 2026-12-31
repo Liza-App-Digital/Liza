@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/new_private_chat/new_private_chat_view.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/pages/new_private_chat/qr_scanner_modal.dart';
 import 'package:liza/utils/adaptive_bottom_sheet.dart';
@@ -91,6 +91,13 @@ class NewPrivateChatController extends State<NewPrivateChat> {
     final client = matrix.client;
     bool current() =>
         mounted && seq == _searchSeq && identical(matrix.client, client);
+    final direct = externalPersonalAddress(client.userID, searchTerm);
+    if (direct != null) {
+      final people = await matrix.federatedUserSearchService.directTarget(
+        direct,
+      );
+      return current() ? PeopleAndBots(people: people) : const PeopleAndBots();
+    }
     final addressQuery = isAddressQuery(searchTerm);
     if (addressQuery && !isFullUserAddress(searchTerm)) {
       return const PeopleAndBots();
@@ -177,10 +184,10 @@ class NewPrivateChatController extends State<NewPrivateChat> {
 
   void copyUserId() async {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    await Clipboard.setData(
-      ClipboardData(text: Matrix.of(context).client.userID!),
+    final copied = await copyTextToClipboard(
+      Matrix.of(context).client.userID!,
     );
-    if (!mounted) return;
+    if (!mounted || !copied) return;
     showCopyToast(
       context,
       L10n.of(context).copiedToClipboard,

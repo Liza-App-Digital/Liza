@@ -2,15 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/pages/chat/capsule_question.dart';
+import 'package:liza/pages/chat/mini_app_permissions.dart';
+import 'package:liza/utils/liza_dm.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/bot_interactive_api.dart';
 import 'package:liza/utils/bot_interactive_picker.dart';
 import 'package:liza/widgets/liza_app.dart';
+import 'package:liza/widgets/matrix.dart';
 import 'package:liza/pages/chat/mini_app_interactive.dart';
 
 abstract class MiniAppHostApi {
@@ -69,6 +72,57 @@ class RoomMiniAppHostApi implements MiniAppHostApi, MiniAppInteractiveHostApi {
       room.client.userID == _userId &&
       room.client.homeserver == _homeserver &&
       (isCurrent?.call() ?? true);
+
+  Future<Map<String, dynamic>> _askLiza(
+    Map<String, dynamic> data,
+    bool Function() current,
+  ) async {
+    final question = CapsuleQuestion.parse(data);
+    final client = room.client;
+    bool available() {
+      final context = LizaApp
+          .router
+          .routerDelegate
+          .navigatorKey
+          .currentState
+          ?.overlay
+          ?.context;
+      return current() &&
+          context != null &&
+          context.mounted &&
+          identical(Matrix.of(context).client, client);
+    }
+
+    if (appId != capsulesMiniAppId ||
+        question == null ||
+        !available() ||
+        interactiveState.presenting) {
+      return {'status': 'unavailable'};
+    }
+    interactiveState.beginPresentation();
+    try {
+      final peer = MatrixState.lizaMxid;
+      final id = await ensureLizaAssistantDm(client, peer);
+      if (!available()) return {'status': 'cancelled'};
+      // Первый sync может принести личный чат ещё с приглашением Лизы.
+      // Дожидаемся join, сохраняя проверку адресата и активного документа.
+      if (findLizaAssistantDm(client, peer)?.id != id) {
+        await waitForMemberJoin(client, id, peer);
+        if (!available()) return {'status': 'cancelled'};
+      }
+      final dm = client.getRoomById(id);
+      if (dm == null ||
+          dm.membership != Membership.join ||
+          findLizaAssistantDm(client, peer)?.id != id) {
+        return {'status': 'unavailable'};
+      }
+      CapsuleQuestion.of(client).select(dm, question);
+      LizaApp.router.go('/rooms/$id');
+      return {'status': 'opened'};
+    } finally {
+      interactiveState.presenting = false;
+    }
+  }
 
   Future<RegisteredBot?> _trustedBot(BotInteractiveApi api) async {
     final peer = botMxid ?? room.directChatMatrixID;
@@ -160,6 +214,20 @@ class RoomMiniAppHostApi implements MiniAppHostApi, MiniAppInteractiveHostApi {
   ) async {
     if (!_current) throw StateError('Mini App session changed');
     final doc = data['document_id'];
+    // On Web the browser checks the iframe window and its exact origin.
+    // The native bridge requires the active document capability as well.
+    if (action == 'askLiza' && kIsWeb && interactiveState.authenticated) {
+      final epoch = interactiveState.visibilityEpoch;
+      return _askLiza(
+        data,
+        () =>
+            _current &&
+            interactiveState.visible &&
+            interactiveState.authenticated &&
+            epoch == interactiveState.visibilityEpoch &&
+            (isInteractiveCurrent?.call() ?? true),
+      );
+    }
     if (action == 'activateDocument') {
       if (!interactiveState.authenticated ||
           doc is! String ||
@@ -209,6 +277,7 @@ class RoomMiniAppHostApi implements MiniAppHostApi, MiniAppInteractiveHostApi {
         (requestId is! String ||
             !interactiveState.cancelledRequests.contains(requestId));
     if (!current()) throw StateError('Mini App request cancelled');
+    if (action == 'askLiza') return _askLiza(data, current);
     if (action == 'check') return {'status': 'active'};
     final api = BotInteractiveApi(room.client);
     try {

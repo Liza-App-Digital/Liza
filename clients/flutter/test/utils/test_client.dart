@@ -15,6 +15,7 @@ Future<Client> prepareTestClient({
   String userId = '@alice:example.invalid',
   Duration? sendTimelineEventTimeout,
   Uri? fileStorageLocation,
+  int maxFileSize = 0,
 }) async {
   homeserver ??= Uri.parse('https://fakeserver.notexisting');
   final api = httpClient ?? FakeMatrixApi();
@@ -47,6 +48,7 @@ Future<Client> prepareTestClient({
       ),
       sqfliteFactory: databaseFactoryFfi,
       fileStorageLocation: fileStorageLocation,
+      maxFileSize: maxFileSize,
     ),
     supportedLoginTypes: {
       AuthenticationTypes.password,

@@ -1,7 +1,11 @@
-import 'dart:typed_data';
+import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
+
+import 'package:liza/utils/staged_media_sender.dart';
+import 'package:liza/utils/upload_progress_tracker.dart';
 
 /// [Client] Лизы: архив ушедших комнат в памяти, HTTP-статус в
 /// [MatrixException], soft logout без refresh-токена.
@@ -88,9 +92,112 @@ class LizaClient extends Client {
     _archivedRooms.remove(roomId);
   }
 
+  // Кеш `getConfig()` (изолирован по homeserver, TTL 5 мин). Транспортный
+  // таймаут 10 с для `/media/.../config` обеспечивается в
+  // `UploadProgressHttpClient` (не плодит FakeTimer в виджет-тестах без
+  // CustomHttpClient), а `configTimeoutOverride` позволяет задавать дедлайн
+  // напрямую в unit-тестах (LABA-3440 P1 / AC-43).
+  static const Duration _configCacheTtl = Duration(minutes: 5);
+
+  @visibleForTesting
+  Duration? configTimeoutOverride;
+
+  ({String homeserver, DateTime fetchedAt, MediaConfig config})?
+  _cachedMediaConfig;
+
+  @override
+  Future<MediaConfig> getConfig({
+    Duration cacheLifetime = const Duration(days: 3),
+    bool throwOnUpdateFailure = false,
+  }) async {
+    final hs = homeserver?.toString() ?? '';
+    final cached = _cachedMediaConfig;
+    if (cached != null &&
+        cached.homeserver == hs &&
+        DateTime.now().difference(cached.fetchedAt) < _configCacheTtl) {
+      return cached.config;
+    }
+    final req = super.getConfig(
+      cacheLifetime: cacheLifetime,
+      throwOnUpdateFailure: throwOnUpdateFailure,
+    );
+    final timeout = configTimeoutOverride;
+    try {
+      final config = timeout != null ? await req.timeout(timeout) : await req;
+      _cachedMediaConfig = (
+        homeserver: hs,
+        fetchedAt: DateTime.now(),
+        config: config,
+      );
+      return config;
+    } on MatrixException catch (e) {
+      final status = e.response?.statusCode;
+      // B3 / LABA-3440: Matrix SDK внутри `uploadContent()` повторно вызывает
+      // `getConfig()`. При 429, 5xx и 404 без `M_UNRECOGNIZED` лимит
+      // неизвестен — возвращаем некешируемый `MediaConfig()`, чтобы не
+      // блокировать рабочий `/upload`. 401/403 и прочие 4xx пробрасываем.
+      final treatAsUnknownLimit =
+          !throwOnUpdateFailure &&
+          (status == 429 ||
+              (status != null && status >= 500) ||
+              (status == 404 && e.errcode != 'M_UNRECOGNIZED'));
+      if (treatAsUnknownLimit) {
+        Logs().v(
+          '[liza-client] getConfig fallback on HTTP $status (unknown limit)',
+        );
+        return MediaConfig();
+      }
+      rethrow;
+    } catch (e) {
+      if (throwOnUpdateFailure) rethrow;
+      // Таймаут или сетевой сбой `/media/.../config` без кеша: возвращаем
+      // пустой `MediaConfig()` (`mUploadSize == null`), не кешируя его —
+      // отправка 146 МБ файла не блокируется искусственным порогом, а реальный
+      // серверный лимит при необходимости вернёт HTTP 413 (LABA-3440 AC-43).
+      Logs().v(
+        '[liza-client] getConfig fallback (unknown limit): ${e.runtimeType}',
+      );
+      return MediaConfig();
+    }
+  }
+
   @override
   Future<void> handleSync(SyncUpdate sync, {Direction? direction}) async {
     final update = sync.rooms;
+    final joined = update?.join;
+    final syncedOwnEvents = <({String roomId, String txid, String eventId})>[];
+    if (joined != null && joined.isNotEmpty) {
+      for (final entry in joined.entries) {
+        final roomId = entry.key;
+        final events = entry.value.timeline?.events;
+        if (events == null || events.isEmpty) continue;
+        // 1. Блокируем воскрешение отменённого placeholder через fake sync
+        // SDK с `EventStatus.error` (LABA-3440 P0-1 / AC-37, AC-38).
+        events.removeWhere((ev) {
+          final statusVal = ev.unsigned?[messageSendingStatusKey];
+          final txid = ev.unsigned?['transaction_id'] as String? ?? ev.eventId;
+          final isFakeError =
+              statusVal == EventStatus.error.intValue && ev.eventId == txid;
+          return isFakeError && isSendCanceled(txid);
+        });
+        // 2. Регистрируем реальные серверные события с `transaction_id` ДО и
+        // независимо от момента отмены (двусторонняя сверка PUT, AC-45).
+        for (final ev in events) {
+          final txid = ev.unsigned?['transaction_id'];
+          if (txid is String &&
+              txid.isNotEmpty &&
+              ev.eventId.isNotEmpty &&
+              ev.eventId != txid &&
+              ev.senderId == userID) {
+            syncedOwnEvents.add((
+              roomId: roomId,
+              txid: txid,
+              eventId: ev.eventId,
+            ));
+          }
+        }
+      }
+    }
     final leaving = <Room>[
       if (syncFilter.room?.includeLeave != true)
         for (final id in update?.leave?.keys ?? const <String>[])
@@ -105,6 +212,14 @@ class LizaClient extends Client {
       // SDK выкинул комнату из `rooms`, не сменив ей membership.
       room.membership = Membership.leave;
       _archivedRooms[room.id] = room;
+    }
+    for (final synced in syncedOwnEvents) {
+      CanceledPutReconciler.instance.onServerSyncEvent(
+        client: this,
+        roomId: synced.roomId,
+        txid: synced.txid,
+        eventId: synced.eventId,
+      );
     }
   }
 

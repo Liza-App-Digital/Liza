@@ -11,6 +11,7 @@ import 'package:matrix/matrix.dart';
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/pages/chat/events/html_message.dart';
 import 'package:liza/pages/chat/events/linkified_span.dart';
 import 'package:liza/pages/chat/events/media_caption.dart';
@@ -708,10 +709,14 @@ class TgWidgetBubbleState extends State<TgWidgetBubble>
   @override
   void copyText(String text) {
     if (!mounted) return;
-    unawaited(Clipboard.setData(ClipboardData(text: text)));
-    // Тост показывает сам скопированный текст — пользователь видит, что
-    // именно легло в буфер, не перекрывая поле ввода внизу.
-    showCopyToast(context, L10n.of(context).widgetCopied(text));
+    unawaited(
+      copyTextToClipboard(text).then((copied) {
+        if (!mounted || !copied) return;
+        // Тост показывает сам скопированный текст — пользователь видит, что
+        // именно легло в буфер, не перекрывая поле ввода внизу.
+        showCopyToast(context, L10n.of(context).widgetCopied(text));
+      }),
+    );
   }
 
   @override

@@ -133,7 +133,7 @@ void main() {
       final (result, uploaded) = await runSeries((i) async {
         if (i != 1) return;
         // Крестик нажат, пока шёл PUT: sendFileEvent уже вернул настоящий id.
-        tracker.requestCancel(txids[1]);
+        tracker.requestCancel(txids[1], room: room);
         if (revokeIfCancelledAfterSend(room, txids[1], sentId)) {
           throw const SendCancelledAfterUploadException();
         }

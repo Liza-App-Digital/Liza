@@ -152,6 +152,7 @@ class UserSearchGuardModule:
             _CompanyMembersResource(api, self),
         )
         for endpoint, resource_cls in (
+            ("direct_target", _DirectTargetResource),
             ("invite_target", _InviteTargetResource),
             ("invite_context", _InviteContextResource),
             ("registration_context", _RegistrationContextResource),
@@ -490,6 +491,14 @@ class _RoomCompanyResource(_UserSearchResource):
         room_id = _arg(request, b"room_id")
         context = await self._module.invites.invite_target(room_id, requester.user.to_string())
         self._json(request, {"room_id": room_id, "space_id": context["space_id"]})
+
+
+class _DirectTargetResource(_UserSearchResource):
+    async def _handle_get(self, request: server.Request) -> None:
+        requester = await self._api.get_user_by_req(request)
+        actor = requester.user.to_string()
+        profile = await self._module.invites.direct_target(actor, _arg(request, b"user_id"))
+        self._json(request, {"requester": actor, "profile": profile})
 
 
 class _InviteTargetResource(_UserSearchResource):

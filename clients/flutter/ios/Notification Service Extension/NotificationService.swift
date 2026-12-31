@@ -18,7 +18,16 @@ class NotificationService: UNNotificationServiceExtension {
     /// Для host-тестов: вне бандла UNUserNotificationCenter.current() падает.
     var readBannerSweep: (String?, UserDefaults?, @escaping (Int) -> Void) -> Void = {
         ReadBannerSweep.run(clientName: $0, defaults: $1, completion: $2)
+    } {
+        didSet { _legacySweepOverridden = true }
     }
+    private var _legacySweepOverridden = false
+    /// Расширенный sweep с трёхзначным статусом события (LABA-3365).
+    var readBannerSweepWithStatus: ((String?, String?, UserDefaults?, @escaping (ReadBannerSweep.SweepOutcome) -> Void) -> Void)?
+    /// Координированный файл состояния бейджа (переопределяется в host-тестах).
+    var badgeStateFile: URL?
+    /// Defaults контейнера App Group (переопределяется в host-тестах).
+    var badgeDefaultsOverride: UserDefaults?
     /// Для host-тестов: macOS не меняет title по интенту, проверяем сам интент.
     var renderIntent: (UNNotificationContent, INSendMessageIntent) throws -> UNNotificationContent = {
         try $0.updating(from: $1)
@@ -61,7 +70,7 @@ class NotificationService: UNNotificationServiceExtension {
             os_log("[LizaPushHelper] New message received")
 
             guard let roomId = bestAttemptContent.userInfo["room_id"] as? String,
-                  let _ = bestAttemptContent.userInfo["event_id"] as? String else {
+                  let eventId = bestAttemptContent.userInfo["event_id"] as? String else {
                 os_log("[LizaPushHelper] Room ID or Event ID is missing!")
                 journal?.enqueue(.nseError, context: receivedContext)
                 let emptyContent = UNMutableNotificationContent()
@@ -157,74 +166,176 @@ class NotificationService: UNNotificationServiceExtension {
                 bestAttemptContent.interruptionLevel = .timeSensitive
             }
 
-            let badgeDefaults = UserDefaults(suiteName: appGroup())
+            let group = appGroup()
+            let badgeDefaults = badgeDefaultsOverride ?? UserDefaults(suiteName: group)
+            let stateFile = badgeStateFile ?? PrimaryBadgeSnapshot.defaultStateFile(appGroup: group)
             let clientName = bestAttemptContent.userInfo["client_name"] as? String
-            bestAttemptContent.badge = PrimaryBadgeSnapshot.forAlert(
+            let counts = bestAttemptContent.userInfo["counts"]
+
+            // LABA-3365: вычисление бейджа перенесено в единый однократный
+            // финализатор ПОСЛЕ ReadBannerSweep, чтобы уже прочитанное на другом
+            // устройстве событие не прибавляло единицу и не мутировало журнал.
+            clearingLock.lock()
+            self.resolvedEventReadStatus = .unknown
+            self.pendingAlertMeta = AlertMeta(
                 owner: clientName,
-                roomId: bestAttemptContent.userInfo["room_id"] as? String,
-                eventId: bestAttemptContent.userInfo["event_id"] as? String,
-                counts: bestAttemptContent.userInfo["counts"],
-                defaults: badgeDefaults
+                roomId: roomId,
+                eventId: eventId,
+                counts: counts,
+                defaults: badgeDefaults,
+                stateFile: stateFile,
+                senderName: senderName,
+                senderId: senderId,
+                groupRoom: isGroupChat ? (id: roomId, name: roomName!) : nil
             )
+            clearingLock.unlock()
 
             // Р2 L1: параллельно с аватаром снимаем баннеры событий, прочитанных
             // на другом устройстве. contentHandler — только после обоих: иначе
             // iOS может заморозить расширение до removeDelivered. Таймаут 3 с,
             // ошибка → ничего не снимаем.
             let pending = DispatchGroup()
+            var readStatus: PrimaryBadgeSnapshot.EventReadStatus = .unknown
             pending.enter()
-            readBannerSweep(clientName, badgeDefaults) { removed in
-                if removed > 0 { journal?.enqueue(.nseSwept, value: removed, context: receivedContext) }
-                pending.leave()
+            if let sweepWithStatus = readBannerSweepWithStatus {
+                sweepWithStatus(clientName, eventId, badgeDefaults) { [weak self] outcome in
+                    readStatus = outcome.eventStatus
+                    if let self = self {
+                        self.clearingLock.lock()
+                        self.resolvedEventReadStatus = outcome.eventStatus
+                        self.clearingLock.unlock()
+                    }
+                    if outcome.removed > 0 {
+                        journal?.enqueue(.nseSwept, value: outcome.removed, context: receivedContext)
+                    }
+                    pending.leave()
+                }
+            } else if _legacySweepOverridden {
+                readBannerSweep(clientName, badgeDefaults) { removed in
+                    if removed > 0 {
+                        journal?.enqueue(.nseSwept, value: removed, context: receivedContext)
+                    }
+                    pending.leave()
+                }
+            } else {
+                ReadBannerSweep.runWithStatus(
+                    clientName: clientName,
+                    eventId: eventId,
+                    defaults: badgeDefaults
+                ) { [weak self] outcome in
+                    readStatus = outcome.eventStatus
+                    if let self = self {
+                        self.clearingLock.lock()
+                        self.resolvedEventReadStatus = outcome.eventStatus
+                        self.clearingLock.unlock()
+                    }
+                    if outcome.removed > 0 {
+                        journal?.enqueue(.nseSwept, value: outcome.removed, context: receivedContext)
+                    }
+                    pending.leave()
+                }
             }
             var avatarUrl: URL?
             pending.enter()
-            fetchAvatar(
-                senderId: senderId,
-                clientName: bestAttemptContent.userInfo["client_name"] as? String
-            ) { url in
-                avatarUrl = url
-                pending.leave()
+            if let customAvatar = avatarFetcherOverride {
+                customAvatar(senderId, clientName) { url in
+                    avatarUrl = url
+                    pending.leave()
+                }
+            } else {
+                fetchAvatar(
+                    senderId: senderId,
+                    clientName: clientName
+                ) { url in
+                    avatarUrl = url
+                    pending.leave()
+                }
             }
 
             pending.notify(queue: .global()) { [weak self] in
-                let attachmentUrl = avatarUrl
-                guard let self = self else {
-                    contentHandler(bestAttemptContent)
-                    return
-                }
-
-                if #available(iOSApplicationExtension 15.0, macOSApplicationExtension 12.0, *) {
-                    // iOS 15+: показываем аватар слева через Communication Notification (как Liza).
-                    // Attachment справа не ставим — иначе аватар дублируется.
-                    let finalContent = self.applyCommunicationNotification(
-                        content: bestAttemptContent,
-                        senderName: senderName,
-                        senderId: senderId,
-                        groupRoom: isGroupChat ? (id: roomId, name: roomName!) : nil,
-                        avatarUrl: attachmentUrl
-                    )
-                    contentHandler(finalContent)
-                } else {
-                    // iOS <15: Communication Notification недоступен,
-                    // показываем аватар справа через стандартный attachment.
-                    if let url = attachmentUrl {
-                        do {
-                            let attachment = try UNNotificationAttachment(
-                                identifier: "avatar",
-                                url: url,
-                                options: [UNNotificationAttachmentOptionsThumbnailHiddenKey: false]
-                            )
-                            bestAttemptContent.attachments = [attachment]
-                        } catch {
-                            os_log("[LizaPushHelper] Failed to create avatar attachment: %{public}@", error.localizedDescription)
-                        }
-                    }
-                    contentHandler(bestAttemptContent)
-                }
-                self.contentHandler = nil
+                self?.finishAlert(eventReadStatus: readStatus, avatarUrl: avatarUrl, expiring: false)
             }
         }
+    }
+
+    /// Подмена в host-тестах для проверки сценария `sweep(.read) -> зависший avatar -> expire`.
+    var avatarFetcherOverride: ((String?, String?, @escaping (URL?) -> Void) -> Void)?
+
+    /// Проверенный статус прочтения события из ReadBannerSweep: хранится под
+    /// `clearingLock`, чтобы `serviceExtensionTimeWillExpire` не терял уже
+    /// полученный `.read`, пока продолжается загрузка аватара (LABA-3365).
+    private var resolvedEventReadStatus: PrimaryBadgeSnapshot.EventReadStatus = .unknown
+
+    private struct AlertMeta {
+        let owner: String?
+        let roomId: String
+        let eventId: String
+        let counts: Any?
+        let defaults: UserDefaults?
+        let stateFile: URL?
+        let senderName: String?
+        let senderId: String?
+        let groupRoom: (id: String, name: String)?
+    }
+
+    private var pendingAlertMeta: AlertMeta?
+
+    /// Единый однократный финализатор alert-пуша (общий для `pending.notify` и
+    /// `serviceExtensionTimeWillExpire`). Гарантирует ровно один вызов
+    /// `PrimaryBadgeSnapshot.forAlert` и ровно один вызов `contentHandler`.
+    private func finishAlert(
+        eventReadStatus: PrimaryBadgeSnapshot.EventReadStatus,
+        avatarUrl: URL?,
+        expiring: Bool
+    ) {
+        clearingLock.lock()
+        let handler = contentHandler
+        let content = bestAttemptContent
+        let meta = pendingAlertMeta
+        let effectiveReadStatus = eventReadStatus != .unknown ? eventReadStatus : resolvedEventReadStatus
+        contentHandler = nil
+        pendingAlertMeta = nil
+        clearingLock.unlock()
+
+        guard let handler = handler, let bestAttemptContent = content else { return }
+
+        if let meta = meta {
+            bestAttemptContent.badge = PrimaryBadgeSnapshot.forAlert(
+                owner: meta.owner,
+                roomId: meta.roomId,
+                eventId: meta.eventId,
+                counts: meta.counts,
+                defaults: meta.defaults,
+                eventReadStatus: effectiveReadStatus,
+                stateFile: meta.stateFile,
+                lockTimeout: expiring ? 0.05 : PrimaryBadgeSnapshot.lockTimeout
+            )
+            if !expiring {
+                if #available(iOSApplicationExtension 15.0, macOSApplicationExtension 12.0, *) {
+                    let finalContent = self.applyCommunicationNotification(
+                        content: bestAttemptContent,
+                        senderName: meta.senderName,
+                        senderId: meta.senderId,
+                        groupRoom: meta.groupRoom,
+                        avatarUrl: avatarUrl
+                    )
+                    handler(finalContent)
+                    return
+                } else if let url = avatarUrl {
+                    do {
+                        let attachment = try UNNotificationAttachment(
+                            identifier: "avatar",
+                            url: url,
+                            options: [UNNotificationAttachmentOptionsThumbnailHiddenKey: false]
+                        )
+                        bestAttemptContent.attachments = [attachment]
+                    } catch {
+                        os_log("[LizaPushHelper] Failed to create avatar attachment: %{public}@", error.localizedDescription)
+                    }
+                }
+            }
+        }
+        handler(bestAttemptContent)
     }
 
     /// LABA-2238: локализованная строка-по-типу для медиа-сообщения без подписи.
@@ -268,10 +379,12 @@ class NotificationService: UNNotificationServiceExtension {
             finishClearing()
             return
         }
-        // Deliver whatever we have so far (possibly without avatar).
-        if let contentHandler = contentHandler, let bestAttemptContent = bestAttemptContent {
-            contentHandler(bestAttemptContent)
-        }
+        // Используем уже полученный статус прочтения (если sweep успел до
+        // истечения времени во время загрузки аватара) и короткий лимит lock.
+        clearingLock.lock()
+        let status = resolvedEventReadStatus
+        clearingLock.unlock()
+        finishAlert(eventReadStatus: status, avatarUrl: nil, expiring: true)
     }
 
     // MARK: - Communication Notification (iOS 15+)

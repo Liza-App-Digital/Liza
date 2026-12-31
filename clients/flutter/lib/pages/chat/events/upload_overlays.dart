@@ -207,11 +207,13 @@ class UploadPhaseLabel extends StatelessWidget {
           UploadPhase.preparing => l10n.uploadPhasePreparing,
           UploadPhase.compressing => l10n.uploadPhaseCompressing,
           UploadPhase.uploading => l10n.uploadPhaseUploading,
+          UploadPhase.waitingServer => l10n.uploadPhaseWaitingServer,
           UploadPhase.waitingNetwork => l10n.uploadWaitingForNetwork,
         };
-        // В «Подготовке» и в «Ожидании сети» мерить нечего — кольцо крутится
-        // неопределённым, процент не выдумываем.
+        // В «Подготовке», «Ожидании сервера» и «Ожидании сети» мерить байты
+        // нечего — кольцо крутится неопределённым, процент не выдумываем.
         if (phase == UploadPhase.preparing ||
+            phase == UploadPhase.waitingServer ||
             phase == UploadPhase.waitingNetwork ||
             value <= 0) {
           return text(name);

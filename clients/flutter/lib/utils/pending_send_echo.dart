@@ -5,8 +5,12 @@ import 'package:flutter/foundation.dart';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/compress_image.dart';
+import 'package:liza/utils/mxc_uri_validator.dart';
 import 'package:liza/utils/pending_media_ledger.dart';
 import 'package:liza/utils/pending_outbox_store.dart';
+import 'package:liza/utils/staged_media_sender.dart';
+import 'package:liza/utils/upload_progress_tracker.dart';
 import 'package:liza/utils/upload_stall_guard.dart';
 
 /// Пре-эмит pending-события вложения в ленту — ДО тяжёлой подготовки файла.
@@ -206,11 +210,50 @@ Future<MatrixImageFile?> pendingSendThumbnail(Event event) async {
 
 /// Освободить байты отправки [txid]: память, долговечный outbox и файловый
 /// кэш SDK (после отмены они висели бы до перезапуска, а на диске — до 30 дн).
-Future<void> dropPendingSendBytes(Room room, String txid) async {
-  PendingMediaLedger.instance.forget(txid);
+///
+/// При переданном [expectedAttemptId] проверяет поколение ДО очистки RAM и
+/// передаёт поколение в сериализованную очередь [PendingOutboxStore.delete],
+/// чтобы поздний callback попытки A не уничтожил данные попытки B (AC-41/AC-47).
+/// При [preserveCancelBarrier] сохраняет tombstone отмены в [PendingMediaLedger]
+/// (AC-42 / AC-45).
+Future<void> dropPendingSendBytes(
+  Room room,
+  String txid, {
+  int? expectedAttemptId,
+  bool preserveCancelBarrier = false,
+}) async {
+  if (expectedAttemptId != null &&
+      !UploadProgressTracker.instance.isAttemptCurrent(
+        txid,
+        expectedAttemptId,
+      )) {
+    return;
+  }
+  if (!preserveCancelBarrier) {
+    PendingMediaLedger.instance.forget(txid);
+  }
+  final draftKey = DraftKey(room.client.clientName, room.id, txid);
+  if (preserveCancelBarrier) {
+    PendingUploadDraftStore.instance.detachForCancel(txid);
+  } else {
+    PendingUploadDraftStore.instance.clearForAttempt(
+      draftKey,
+      attemptId: expectedAttemptId,
+    );
+  }
   room.pendingSendFiles.remove(txid);
   room.pendingSendThumbnails.remove(txid);
-  await PendingOutboxStore.instance.delete(txid);
+  await PendingOutboxStore.instance.delete(
+    txid,
+    expectedGeneration: expectedAttemptId,
+  );
+  if (expectedAttemptId != null &&
+      !UploadProgressTracker.instance.isAttemptCurrent(
+        txid,
+        expectedAttemptId,
+      )) {
+    return;
+  }
   final db = room.client.database;
   try {
     await db.deleteFile(_cacheUri('file', txid));
@@ -220,27 +263,28 @@ Future<void> dropPendingSendBytes(Room room, String txid) async {
   }
 }
 
-/// `Room.sendFileEvent` с долговечным сохранением байтов в [PendingOutboxStore]
-/// и [PendingSendBytes] (LABA-3373 P0-6).
+/// `StagedMediaSender.send` с долговечным сохранением байтов в
+/// [PendingOutboxStore] и [PendingSendBytes] (LABA-3373 P0-6 / LABA-3440).
 ///
 /// При подтверждённом `eventId != null` или явной отмене обязательство и
-/// локальная копия снимаются. При возвращённом `null` (таймаут, `all_down`,
-/// фон) и отсутствии отмены — SDK уже удалил свой временный кэш, поэтому мы
-/// СОХРАНЯЕМ запись в [PendingMediaLedger], долговечную копию в
-/// [PendingOutboxStore] и байты в [room.pendingSendFiles].
+/// локальная копия снимаются (с сохранением барьера отмены и идемпотентной
+/// компенсацией `redactEvent` при поздней доставке). При возвращённом `null`
+/// без отмены сохраняем байты и подтверждённый `PendingUploadDraft` для повтора.
 Future<String?> sendFileEventWithPendingBytes(
   Room room,
   MatrixFile file, {
   required String txid,
+  int? attemptId,
   Event? inReplyTo,
   String? editEventId,
-  int? shrinkImageMaxDimension,
   MatrixImageFile? thumbnail,
   Map<String, dynamic>? extraContent,
   String? threadRootEventId,
   String? threadLastEventId,
 }) async {
-  if (PendingMediaLedger.instance.isCanceled(txid)) return null;
+  if (isSendCanceled(txid)) return null;
+  final effectiveAttemptId =
+      attemptId ?? UploadProgressTracker.instance.beginAttempt(txid);
   room.pendingSendFiles[txid] = file;
   if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
   PendingMediaLedger.instance.track(
@@ -253,21 +297,22 @@ Future<String?> sendFileEventWithPendingBytes(
     threadLastEventId: threadLastEventId,
     inReplyToId: inReplyTo?.eventId,
   );
-  // До вызова SDK сохраняем долговечную копию (переживает очистку SDK-кэша
-  // при eventId == null и перезапуск процесса — LABA-3373 P0-3). При реальном
-  // сбое записи диска (status == failed) НЕ запускаем SDK вслепую, сохраняя
-  // байты в памяти для повтора.
+  // До вызова SDK сохраняем долговечную копию с меткой поколения
+  // `effectiveAttemptId` (переживает очистку SDK-кэша при eventId == null,
+  // перезапуск процесса и защищена от позднего удаления попыткой A — AC-47).
   if (!kIsWeb && file.bytes.length <= PendingOutboxStore.maxPersistedBytes) {
     var status = await PendingOutboxStore.instance.saveWithStatus(
       txid,
       file.bytes,
       thumbnailBytes: thumbnail?.bytes,
+      generation: effectiveAttemptId,
     );
     if (status == PendingOutboxSaveStatus.failed) {
       status = await PendingOutboxStore.instance.saveWithStatus(
         txid,
         file.bytes,
         thumbnailBytes: thumbnail?.bytes,
+        generation: effectiveAttemptId,
       );
     }
     if (status == PendingOutboxSaveStatus.failed) {
@@ -280,26 +325,49 @@ Future<String?> sendFileEventWithPendingBytes(
       );
     }
   }
-  if (PendingMediaLedger.instance.isCanceled(txid)) {
-    await dropPendingSendBytes(room, txid);
+  if (isSendCanceled(txid)) {
+    await dropPendingSendBytes(
+      room,
+      txid,
+      expectedAttemptId: effectiveAttemptId,
+      preserveCancelBarrier: true,
+    );
     return null;
   }
   final String? eventId;
   try {
+    // Реальный SDK `Room` (все боевые отправки) идёт через `StagedMediaSender`
+    // с явными ролями main/thumbnail, переиспользованием MXC и E2EE-ключей и
+    // единым бюджетом POST (LABA-3440). Тестовые подклассы `Room`, которые
+    // переопределяют `sendFileEvent`, сохраняют совместимость напрямую.
+    final useStaged = room.runtimeType == Room;
     eventId = await withSendingTxidHeld(
       room,
       txid,
-      () => room.sendFileEvent(
-        file,
-        txid: txid,
-        inReplyTo: inReplyTo,
-        editEventId: editEventId,
-        shrinkImageMaxDimension: shrinkImageMaxDimension,
-        thumbnail: thumbnail,
-        extraContent: extraContent,
-        threadRootEventId: threadRootEventId,
-        threadLastEventId: threadLastEventId,
-      ),
+      attemptId: effectiveAttemptId,
+      () => useStaged
+          ? StagedMediaSender.send(
+              room: room,
+              file: file,
+              txid: txid,
+              attemptId: effectiveAttemptId,
+              inReplyTo: inReplyTo,
+              editEventId: editEventId,
+              thumbnail: thumbnail,
+              extraContent: extraContent,
+              threadRootEventId: threadRootEventId,
+              threadLastEventId: threadLastEventId,
+            )
+          : room.sendFileEvent(
+              file,
+              txid: txid,
+              inReplyTo: inReplyTo,
+              editEventId: editEventId,
+              thumbnail: thumbnail,
+              extraContent: extraContent,
+              threadRootEventId: threadRootEventId,
+              threadLastEventId: threadLastEventId,
+            ),
     );
   } catch (e) {
     // При удержании txid параллельных попыток быть не должно. Если строка
@@ -311,41 +379,70 @@ Future<String?> sendFileEventWithPendingBytes(
         '${e.runtimeType}',
       );
     }
-    if (PendingMediaLedger.instance.isCanceled(txid)) {
-      await dropPendingSendBytes(room, txid);
+    if (isSendCanceled(txid)) {
+      unawaited(CanceledPutReconciler.instance.onCanceled(room, txid));
+      await dropPendingSendBytes(
+        room,
+        txid,
+        expectedAttemptId: effectiveAttemptId,
+        preserveCancelBarrier: true,
+      );
     }
     rethrow;
   }
   if (eventId != null) {
     // Поздняя отмена прямо во время `PUT /send` (работает и для голосовых,
-    // и для фото/файлов — LABA-3373 P0-4): отзываем событие redact-ом и
-    // очищаем байты.
-    if (PendingMediaLedger.instance.isCanceled(txid)) {
-      unawaited(
-        room.redactEvent(eventId).catchError((Object e) {
-          Logs().w('[cancel-send] redact отменённого события: ${e.runtimeType}');
-          return '';
-        }),
+    // и для фото/файлов — LABA-3373 P0-4 / LABA-3440 AC-45): отзываем событие
+    // единой идемпотентной компенсацией с ретраями и очищаем тяжёлые байты,
+    // сохраняя барьер отмены.
+    final reconciler = CanceledPutReconciler.instance;
+    if (reconciler.isCanceledForRoom(room, txid)) {
+      unawaited(reconciler.compensateCanceledEvent(room, txid, eventId));
+      await dropPendingSendBytes(
+        room,
+        txid,
+        expectedAttemptId: effectiveAttemptId,
+        preserveCancelBarrier: true,
       );
-      await dropPendingSendBytes(room, txid);
       return null;
+    }
+    if (isSendCanceled(txid)) {
+      Logs().w(
+        '[cancel-reconcile] пропущена компенсация $txid/$eventId: '
+        'отмена для комнаты ${room.id} не подтверждена',
+      );
     }
     final delivered = _deliveredTxids[room] ??= {};
     // Нужен только для лога `[send-zombie]` — держим последние, не все.
     if (delivered.length >= 200) delivered.remove(delivered.first);
     delivered.add(txid);
-    await dropPendingSendBytes(room, txid);
+    await dropPendingSendBytes(
+      room,
+      txid,
+      expectedAttemptId: effectiveAttemptId,
+    );
     return eventId;
   }
-  if (PendingMediaLedger.instance.isCanceled(txid)) {
-    await dropPendingSendBytes(room, txid);
+  if (isSendCanceled(txid)) {
+    unawaited(CanceledPutReconciler.instance.onCanceled(room, txid));
+    await dropPendingSendBytes(
+      room,
+      txid,
+      expectedAttemptId: effectiveAttemptId,
+      preserveCancelBarrier: true,
+    );
     return null;
   }
-  // `eventId == null` без отмены: SDK мог удалить свой кэш и вернуть null по
-  // таймауту/фону/all_down. Сохраняем обязательство в журнале, долговечную
-  // копию на диске и RAM-плейсхолдер для авто-досыла и перезапуска.
-  room.pendingSendFiles[txid] = file;
-  if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  // `eventId == null` без отмены: SDK мог вернуть null по таймауту/фону/
+  // all_down. Сохраняем обязательство в журнале, долговечную копию на диске и
+  // RAM-плейсхолдер (если попытка всё ещё актуальна — AC-41).
+  if (UploadProgressTracker.instance.isAttemptCurrent(
+    txid,
+    effectiveAttemptId,
+  )) {
+    room.pendingSendFiles[txid] = file;
+    if (thumbnail != null) room.pendingSendThumbnails[txid] = thumbnail;
+  }
   return null;
 }
 
@@ -449,11 +546,16 @@ void releaseSendingTxid(Room room, String txid, [Object? token]) {
 Future<T> withSendingTxidHeld<T>(
   Room room,
   String txid,
-  Future<T> Function() send,
-) async {
+  Future<T> Function() send, {
+  int? attemptId,
+}) async {
   final token = holdSendingTxid(room, txid);
   try {
-    return await UploadStallGuard.runWithTxid(txid, send);
+    return await UploadStallGuard.runWithContext(
+      txid: txid,
+      attemptId: attemptId,
+      body: send,
+    );
   } finally {
     if (token != null) releaseSendingTxid(room, txid, token);
   }
@@ -530,33 +632,64 @@ Future<String?> resendPendingFile(Event event) async {
     // не пытаясь восстанавливать файл (LABA-3373 NEW-P1-1).
     return withSendingTxidHeld(room, txid, event.sendAgain);
   }
-  // P1-1: если вложение уже загружено на сервер (url или encrypted file.url
-  // присутствует в event.content), повторяем отправку события с тем же txid
-  // напрямую без повторной загрузки файла.
+  // Новая пользовательская сессия ручного/авто повтора — сбрасываем бюджет POST
+  // (сохраняя уже подтверждённый MXC в PendingUploadDraftStore).
+  UploadPostBudget.resetSession(room.client.clientName, room.id, txid);
+  final attemptId = UploadProgressTracker.instance.beginAttempt(txid);
+  // P1-1 / AC-39: если вложение уже загружено на сервер (валидный url или
+  // encrypted file.url присутствует в event.content), повторяем отправку
+  // события с тем же txid напрямую без повторного POST /upload, соблюдая
+  // отмену и идемпотентную компенсацию поздней доставки.
   final uploadedMxc = event.attachmentMxcUrl;
-  if (event.status.isError && uploadedMxc != null) {
+  if (event.status.isError &&
+      uploadedMxc != null &&
+      isValidMxcUri(uploadedMxc)) {
+    if (isSendCanceled(event.eventId) || isSendCanceled(txid)) return null;
     PendingMediaLedger.instance.recordUploadedMxc(txid, uploadedMxc.toString());
     final sentId = await withSendingTxidHeld(
       room,
       txid,
+      attemptId: attemptId,
       () => room.sendEvent(
         Map<String, dynamic>.from(event.content),
         txid: txid,
       ),
     );
     if (sentId != null) {
-      if (PendingMediaLedger.instance.isCanceled(txid) ||
-          PendingMediaLedger.instance.isCanceled(event.eventId)) {
-        unawaited(
-          room.redactEvent(sentId).catchError((Object e) {
-            Logs().w('[cancel-send] redact отменённого события: ${e.runtimeType}');
-            return '';
-          }),
+      final reconciler = CanceledPutReconciler.instance;
+      if (reconciler.isCanceledForRoom(room, txid) ||
+          reconciler.isCanceledForRoom(room, event.eventId)) {
+        final canceledTx = reconciler.isCanceledForRoom(room, txid)
+            ? txid
+            : event.eventId;
+        unawaited(reconciler.compensateCanceledEvent(room, canceledTx, sentId));
+        await dropPendingSendBytes(
+          room,
+          event.eventId,
+          expectedAttemptId: attemptId,
+          preserveCancelBarrier: true,
         );
-        await dropPendingSendBytes(room, event.eventId);
         return null;
       }
-      await dropPendingSendBytes(room, event.eventId);
+      if (isSendCanceled(txid) || isSendCanceled(event.eventId)) {
+        Logs().w(
+          '[cancel-reconcile] пропущена компенсация resend $txid/$sentId: '
+          'отмена для комнаты ${room.id} не подтверждена',
+        );
+      }
+      await dropPendingSendBytes(
+        room,
+        event.eventId,
+        expectedAttemptId: attemptId,
+      );
+    } else if (isSendCanceled(txid) || isSendCanceled(event.eventId)) {
+      unawaited(CanceledPutReconciler.instance.onCanceled(room, txid));
+      await dropPendingSendBytes(
+        room,
+        event.eventId,
+        expectedAttemptId: attemptId,
+        preserveCancelBarrier: true,
+      );
     }
     return sentId;
   }
@@ -593,14 +726,20 @@ Future<String?> resendPendingFile(Event event) async {
       PendingMediaLedger.instance.threadRootFor(txid) ?? relThreadRoot;
   final threadLast =
       PendingMediaLedger.instance.threadLastFor(txid) ?? relThreadLast;
+  // В очереди старых сборок могли остаться исходник и указание уменьшить
+  // его в SDK. Новые отправки уже хранят подготовленные байты.
+  final dimension = unsigned.tryGet<int>('shrink_image_max_dimension');
+  final prepared = file is MatrixImageFile && dimension != null
+      ? await prepareImageForUpload(room.client, file, dimension)
+      : file;
   return sendFileEventWithPendingBytes(
     room,
-    file,
+    prepared,
     txid: txid,
+    attemptId: attemptId,
     thumbnail: room.pendingSendThumbnails[event.eventId],
     inReplyTo: inReplyTo,
     editEventId: unsigned.tryGet<String>('edit_event_id'),
-    shrinkImageMaxDimension: unsigned.tryGet<int>('shrink_image_max_dimension'),
     extraContent: unsigned.tryGetMap<String, dynamic>('extra_content'),
     threadRootEventId: threadRoot,
     threadLastEventId: threadLast,

@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 /// каждое такое место — возможное «Null check operator used on a null value»
 /// (шесть волн починок). Число можно только уменьшать.
 const _baseline = {
-  'lib/pages/chat/chat.dart': 18,
+  'lib/pages/chat/chat.dart': 16,
   'lib/pages/chat/chat_input_row.dart': 1,
   'lib/pages/chat/tg_widget/tg_widget_bubble.dart': 1,
   'lib/pages/chat/typing_indicators.dart': 2,

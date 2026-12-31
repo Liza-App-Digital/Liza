@@ -6,6 +6,21 @@ import UserNotifications
 @main
 struct NSEHandlerTest {
     static func main() throws {
+        // Подпроцесс для реальной межпроцессной конкуренции PrimaryBadgeSnapshot (LABA-3365).
+        if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--badge-room" {
+            let stateFile = URL(fileURLWithPath: CommandLine.arguments[2])
+            let roomId = CommandLine.arguments[3]
+            _ = PrimaryBadgeSnapshot.forAlert(
+                owner: "A",
+                roomId: roomId,
+                eventId: "$ev-\(roomId)",
+                counts: ["unread": 10],
+                defaults: nil,
+                eventReadStatus: .unread,
+                stateFile: stateFile
+            )
+            exit(0)
+        }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("nse-handler-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
@@ -72,6 +87,197 @@ struct NSEHandlerTest {
         print("NotificationService: alert-clearing v2 suppressed PASS")
 
         try groupTitle(base)
+        try laba3365BadgeAndSweep(base)
+    }
+
+    static func laba3365BadgeAndSweep(_ base: URL) throws {
+        // 1. ReadBannerSweep.eventReadStatus: .read / .unread / .unknown.
+        let payload = """
+        {"notifications":[
+          {"read":true,"event":{"event_id":"$e-read"}},
+          {"read":false,"event":{"event_id":"$e-unread"}}
+        ]}
+        """.data(using: .utf8)!
+        assert(ReadBannerSweep.eventReadStatus(from: payload, eventId: "$e-read") == .read)
+        assert(ReadBannerSweep.eventReadStatus(from: payload, eventId: "$e-unread") == .unread)
+        assert(ReadBannerSweep.eventReadStatus(from: payload, eventId: "$e-absent") == .unknown)
+        assert(ReadBannerSweep.eventReadStatus(from: Data("bad".utf8), eventId: "$e-read") == .unknown)
+        assert(ReadBannerSweep.eventReadStatus(from: payload, eventId: nil) == .unknown)
+
+        // 2. Два независимых процесса одновременно добавляют две разные комнаты
+        // в единый файл primary_badge_state.json без потери записей.
+        let stateFile = base.appendingPathComponent("primary_badge_state.json")
+        PrimaryBadgeSnapshot.setClients(["A"], defaults: nil, stateFile: stateFile)
+        assert(PrimaryBadgeSnapshot.save(
+            ["clientName": "A", "count": 0, "rooms": [String](), "excluded": [String](), "seen": [String](), "marked": 0],
+            defaults: nil,
+            stateFile: stateFile
+        ))
+        let rooms = ["!roomA:test", "!roomB:test", "!roomC:test", "!roomD:test"]
+        let procs = rooms.map { room -> Process in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            p.arguments = ["--badge-room", stateFile.path, room]
+            return p
+        }
+        for p in procs { try p.run() }
+        for p in procs { p.waitUntilExit(); assert(p.terminationStatus == 0) }
+        // Пятая новая комната видит ВСЕ 4 предыдущие → бейдж ровно 5 (0 потерь!).
+        let fifth = PrimaryBadgeSnapshot.forAlert(
+            owner: "A",
+            roomId: "!roomE:test",
+            eventId: "$ev-E",
+            counts: ["unread": 10],
+            defaults: nil,
+            eventReadStatus: .unread,
+            stateFile: stateFile
+        )
+        assert(fifth?.intValue == 5, "expected 5 after 4 concurrent processes + 1, got \(String(describing: fifth))")
+
+        // 3. Смена поколения gen сбрасывает устаревший журнал NSE.
+        assert(PrimaryBadgeSnapshot.save(
+            ["clientName": "A", "count": 0, "rooms": [String](), "excluded": [String](), "seen": [String](), "marked": 0],
+            defaults: nil,
+            stateFile: stateFile
+        ))
+        // 4. Подтверждённый .read через NotificationService возвращает badge == nil
+        // и НЕ мутирует журнал (следующая новая комната даёт 1, а не 2!).
+        let readService = NotificationService()
+        readService.diagnosticJournal = NativePushJournal(directory: base.appendingPathComponent("read-j"))
+        readService.badgeStateFile = stateFile
+        readService.renderIntent = { content, _ in content }
+        readService.readBannerSweepWithStatus = { _, _, _, done in
+            DispatchQueue.global().async {
+                done(ReadBannerSweep.SweepOutcome(removed: 1, eventStatus: .read))
+            }
+        }
+        let readContent = UNMutableNotificationContent()
+        readContent.userInfo = [
+            "room_id": "!read-on-mac:test",
+            "event_id": "$already-read",
+            "client_name": "A",
+            "counts": ["unread": 6],
+            "type": "m.room.message",
+            "sender_display_name": "Коллега",
+            "content": ["msgtype": "m.text", "body": "привет"],
+        ]
+        var deliveredRead: UNNotificationContent?
+        let readDone = DispatchSemaphore(value: 0)
+        readService.didReceive(UNNotificationRequest(identifier: "r1", content: readContent, trigger: nil)) { c in
+            deliveredRead = c
+            readDone.signal()
+        }
+        assert(readDone.wait(timeout: .now() + 5) == .success)
+        assert(deliveredRead?.badge == nil, "read event must NOT set badge, got \(String(describing: deliveredRead?.badge))")
+        let diagRead = PrimaryBadgeSnapshot.diagnostics(defaults: nil, stateFile: stateFile)
+        assert(diagRead["nse_reason"] as? String == "seen")
+        assert(diagRead["event_read_status"] as? String == "read")
+
+        // Следующее реально непрочитанное событие в новой комнате → бейдж 1 (не 2).
+        let afterRead = PrimaryBadgeSnapshot.forAlert(
+            owner: "A",
+            roomId: "!truly-new:test",
+            eventId: "$new-1",
+            counts: ["unread": 6],
+            defaults: nil,
+            eventReadStatus: .unread,
+            stateFile: stateFile
+        )
+        assert(afterRead?.intValue == 1, "expected 1 after suppressed read, got \(String(describing: afterRead))")
+
+        // 5. Гонка serviceExtensionTimeWillExpire() и позднего callback sweep → ровно 1 вызов!
+        let raceService = NotificationService()
+        raceService.diagnosticJournal = NativePushJournal(directory: base.appendingPathComponent("race-j"))
+        raceService.badgeStateFile = stateFile
+        raceService.renderIntent = { content, _ in content }
+        var sweepDone: ((ReadBannerSweep.SweepOutcome) -> Void)?
+        raceService.readBannerSweepWithStatus = { _, _, _, done in
+            sweepDone = done
+        }
+        let raceContent = UNMutableNotificationContent()
+        raceContent.userInfo = [
+            "room_id": "!race-room:test",
+            "event_id": "$race-ev",
+            "client_name": "A",
+            "counts": ["unread": 6],
+            "type": "m.room.message",
+            "sender_display_name": "Коллега",
+            "content": ["msgtype": "m.text", "body": "тест"],
+        ]
+        var raceCalls = 0
+        let raceLock = NSLock()
+        raceService.didReceive(UNNotificationRequest(identifier: "race", content: raceContent, trigger: nil)) { _ in
+            raceLock.lock()
+            raceCalls += 1
+            raceLock.unlock()
+        }
+        // Истечение времени приходит раньше sweep; затем приходит sweep.
+        raceService.serviceExtensionTimeWillExpire()
+        sweepDone?(ReadBannerSweep.SweepOutcome(removed: 0, eventStatus: .read))
+        Thread.sleep(forTimeInterval: 0.15)
+        assert(raceCalls == 1, "expire+callback race must invoke handler once, got \(raceCalls)")
+        let diagUnknown = PrimaryBadgeSnapshot.diagnostics(defaults: nil, stateFile: stateFile)
+        assert(diagUnknown["event_read_status"] as? String == "unknown")
+
+        // 5b. sweep уже вернул .read, пока avatar висит, затем приходит expire ->
+        // сохранённый .read НЕ теряется, badge остаётся nil и журнал не мутируется!
+        assert(PrimaryBadgeSnapshot.save(
+            ["clientName": "A", "count": 3, "rooms": ["!r1:t"], "excluded": [String](), "seen": [String](), "marked": 0],
+            defaults: nil,
+            stateFile: stateFile
+        ))
+        let avatarHangService = NotificationService()
+        avatarHangService.diagnosticJournal = NativePushJournal(directory: base.appendingPathComponent("avhang-j"))
+        avatarHangService.badgeStateFile = stateFile
+        let sweepApplied = DispatchSemaphore(value: 0)
+        avatarHangService.readBannerSweepWithStatus = { _, _, _, done in
+            done(ReadBannerSweep.SweepOutcome(removed: 1, eventStatus: .read))
+            sweepApplied.signal()
+        }
+        avatarHangService.avatarFetcherOverride = { _, _, _ in
+            // Намеренно не вызываем completion — имитируем зависшую загрузку аватара.
+        }
+        let avHangContent = UNMutableNotificationContent()
+        avHangContent.userInfo = [
+            "room_id": "!r2:t",
+            "event_id": "$already-read-before-expire",
+            "client_name": "A",
+            "counts": ["unread": 4],
+            "type": "m.room.message",
+            "sender_display_name": "Коллега",
+            "content": ["msgtype": "m.text", "body": "тест"],
+        ]
+        var avHangDelivered: UNNotificationContent?
+        let avHangDone = DispatchSemaphore(value: 0)
+        avatarHangService.didReceive(UNNotificationRequest(identifier: "avhang", content: avHangContent, trigger: nil)) { c in
+            avHangDelivered = c
+            avHangDone.signal()
+        }
+        assert(sweepApplied.wait(timeout: .now() + 2) == .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        avatarHangService.serviceExtensionTimeWillExpire()
+        assert(avHangDone.wait(timeout: .now() + 2) == .success)
+        assert(avHangDelivered?.badge == nil, "expire after sweep(.read) must keep badge nil, got \(String(describing: avHangDelivered?.badge))")
+        let diagAfterAvHang = PrimaryBadgeSnapshot.diagnostics(defaults: nil, stateFile: stateFile)
+        assert(diagAfterAvHang["nse_reason"] as? String == "seen", "expected nse_reason=seen, got \(diagAfterAvHang)")
+        assert(diagAfterAvHang["event_read_status"] as? String == "read")
+
+        // 6. liza_clear == 2 всегда отдаёт badge == nil (без ошибочного обнуления).
+        let clearService = NotificationService()
+        clearService.diagnosticJournal = NativePushJournal(directory: base.appendingPathComponent("clear2-j"))
+        clearService.badgeStateFile = stateFile
+        clearService.readBannerSweep = { _, _, done in done(1) }
+        let clearContent = UNMutableNotificationContent()
+        clearContent.userInfo = ["liza_clear": 2, "client_name": "A", "counts": ["unread": 0]]
+        var clearDelivered: UNNotificationContent?
+        let clearDone = DispatchSemaphore(value: 0)
+        clearService.didReceive(UNNotificationRequest(identifier: "c2", content: clearContent, trigger: nil)) { c in
+            clearDelivered = c
+            clearDone.signal()
+        }
+        assert(clearDone.wait(timeout: .now() + 5) == .success)
+        assert(clearDelivered?.badge == nil, "liza_clear=2 must keep badge nil")
+        print("LABA-3365: flock multiprocess + read suppression + expire race + clear=nil PASS")
     }
 
     /// Прогоняет пуш через настоящий didReceive. macOS не перерисовывает title

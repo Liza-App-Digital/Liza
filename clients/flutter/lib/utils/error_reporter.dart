@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:matrix/matrix.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/adaptive_dialogs/adaptive_dialog_action.dart';
 
 class ErrorReporter {
@@ -50,7 +50,7 @@ class ErrorReporter {
             child: Text(L10n.of(context).close),
           ),
           AdaptiveDialogAction(
-            onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+            onPressed: () => copyTextToClipboard(text),
             child: Text(L10n.of(context).copy),
           ),
           AdaptiveDialogAction(

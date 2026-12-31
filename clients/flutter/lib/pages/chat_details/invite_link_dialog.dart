@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
@@ -9,6 +8,7 @@ import 'package:liza/pages/opening/invitation_card.dart';
 import 'package:liza/utils/invitation_preview.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/utils/auth_proxy_service.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 
 /// Диалог "Получить ссылку-приглашение" для рума.
@@ -152,8 +152,8 @@ class _InviteLinkDialogState extends State<InviteLinkDialog> {
     if (url == null) return;
     final copiedText = L10n.of(context).inviteLinkCopied;
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    await Clipboard.setData(ClipboardData(text: url));
-    if (!mounted) return;
+    final copied = await copyTextToClipboard(url);
+    if (!mounted || !copied) return;
     showCopyToast(context, copiedText, overlay: overlay);
   }
 

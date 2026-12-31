@@ -1010,11 +1010,7 @@ class _InputBarState extends State<InputBar> {
             withSendingTxidHeld(
               room,
               txid,
-              () => room.sendFileEvent(
-                file,
-                txid: txid,
-                shrinkImageMaxDimension: 1600,
-              ),
+              () => room.sendFileEvent(file, txid: txid),
             );
           },
         ),

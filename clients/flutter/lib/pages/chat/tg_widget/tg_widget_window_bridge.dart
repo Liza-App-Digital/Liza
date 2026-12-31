@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/config/setting_keys.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_api.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_bubble.dart';
 import 'package:liza/pages/chat/tg_widget/tg_widget_engine.dart';
@@ -237,7 +238,7 @@ class WidgetWindowBridge implements TgWidgetSessionDelegate {
   }
 
   @override
-  void copyText(String text) => unawaited(Clipboard.setData(ClipboardData(text: text)));
+  void copyText(String text) => unawaited(copyTextToClipboard(text));
 
   @override
   void haptic(String kind, String? style) {

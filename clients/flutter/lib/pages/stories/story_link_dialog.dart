@@ -1,9 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-
-import 'package:matrix/matrix.dart';
 
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 
 /// Ссылка на сторис для ручного копирования (LABA-2615): показывается, когда
 /// браузер отверг запись в буфер. Нажатие «Копировать» — свежий жест при
@@ -23,11 +21,9 @@ class StoryLinkDialog extends StatelessWidget {
 
   Future<void> _copy(BuildContext context) async {
     final navigator = Navigator.of(context);
-    try {
-      await Clipboard.setData(ClipboardData(text: url));
-    } catch (e, s) {
+    final copied = await copyTextToClipboard(url);
+    if (!copied) {
       // Ссылка остаётся выделяемой в диалоге — пользователь скопирует сам.
-      Logs().w('Story link manual copy rejected', e, s);
       return;
     }
     navigator.pop(true);

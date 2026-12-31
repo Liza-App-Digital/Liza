@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from synapse.api.errors import SynapseError
 from synapse.event_auth import get_named_level, get_user_power_level
 from synapse.storage.invite_rule import InviteRule
-from synapse.types import UserID
+from synapse.types import UserID, contains_invalid_mxid_characters
 from synapse_modules.single_space_guard._guard import creation_kind
 
 from ._company import domain_of
@@ -23,6 +23,7 @@ from ._scope import (
 )
 
 _DIRECT = "io.liza.direct_to"
+_PERSONAL_SERVER = "user.liza.ru"
 _LIZA = "@liza:" + BOT_DOMAIN
 _PUBLIC = ("public", "knock", "knock_restricted")
 _MEMBERSHIP = ("join", "invite", "knock", "ban")
@@ -69,10 +70,19 @@ def _bot(uid):
     return domain_of(uid) == BOT_DOMAIN or uid in _NATIVE
 
 
-def _direct_pair(creator, peer):
+def _work_to_personal(creator, peer):
+    return (
+        domain_of(peer) == _PERSONAL_SERVER
+        and domain_of(creator) not in (_PERSONAL_SERVER, BOT_DOMAIN)
+        and not _bot(creator)
+    )
+
+
+def _direct_pair(creator, peer, *, marked=False):
     if not _valid(peer) or peer == creator:
         return None
-    if domain_of(peer) != domain_of(creator) and not (_bot(peer) or _bot(creator)):
+    if (domain_of(peer) != domain_of(creator) and not (_bot(peer) or _bot(creator))
+            and not (marked and _work_to_personal(creator, peer))):
         return None
     return frozenset((creator, peer))
 
@@ -294,6 +304,21 @@ class InvitePolicy:
             "user_id", "display_name", "avatar_url", "homeserver", "account_type", "account_company_name",
         )}
 
+    async def direct_target(self, actor, address):
+        """Одно направление и один адрес. Не запрашиваем чужие справочники."""
+        if not address or not self.module._is_company or not self.api.is_mine(actor):
+            return None
+        target = address if address.startswith("@") else "@" + address
+        people = Directory(frozenset(), frozenset(), frozenset(), self.module.deny_list)
+        if (not _valid(target) or not _work_to_personal(actor, target)
+                or contains_invalid_mxid_characters(UserID.from_string(target).localpart)
+                or not people.human(target) or not people.human(actor)
+                or not _active(await self.api.get_userinfo_by_id(actor))
+                or not await self.scope.root(self.local)):
+            return None
+        profile = await self._account(target, actor)
+        return profile if profile and profile["account_type"] == "personal" else None
+
     async def _can_receive(self, room, inviter, user):
         if self.api.is_mine(inviter) or self.api.is_mine(user):
             return bool(await self._account(user, inviter))
@@ -410,17 +435,24 @@ class InvitePolicy:
         # Между сотрудниками диалог не является группой. Признак
         # закреплён в неизменяемом create и относится только к этой паре.
         if (not root and config.get("is_direct") is True and len(targets) == 1
-                and _direct_pair(sender, targets[0]) and not config.get("name")
+                and _direct_pair(sender, targets[0], marked=True) and not config.get("name")
                 and not content.get("type") and config.get("visibility") != "public"
                 and config.get("preset") != "public_chat"
                 and not any(e.get("type") == "m.room.join_rules"
                             and (e.get("content") or {}).get("join_rule") != "invite"
                             for e in config.get("initial_state") or ())):
-            if not (_bot(targets[0]) or _bot(sender)) and not await self._account(targets[0], sender):
+            if _work_to_personal(sender, targets[0]):
+                if not await self.direct_target(sender, targets[0]):
+                    raise forbidden()
+            elif not (_bot(targets[0]) or _bot(sender)) and not await self._account(targets[0], sender):
                 raise forbidden()
             content[_DIRECT] = targets[0]
             return
 
+        # Неподходящий межсерверный диалог не должен стать личной группой.
+        if (not root and config.get("is_direct") and any(
+                domain_of(t) != self.local and not _bot(t) for t in targets)):
+            raise forbidden()
         directory = await self.scope.directory(root, sender) if root else None
         power = config.get("power_level_content_override") or {}
         for target in targets:
@@ -451,7 +483,7 @@ class InvitePolicy:
             return None
         peer = create.content.get(_DIRECT)
         if peer:
-            return _direct_pair(create.sender, peer)
+            return _direct_pair(create.sender, peer, marked=True)
         if (_name(state) or create.content.get("type") or create.content.get("com.liza.chat.type")
                 or _get(state, "m.room.join_rules").get("join_rule", "invite") != "invite"):
             return None
@@ -475,6 +507,9 @@ class InvitePolicy:
             pair = await self._direct(room, state)
             if not pair or target not in pair or actor not in pair:
                 return False
+            create = state["m.room.create", ""]
+            if _work_to_personal(create.sender, create.content[_DIRECT]):
+                return actor == create.sender and bool(await self.direct_target(actor, target))
         placement = await self._placement(room, actor, state, target, need_name=False)
         if placement.inviter_banned:
             return False

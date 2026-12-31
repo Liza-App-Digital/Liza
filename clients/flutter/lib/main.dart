@@ -135,7 +135,11 @@ void main([List<String> args = const []]) async {
       debugPrint('[BOOT] Monitoring active=${Monitoring.isActive}');
       final crash = AppExitTracker.instance?.evidence;
       if (crash != null) {
-        Monitoring.captureMessage('[win-crash] ${crash.signature}');
+        Monitoring.reportWindowsCrash(
+          crash,
+          lastScreen: AppExitTracker.instance?.lastScreen,
+          stage: AppExitTracker.instance?.lastStage,
+        );
       }
       // Heartbeat живости флота — fire-and-forget (не блокирует старт). No-op без
       // мониторинга; троттлится по номеру сборки (см. Monitoring.reportHealthHeartbeat).

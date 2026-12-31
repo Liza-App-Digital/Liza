@@ -56,6 +56,22 @@ Future<void> confirmNativeCrash() async {
   if (crashed == true) tracker.confirmCrash();
 }
 
+/// Прочитать и удалить маркер чистого выхода Windows (`liza_clean_exit.pid`),
+/// который C++ runner записывает ПОСЛЕ разрушения окна и `CoUninitialize()`.
+int? consumeWindowsCleanExitPid(File marker) {
+  try {
+    if (!marker.existsSync()) return null;
+    final raw = marker.readAsStringSync().trim();
+    marker.deleteSync();
+    return int.tryParse(raw);
+  } catch (_) {
+    try {
+      if (marker.existsSync()) marker.deleteSync();
+    } catch (_) {}
+    return null;
+  }
+}
+
 /// Начать учёт запуска. Зовётся в самом начале `main()`; фоновый режим Android
 /// (без интерфейса) запуском не считается.
 Future<void> beginAppExitTracking() async {
@@ -72,8 +88,16 @@ Future<void> beginAppExitTracking() async {
     final tracker = AppExitTracker(
       File('${support.path}${Platform.pathSeparator}liza_app_exit.json'),
     );
+    final cleanMarkerFile = File(
+      '${support.path}${Platform.pathSeparator}liza_clean_exit.pid',
+    );
+    final cleanExitPid = PlatformInfos.isWindows
+        ? consumeWindowsCleanExitPid(cleanMarkerFile)
+        : null;
     tracker.begin(
       build: int.tryParse(package.buildNumber) ?? 0,
+      cleanExitPid: cleanExitPid,
+      currentPid: PlatformInfos.isWindows ? pid : null,
       found: PlatformInfos.isWindows
           ? findCrashEnvelopes([
               await sentryNativeDatabasePath(),
@@ -84,6 +108,18 @@ Future<void> beginAppExitTracking() async {
           : const {},
     );
     AppExitTracker.instance = tracker;
+    if (PlatformInfos.isWindows) {
+      // Передаём нативному runner путь и PID текущего процесса: файл будет
+      // записан только в самом конце wWinMain после разрушения окна и COM.
+      unawaited(
+        const MethodChannel('liza/app_exit')
+            .invokeMethod<void>('armCleanExitMarker', {
+              'path': cleanMarkerFile.path,
+              'pid': pid,
+            })
+            .catchError((_) {}),
+      );
+    }
     AppLifecycleListener(
       // На десктопе окно без фокуса (`inactive`) остаётся на экране.
       onStateChange: (state) {

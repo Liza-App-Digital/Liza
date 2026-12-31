@@ -574,6 +574,8 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
   final onKeyVerificationRequestSub = <String, StreamSubscription>{};
   final onNotification = <String, StreamSubscription>{};
   final onSyncBadgeUpdate = <String, StreamSubscription>{};
+  final onSyncPushRecoverySub = <String, StreamSubscription<SyncStatusUpdate>>{};
+  final _hadSyncErrorForPush = <String, bool>{};
   final _unseenProjections = <String, UnseenProjectionSubscription>{};
   final _archiveReturns = <String, ArchiveReturnWatcher>{};
   final onSyncGhostSeen = <String, StreamSubscription>{};
@@ -733,9 +735,11 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       );
       final loggedInWithMultipleClients = widget.clients.length > 1;
       if (state == LoginState.softLoggedOut) {
+        backgroundPush?.invalidateClientForLogout(c);
         _pushContract?.detach(c, logout: true);
       }
       if (state == LoginState.loggedIn && c.userID != null) {
+        backgroundPush?.onClientLoggedIn(c);
         LoginAttempt.succeeded();
         _syncMonitoringIdentity();
         _pushContract?.attach(c, renewed: true);
@@ -749,6 +753,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         WebAudioCache.instance.clearForClient(c.clientName);
         SessionKeyRequestCoordinator.instance.clearForClient(c.clientName);
         unawaited(PendingMediaLedger.instance.clearForClient(c.clientName));
+        backgroundPush?.invalidateClientForLogout(c);
         backgroundPush?.clearSystemBannerState(c.clientName);
         _cancelSubs(c.clientName);
         _pushContract?.detach(c, logout: true);
@@ -1059,6 +1064,18 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
               unawaited(push.clearNotificationsOfRoomsReadSinceLastSync(c));
             }
           });
+      // LABA-3363 AC #1: восстановление подписки при переходе sync из error ->
+      // finished (через waitingForResponse/processing/cleaningUp) для КАЖДОГО
+      // аккаунта независимо. Отменяется в _cancelSubs и dispose.
+      onSyncPushRecoverySub[name] ??= c.onSyncStatus.stream.listen((status) {
+        if (status.status == SyncStatus.error) {
+          _hadSyncErrorForPush[name] = true;
+        } else if (status.status == SyncStatus.finished &&
+            _hadSyncErrorForPush[name] == true) {
+          _hadSyncErrorForPush[name] = false;
+          unawaited(backgroundPush?.onNetworkRecovered(onlyClient: c));
+        }
+      });
     }
   }
 
@@ -1095,6 +1112,9 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     onNotification.remove(name);
     onSyncBadgeUpdate[name]?.cancel();
     onSyncBadgeUpdate.remove(name);
+    onSyncPushRecoverySub[name]?.cancel();
+    onSyncPushRecoverySub.remove(name);
+    _hadSyncErrorForPush.remove(name);
     onSyncGhostSeen[name]?.cancel();
     onSyncGhostSeen.remove(name);
     _ghostSeenRooms.remove(name);
@@ -1207,6 +1227,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       accounts: () => Monitoring.collectPushAccounts(
         widget.clients,
         registrations: backgroundPush?.pusherRegisteredByClient ?? const {},
+        subscriptions: backgroundPush?.subscriptionReportSnapshots() ?? const {},
       ),
       platform: pushReportPlatform(),
       canSend: () => mounted,
@@ -1285,6 +1306,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
         _refreshHttpClients();
         FailoverState.onNetworkChanged();
         _syncStallWatch?.onNetworkChanged();
+        unawaited(backgroundPush?.onNetworkRecovered());
       },
       isMobile: PlatformInfos.isMobile,
       enableDesktopNetworkChange:
@@ -1667,6 +1689,7 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
       final accounts = Monitoring.collectPushAccounts(
         widget.clients,
         registrations: backgroundPush?.pusherRegisteredByClient ?? const {},
+        subscriptions: backgroundPush?.subscriptionReportSnapshots() ?? const {},
       );
       final info = await PackageInfo.fromPlatform();
       final health = await NotificationHealth.instance.refresh();
@@ -1816,6 +1839,10 @@ class MatrixState extends State<Matrix> with WidgetsBindingObserver {
     for (final s in onSyncBadgeUpdate.values) {
       s.cancel();
     }
+    for (final s in onSyncPushRecoverySub.values) {
+      s.cancel();
+    }
+    _hadSyncErrorForPush.clear();
     for (final s in onAccountDataSub.values) {
       s.cancel();
     }

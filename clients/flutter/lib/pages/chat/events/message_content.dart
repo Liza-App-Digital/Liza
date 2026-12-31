@@ -26,6 +26,7 @@ import '../../../utils/platform_infos.dart';
 import '../../../utils/session_key_request_coordinator.dart';
 import '../../../utils/url_launcher.dart';
 import 'audio_player.dart';
+import 'capsule_question_message.dart';
 import 'bot_interactive_content.dart';
 import 'inline_bot_video.dart';
 import 'bot_invoice_content.dart';
@@ -529,10 +530,7 @@ class MessageContent extends StatelessWidget {
             // голосовых/файлов (по просьбе пользователя), а не inline в конце
             // последней строки. `_withCornerTime` держит ширину пузыря по
             // содержимому через `IntrinsicWidth`.
-            return _withCornerTime(
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
-                child: SelectableMessageText.body(
+            final textBody = SelectableMessageText.body(
                   context,
                   HtmlMessage(
                     html: html,
@@ -559,7 +557,23 @@ class MessageContent extends StatelessWidget {
                       EventCheckboxRoomExtension.relationshipType,
                     ),
                   ),
-                ),
+            );
+            final source = capsuleQuestionSource(event, timeline);
+            return _withCornerTime(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+                child: source == null
+                    ? textBody
+                    : CapsuleQuestionMessage(
+                        question: source,
+                        room: event.room,
+                        answer: event.senderId == MatrixState.lizaMxid
+                            ? event.calcUnlocalizedBody(hideReply: true)
+                            : null,
+                        color: textColor,
+                        linkColor: linkColor,
+                        child: textBody,
+                      ),
               ),
             );
         }

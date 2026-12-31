@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:matrix/matrix.dart';
+import 'package:path/path.dart' as p;
 
 import 'package:liza/utils/journey.dart';
 import 'package:liza/utils/matrix_sdk_extensions/event_extension.dart';
@@ -109,7 +110,7 @@ void main() {
       },
     );
     expect(result.outcome, 'ok');
-    expect(opened, '${tmp.path}/attachments/key/Отчёт 09_33.txt');
+    expect(opened, p.join(tmp.path, 'attachments', 'key', 'Отчёт 09_33.txt'));
     expect(errors, 0);
   });
 

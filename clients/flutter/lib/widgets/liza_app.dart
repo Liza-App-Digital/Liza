@@ -12,6 +12,7 @@ import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/chat/mini_app_overlay.dart';
 import 'package:liza/utils/adaptive_orientation.dart';
 import 'package:liza/utils/invite_link_parser.dart';
+import 'package:liza/utils/app_exit/app_exit_tracker.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/widgets/app_lock.dart';
@@ -85,6 +86,7 @@ class LizaApp extends StatelessWidget {
       if (path.isEmpty || path == last) return;
       last = path;
       Monitoring.breadcrumb('nav', path);
+      AppExitTracker.instance?.screen(path);
     });
     return router;
   }

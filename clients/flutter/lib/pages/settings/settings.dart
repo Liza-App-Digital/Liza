@@ -119,12 +119,16 @@ class SettingsController extends State<Settings> {
       return;
     }
     final matrix = Matrix.of(context);
+    // Захватываем конкретный клиент ДО await: переключение активного аккаунта
+    // во время удаления pusher'а не должно разлогинить соседний аккаунт (LABA-3363).
+    final targetClient = matrix.client;
     matrix.markExplicitLogout();
+    matrix.backgroundPush?.invalidateClientForLogout(targetClient);
     await showFutureLoadingDialog(
       context: context,
       future: () async {
-        await matrix.backgroundPush?.removeOwnPusher(matrix.client);
-        await matrix.client.logout();
+        await matrix.backgroundPush?.removeOwnPusher(targetClient);
+        await targetClient.logout();
       },
     );
   }

@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart';
 
 import 'package:liza/config/app_config.dart';
+import 'package:liza/utils/background_http_request.dart';
+import 'package:liza/utils/http_stack.dart';
 
 /// Команда меню «/» бота (Liza Bot API `setMyCommands`).
 class BotCommand {
@@ -20,15 +22,34 @@ class BotCommand {
 /// или `chat`), а для анонимных/старых клиентов сохраняется публичный фолбэк.
 /// Кэш в памяти на 5 минут по `(homeserver, caller, bot, scope, roomId)`.
 class BotCommandsRegistry {
-  BotCommandsRegistry._();
+  BotCommandsRegistry._() {
+    HttpStackState.notifier.addListener(_onHttpStackChanged);
+  }
 
   static final BotCommandsRegistry instance = BotCommandsRegistry._();
 
   /// Бампается, когда команды приехали — композер перестраивает подсказки.
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
+  http.Client? _ownedHttpClient;
+  http.Client? _testHttpClient;
+  int _generation = 0;
+
   @visibleForTesting
-  http.Client httpClient = http.Client();
+  http.Client get httpClient =>
+      _testHttpClient ?? (_ownedHttpClient ??= http.Client());
+
+  @visibleForTesting
+  set httpClient(http.Client value) {
+    _testHttpClient = value;
+  }
+
+  void _onHttpStackChanged() {
+    _generation++;
+    final old = _ownedHttpClient;
+    _ownedHttpClient = null;
+    old?.close();
+  }
 
   static const Duration _ttl = Duration(minutes: 5);
 
@@ -91,10 +112,14 @@ class BotCommandsRegistry {
       return Future.value();
     }
     // Блок, а не стрелка: remove() вернул бы сам этот Future, и whenComplete
-    // ждал бы его же — вечное ожидание.
-    final future = load(client, botMxid, scope: scope, roomId: roomId)
+    // ждал бы его же — вечное ожидание. Проверяем identical(), чтобы старый
+    // запрос после reset() не удалил свежий _inFlight с тем же ключом.
+    late final Future<void> future;
+    future = load(client, botMxid, scope: scope, roomId: roomId)
         .whenComplete(() {
-          _inFlight.remove(key);
+          if (identical(_inFlight[key], future)) {
+            _inFlight.remove(key);
+          }
         });
     _inFlight[key] = future;
     return future;
@@ -133,10 +158,16 @@ class BotCommandsRegistry {
       if (token != null && token.isNotEmpty && client.homeserver != null)
         'X-Liza-Homeserver': client.homeserver!.toString(),
     };
+    final gen = _generation;
     try {
-      final resp = await httpClient
-          .get(url, headers: headers.isEmpty ? null : headers)
-          .timeout(const Duration(seconds: 8));
+      final resp = await sendBackgroundHttpRequest(
+        client: httpClient,
+        method: 'GET',
+        url: url,
+        headers: headers.isEmpty ? null : headers,
+        timeout: const Duration(seconds: 8),
+      );
+      if (gen != _generation) return;
       _fetchedAt[key] = now();
       if (resp.statusCode != 200) {
         Logs().w('[BotCommands] $url → ${resp.statusCode}');
@@ -147,17 +178,24 @@ class BotCommandsRegistry {
       );
       revision.value++;
     } catch (e) {
-      _fetchedAt[key] = now();
+      if (gen == _generation) {
+        _fetchedAt[key] = now();
+      }
       Logs().w('[BotCommands] load failed ($url): $e');
     }
   }
 
   @visibleForTesting
   void reset() {
+    _generation++;
     now = DateTime.now;
     _commands.clear();
     _fetchedAt.clear();
     _inFlight.clear();
+    _testHttpClient = null;
+    final old = _ownedHttpClient;
+    _ownedHttpClient = null;
+    old?.close();
   }
 }
 

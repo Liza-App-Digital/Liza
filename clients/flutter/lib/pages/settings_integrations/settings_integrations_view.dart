@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:liza/config/themes.dart';
 import 'package:liza/l10n/l10n.dart';
 import 'package:liza/pages/settings_integrations/settings_integrations.dart';
 import 'package:liza/utils/mcp_connections.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 
 /// Витрина MCP-подключений: «Подключенные» + «Каталог расширений».
@@ -417,8 +417,8 @@ class _ExampleRow extends StatelessWidget {
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () async {
-          await Clipboard.setData(ClipboardData(text: text));
-          if (!context.mounted) return;
+          final copied = await copyTextToClipboard(text);
+          if (!context.mounted || !copied) return;
           showCopyToast(context, l10n.settingsMcpExampleCopied);
         },
         child: Container(

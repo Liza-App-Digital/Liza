@@ -11,6 +11,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/code_highlight_theme.dart';
 import 'package:liza/utils/event_checkbox_extension.dart';
+import 'package:liza/utils/markdown_links.dart';
 import 'package:liza/widgets/avatar.dart';
 import 'package:liza/widgets/future_loading_dialog.dart';
 import 'package:liza/widgets/mxc_image.dart';
@@ -180,6 +181,20 @@ class _HtmlMessageState extends State<HtmlMessage> {
     );
   }
 
+  TextSpan _namedLink(BuildContext context, String label, String url) {
+    return TextSpan(
+      text: label,
+      style: widget.linkStyle,
+      mouseCursor: SystemMouseCursors.click,
+      recognizer: buildLinkRecognizer(
+        context: context,
+        url: url,
+        onOpen: () => UrlLauncher(context, url, label).launchUrl(),
+        pool: _linkRecognizers,
+      ),
+    );
+  }
+
   /// Transforms a Node to an InlineSpan.
   InlineSpan _renderHtml(dom.Node node, BuildContext context, {int depth = 1}) {
     final fontSize = widget.fontSize;
@@ -199,26 +214,36 @@ class _HtmlMessageState extends State<HtmlMessage> {
       // Single linebreak nodes between Elements are ignored:
       if (text == '\n') text = '';
 
-      // Автоопределённые ссылки в тексте: тап открывает, правый клик/долгое
-      // нажатие — меню ссылки (LABA-1965). Заменяет LinkifySpan, чтобы навесить
-      // на каждую ссылку свой распознаватель с контекстным меню.
-      return TextSpan(
-        children: buildLinkifiedSpans(
-          context: context,
-          text: text,
-          // Явный стиль (паритет с media_caption/poll): сырой TextSpan без style
-          // в офскрин-снимке пузыря (toImageSync для контекстного меню)
-          // подхватывает ambient DefaultTextStyle, который вне Material
-          // резолвится в Flutter _errorTextStyle → жёлтая двойная линия.
-          textStyle: TextStyle(
-            color: textColor,
-            fontSize: fontSize,
-            decoration: TextDecoration.none,
-          ),
-          linkStyle: linkStyle,
-          onOpen: widget.onOpen,
-          recognizerPool: _linkRecognizers,
+      // Явный стиль защищает снимок пузыря для контекстного меню от
+      // жёлтой двойной линии вне Material (см. build).
+      List<InlineSpan> plainSpans(String value) => buildLinkifiedSpans(
+        context: context,
+        text: value,
+        textStyle: TextStyle(
+          color: textColor,
+          fontSize: fontSize,
+          decoration: TextDecoration.none,
         ),
+        linkStyle: linkStyle,
+        onOpen: widget.onOpen,
+        recognizerPool: _linkRecognizers,
+      );
+      // Подпись внутри <a> наследует цвет и подчёркивание ссылки.
+      // plainSpans сбросил бы их даже у текста без скобок.
+      for (var parent = node.parent; parent != null; parent = parent.parent) {
+        if (parent.localName == 'a' || parent.localName == 'pre') {
+          return TextSpan(text: text);
+        }
+      }
+      if (!text.contains(']')) return TextSpan(children: plainSpans(text));
+      return TextSpan(
+        children: [
+          for (final part in splitMarkdownLinks(text))
+            if (part.url case final url?)
+              _namedLink(context, part.text, url)
+            else
+              ...plainSpans(part.text),
+        ],
       );
     }
 
@@ -266,16 +291,7 @@ class _HtmlMessageState extends State<HtmlMessage> {
         }
         if (context.findAncestorWidgetOfExactType<SelectableMessageText>() !=
             null) {
-          return TextSpan(
-            text: node.text,
-            style: linkStyle,
-            recognizer: buildLinkRecognizer(
-              context: context,
-              url: href,
-              onOpen: () => UrlLauncher(context, href, node.text).launchUrl(),
-              pool: _linkRecognizers,
-            ),
-          );
+          return _namedLink(context, node.text, href);
         }
         return WidgetSpan(
           child: Tooltip(

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -143,12 +145,13 @@ Future<DividerAlignment?> retryAlignRowBottomToDivider(
   required bool Function() isAlive,
 }) async {
   if (!isAlive() || !controller.hasClients) return null;
-  final initialPixels = controller.position.pixels;
+  var expectedPixels = controller.position.pixels;
+  var programmaticJump = false;
   var userInteracted = hasUserInterruptedDividerRetry(
     userScrollDirection: controller.position.userScrollDirection,
     isAutoScrolling: controller.isAutoScrolling,
-    currentPixels: initialPixels,
-    initialPixels: initialPixels,
+    currentPixels: expectedPixels,
+    initialPixels: expectedPixels,
   );
   if (userInteracted) return null;
 
@@ -156,9 +159,12 @@ Future<DividerAlignment?> retryAlignRowBottomToDivider(
     if (!controller.hasClients) return;
     if (hasUserInterruptedDividerRetry(
       userScrollDirection: controller.position.userScrollDirection,
-      isAutoScrolling: controller.isAutoScrolling,
+      // Во время программного `instantJumpToEventRow` / `alignRowBottomToDivider`
+      // проверяем только реальный жест (`userScrollDirection != idle`), иначе
+      // собственный `jumpTo` прерывал бы повтор (P1.1).
+      isAutoScrolling: controller.isAutoScrolling || programmaticJump,
       currentPixels: controller.position.pixels,
-      initialPixels: initialPixels,
+      initialPixels: expectedPixels,
     )) {
       userInteracted = true;
     }
@@ -172,26 +178,135 @@ Future<DividerAlignment?> retryAlignRowBottomToDivider(
       userScrollDirection: controller.position.userScrollDirection,
       isAutoScrolling: controller.isAutoScrolling,
       currentPixels: controller.position.pixels,
-      initialPixels: initialPixels,
+      initialPixels: expectedPixels,
     )) {
       return null;
     }
     final index = recomputeIndex();
     if (index < 0) return null;
-    await controller.scrollToIndex(
-      index,
-      duration: Duration.zero,
-      preferPosition: AutoScrollPosition.middle,
-    );
-    if (userInteracted || !isAlive()) return null;
-    return await alignRowBottomToDivider(
+    programmaticJump = true;
+    final jumped = await instantJumpToEventRow(
       controller,
-      rowId,
+      rowId: rowId,
+      targetIndex: index,
       isAlive: () => !userInteracted && isAlive(),
     );
+    programmaticJump = false;
+    if (controller.hasClients) expectedPixels = controller.position.pixels;
+    if (userInteracted || !isAlive()) return null;
+    if (!jumped) {
+      await controller.scrollToIndex(
+        index,
+        duration: const Duration(milliseconds: 1),
+        preferPosition: AutoScrollPosition.middle,
+      );
+      if (controller.hasClients) expectedPixels = controller.position.pixels;
+      if (userInteracted || !isAlive()) return null;
+    }
+    programmaticJump = true;
+    try {
+      return await alignRowBottomToDivider(
+        controller,
+        rowId,
+        isAlive: () => !userInteracted && isAlive(),
+      );
+    } finally {
+      programmaticJump = false;
+    }
   } finally {
     controller.removeListener(detectUserScroll);
   }
+}
+
+/// Безанимационно подводит reverse-ленту к строке [rowId] (индекс [targetIndex]
+/// в списке видимых событий), пока её тег не появится в `controller.tagMap`.
+///
+/// В отличие от `AutoScrollController.scrollToIndex(duration: 250ms)`,
+/// использует мгновенные `jumpTo` + `endOfFrame` с оценкой шага по средней
+/// высоте смонтированных строк: 0 мс анимации, `isAutoScrolling` не поднимается,
+/// немедленно прерывается при смене поколения ([isAlive]) или пользовательском
+/// жесте. После возврата `true` точное выравнивание отсечки выполняет
+/// [alignRowBottomToDivider].
+Future<bool> instantJumpToEventRow(
+  AutoScrollController controller, {
+  required String rowId,
+  required int targetIndex,
+  required bool Function() isAlive,
+  int maxSteps = 60,
+}) async {
+  var stalledAtBound = 0;
+  for (var step = 0; step < maxSteps; step++) {
+    if (!isAlive() || !controller.hasClients) return false;
+    final position = controller.position;
+    if (!position.hasContentDimensions) {
+      await WidgetsBinding.instance.endOfFrame;
+      continue;
+    }
+    final geometry = collectTagGeometry(controller);
+    if (geometry != null &&
+        geometry.tags.any((tag) => tag.eventId == rowId)) {
+      return true;
+    }
+    if (geometry == null || geometry.tags.isEmpty) {
+      await WidgetsBinding.instance.endOfFrame;
+      continue;
+    }
+    final viewportHeight = geometry.viewport.height;
+    var minIdx = geometry.tags.first.index;
+    var maxIdx = geometry.tags.first.index;
+    var totalHeight = 0.0;
+    var sizedCount = 0;
+    for (final tag in geometry.tags) {
+      if (tag.index < minIdx) minIdx = tag.index;
+      if (tag.index > maxIdx) maxIdx = tag.index;
+      if (tag.rect.height > 0) {
+        totalHeight += tag.rect.height;
+        sizedCount++;
+      }
+    }
+    final minHeight = math.min(32.0, viewportHeight);
+    final maxHeight = math.max(minHeight, viewportHeight);
+    final avgHeight = sizedCount > 0
+        ? (totalHeight / sizedCount).clamp(minHeight, maxHeight)
+        : math.min(80.0, maxHeight);
+    final double delta;
+    if (targetIndex > maxIdx) {
+      final estimated = (targetIndex - maxIdx) * avgHeight;
+      delta = math.min(
+        math.max(viewportHeight * 0.85, estimated),
+        viewportHeight * 3.0,
+      );
+    } else if (targetIndex < minIdx) {
+      final estimated = (minIdx - targetIndex) * avgHeight;
+      delta = -math.min(
+        math.max(viewportHeight * 0.85, estimated),
+        viewportHeight * 3.0,
+      );
+    } else {
+      // Индекс уже между смонтированными тегами, но нужный ещё не разложен —
+      // подождём кадр (при скрытом члене/перестройке).
+      if (++stalledAtBound >= 3) return false;
+      await WidgetsBinding.instance.endOfFrame;
+      continue;
+    }
+    final targetPixels = (position.pixels + delta).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((targetPixels - position.pixels).abs() < 0.5) {
+      // На границе ленивого SliverList maxScrollExtent может подрасти в
+      // следующем кадре; ждём до 3 кадров, прежде чем сдаться.
+      if (++stalledAtBound >= 3) return false;
+      await WidgetsBinding.instance.endOfFrame;
+      continue;
+    }
+    stalledAtBound = 0;
+    controller.jumpTo(targetPixels);
+    await WidgetsBinding.instance.endOfFrame;
+  }
+  if (!isAlive() || !controller.hasClients) return false;
+  final finalGeom = collectTagGeometry(controller);
+  return finalGeom?.tags.any((tag) => tag.eventId == rowId) ?? false;
 }
 
 /// Строка, за которую держим ленту, пока снизу вставляются новые: новейшая на

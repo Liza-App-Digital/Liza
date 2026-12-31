@@ -18,7 +18,7 @@ import 'package:liza/utils/xfile_mime.dart';
 /// `flutter_image_compress` (нативные ImageIO/MediaCodec/Canvas, MIT, уже
 /// в pubspec — задействован в HEIC-конвертере) покрывает iOS/Android/macOS/Web.
 /// На Windows/Linux нативного декодера нет — там сжатие пропускается,
-/// а уменьшение размера делает matrix-SDK через `shrinkImageMaxDimension`.
+/// а уменьшение размера выполняет [prepareImageForUpload] перед отправкой.
 ///
 /// **Важно про `flutter_image_compress`.** Его `minWidth`/`minHeight` — это
 /// *нижняя* граница: плагин масштабирует так, что результат не меньше этих
@@ -52,6 +52,39 @@ bool get imageCompressionSupported {
 bool _isImage(XFile file) {
   final mime = resolveXFileMime(file);
   return mime != null && mime.startsWith('image/');
+}
+
+/// В matrix 18.0.0 sendFileEvent запоминает uploadFile до уменьшения,
+/// но заполняет info по уменьшенному file. В открытом чате это даёт разные
+/// байты и размер. Передаём одну готовую версию в очередь и SDK (LABA-3443).
+Future<MatrixImageFile> prepareImageForUpload(
+  Client client,
+  MatrixImageFile file,
+  int maxDimension,
+) async {
+  if (maxDimension <= 0 || isGifMimeOrName(file.mimeType, file.name)) {
+    return file;
+  }
+  try {
+    final resized = await file.generateThumbnail(
+      dimension: maxDimension,
+      customImageResizer: client.customImageResizer,
+      nativeImplementations: client.nativeImplementations,
+    );
+    if (resized == null ||
+        resized.bytes.isEmpty ||
+        resized.size >= file.size ||
+        (resized.width ?? 0) > (file.width ?? maxDimension) ||
+        (resized.height ?? 0) > (file.height ?? maxDimension)) {
+      return file;
+    }
+    return resized;
+  } catch (e) {
+    Logs().w(
+      'Отправка исходного изображения после ошибки уменьшения: ${e.runtimeType}',
+    );
+    return file;
+  }
 }
 
 /// Целевые размеры кадра так, чтобы **длинная** сторона стала ровно

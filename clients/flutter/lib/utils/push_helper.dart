@@ -115,6 +115,45 @@ class PushNoSessionException implements Exception {
   String toString() => 'PushNoSessionException($clientName)';
 }
 
+/// Ожидаемый исход Matrix SDK `getEventByPushNotification`: событие не найдено
+/// ни в payload пуша, ни в локальной БД, ни через `/event`, ни в `/notifications`
+/// (GT-2246). Вынесено отдельно от [isTransientServerOrNetworkError], чтобы
+/// сохранить контракт `RL-push-monitoring-expected-outcomes` AC-2.
+///
+/// Сопоставляем точный тип [Exception] и точную строку установленного SDK
+/// (`matrix-18.0.0`), чтобы никогда не проглотить `StateError`, `FormatException`
+/// или обёрнутую логическую ошибку с похожим текстом.
+bool isMissingPushEventError(Object error) =>
+    error is Exception &&
+    error.toString() ==
+        'Exception: Unable to find event for this push notification!';
+
+class _MissingPushEventException implements Exception {
+  const _MissingPushEventException(this.cause);
+
+  final Object cause;
+
+  @override
+  String toString() => 'MissingPushEventException($cause)';
+}
+
+Future<Event?> _resolvePushEvent(
+  Client client,
+  PushNotification notification,
+) async {
+  try {
+    return await client.getEventByPushNotification(
+      notification,
+      storeInDatabase: false,
+    );
+  } catch (e) {
+    if (isMissingPushEventError(e)) {
+      throw _MissingPushEventException(e);
+    }
+    rethrow;
+  }
+}
+
 /// [client] — явный адресат (одноклиентный вызов, тесты); [clients] — все
 /// залогиненные клиенты устройства, адресат выбирается `clientForPush` по
 /// [clientName] из сырого payload / комнате. Ни того ни другого (фоновый isolate)
@@ -144,12 +183,20 @@ Future<void> pushHelper(
     );
   } catch (e, s) {
     // Событие не достали из-за сети/сервера (фоновый пуш на спящем Маке,
-    // рестарт Synapse) — пользователь всё равно получит общий баннер ниже, а
-    // исключение без rethrow не долетит до root zone. Ошибки кода — как раньше.
+    // рестарт Synapse) или отсутствия события в SDK (`missing_push_event`,
+    // GT-2246) — на Android покажем общий баннер ниже, на iOS/macOS система
+    // уже показала APNs-баннер; исключение без rethrow не долетит до root zone.
+    // Ошибки кода — как раньше.
+    final missingEvent = e is _MissingPushEventException;
     final transient =
         e is PushNoSessionException || isTransientServerOrNetworkError(e);
+    final handledExpected = transient || missingEvent;
     if (e is PushNoSessionException) {
       Logs().w('[push-fail] no_session client=${e.clientName}');
+    } else if (missingEvent) {
+      Logs().w(
+        '[push-fail] missing_push_event room=${notification.roomId ?? 'none'}',
+      );
     } else if (transient) {
       Logs().w('[Push] Push event unavailable (network/server)', e, s);
     } else {
@@ -159,7 +206,7 @@ Future<void> pushHelper(
     // На iOS/macOS баннер уже нарисовала система из APNs — общий был бы вторым.
     if (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS) {
-      if (!transient) rethrow;
+      if (!handledExpected) rethrow;
       return;
     }
 
@@ -195,7 +242,7 @@ Future<void> pushHelper(
         ),
       ),
     );
-    if (!transient) rethrow;
+    if (!handledExpected) rethrow;
   } finally {
     await _awaitAndroidSweeps();
   }
@@ -283,10 +330,7 @@ Future<void> _tryPushHelper(
     throw PushNoSessionException(client.clientName);
   }
 
-  final event = await client.getEventByPushNotification(
-    notification,
-    storeInDatabase: false,
-  );
+  final event = await _resolvePushEvent(client, notification);
 
   // Р2 (Android): попутная чистка прочитанного на другом устройстве — на
   // каждом data-пуше, параллельно показу (не задерживает баннер). Ждём её в

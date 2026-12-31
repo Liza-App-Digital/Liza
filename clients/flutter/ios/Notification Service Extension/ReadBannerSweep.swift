@@ -58,6 +58,32 @@ enum ReadBannerSweep {
         defaults.set(remaining.filter { $0 != clientName }, forKey: "client_names")
     }
 
+    /// Результат живой сверки с `/notifications`: число снятых баннеров и
+    /// трёхзначный статус прочтения входящего `eventId` (LABA-3365).
+    struct SweepOutcome: Equatable {
+        let removed: Int
+        let eventStatus: PrimaryBadgeSnapshot.EventReadStatus
+    }
+
+    /// Трёхзначный статус [eventId] по ответу `/notifications`:
+    /// найден с `read == true` → `.read`; найден с `read == false` → `.unread`;
+    /// битый JSON, отсутствует в списке или пустой id → `.unknown`.
+    static func eventReadStatus(from data: Data, eventId: String?) -> PrimaryBadgeSnapshot.EventReadStatus {
+        guard let eventId = eventId, !eventId.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = json["notifications"] as? [[String: Any]] else { return .unknown }
+        for item in items {
+            if let event = item["event"] as? [String: Any],
+               let id = event["event_id"] as? String, id == eventId {
+                if let isRead = item["read"] as? Bool {
+                    return isRead ? .read : .unread
+                }
+                return .unknown
+            }
+        }
+        return .unknown
+    }
+
     /// event_id с `read=true` из ответа `/notifications`. Битый JSON → nil
     /// (вызывающий ничего не снимает), а не пустое множество.
     static func readEventIds(from data: Data) -> Set<String>? {
@@ -136,25 +162,51 @@ enum ReadBannerSweep {
         session: URLSession = .shared,
         completion: @escaping (Int) -> Void
     ) {
+        runWithStatus(
+            clientName: clientName,
+            eventId: nil,
+            defaults: defaults,
+            listRequests: listRequests,
+            removeRequests: removeRequests,
+            session: session
+        ) { outcome in
+            completion(outcome.removed)
+        }
+    }
+
+    /// Расширенный проход (LABA-3365): одновременно снимает прочитанные баннеры
+    /// и возвращает трёхзначный статус прочтения входящего [eventId].
+    static func runWithStatus(
+        clientName: String?,
+        eventId: String?,
+        defaults: UserDefaults?,
+        listRequests: @escaping DeliveredBanner.ListRequests = DeliveredBanner.listRequests,
+        removeRequests: @escaping ([String]) -> Void = {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: $0)
+        },
+        session: URLSession = .shared,
+        completion: @escaping (SweepOutcome) -> Void
+    ) {
         let names = defaults?.stringArray(forKey: "client_names") ?? []
         let owner = clientName?.isEmpty == false ? clientName : (names.count == 1 ? names.first : nil)
         guard let owner = owner, let creds = credentials(clientName: owner, defaults: defaults) else {
-            completion(0)
+            completion(SweepOutcome(removed: 0, eventStatus: .unknown))
             return
         }
         let candidates = candidateBaseUrls(for: creds.homeserver, defaults: defaults)
         guard !candidates.isEmpty else {
-            completion(0)
+            completion(SweepOutcome(removed: 0, eventStatus: .unknown))
             return
         }
-        let once = Once(completion)
+        let once = OutcomeOnce(completion)
         let taskLock = NSLock()
         var activeTask: URLSessionDataTask?
+        var knownStatus: PrimaryBadgeSnapshot.EventReadStatus = .unknown
         func tryIndex(_ idx: Int) {
             guard once.pending,
                   idx < candidates.count,
                   let request = notificationsRequest(creds, baseUrlOverride: candidates[idx]) else {
-                once.call(0)
+                once.call(SweepOutcome(removed: 0, eventStatus: .unknown))
                 return
             }
             let task = session.dataTask(with: request) { data, response, error in
@@ -165,13 +217,23 @@ enum ReadBannerSweep {
                 guard error == nil,
                       (response as? HTTPURLResponse)?.statusCode == 200,
                       let data = data,
-                      let read = readEventIds(from: data), !read.isEmpty else {
-                    once.call(0)
+                      let read = readEventIds(from: data) else {
+                    once.call(SweepOutcome(removed: 0, eventStatus: .unknown))
+                    return
+                }
+                let status = eventReadStatus(from: data, eventId: eventId)
+                taskLock.lock()
+                knownStatus = status
+                taskLock.unlock()
+                guard !read.isEmpty else {
+                    once.call(SweepOutcome(removed: 0, eventStatus: status))
                     return
                 }
                 listRequests { notes in
                     let currentNames = defaults?.stringArray(forKey: "client_names")
-                    guard currentNames == names else { return once.call(0) }
+                    guard currentNames == names else {
+                        return once.call(SweepOutcome(removed: 0, eventStatus: status))
+                    }
                     let ids = identifiersToRemove(
                         delivered: notes.map { Delivered(identifier: $0.identifier,
                                                          userInfo: $0.content.userInfo) },
@@ -186,12 +248,16 @@ enum ReadBannerSweep {
                         descriptor["readBy"] = owner
                         return descriptor
                     }
-                    guard !reads.isEmpty else { return once.call(0) }
+                    guard !reads.isEmpty else {
+                        return once.call(SweepOutcome(removed: 0, eventStatus: status))
+                    }
                     DeliveredBanner.remove(reads, singleAccount: names.count == 1,
                         scopeIsCurrent: { once.pending && defaults?.stringArray(forKey: "client_names") == names &&
                             credentials(clientName: owner, defaults: defaults) == creds },
                         listRequests: listRequests, removeRequests: removeRequests
-                    ) { absent in once.call(absent.count) }
+                    ) { absent in
+                        once.call(SweepOutcome(removed: absent.count, eventStatus: status))
+                    }
                 }
             }
             taskLock.lock()
@@ -204,9 +270,28 @@ enum ReadBannerSweep {
         DispatchQueue.global().asyncAfter(deadline: .now() + totalBudget) {
             taskLock.lock()
             let t = activeTask
+            let savedStatus = knownStatus
             taskLock.unlock()
             t?.cancel()
-            once.call(0)
+            once.call(SweepOutcome(removed: 0, eventStatus: savedStatus))
+        }
+    }
+
+    final class OutcomeOnce {
+        private let lock = NSLock()
+        private var fn: ((SweepOutcome) -> Void)?
+        init(_ fn: @escaping (SweepOutcome) -> Void) { self.fn = fn }
+        var pending: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return fn != nil
+        }
+        func call(_ value: SweepOutcome) {
+            lock.lock()
+            let f = fn
+            fn = nil
+            lock.unlock()
+            f?(value)
         }
     }
 

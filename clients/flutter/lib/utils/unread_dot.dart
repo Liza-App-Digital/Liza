@@ -34,6 +34,7 @@ class UnreadDotState {
     required this.branch,
     this.count,
     this.exact,
+    this.exactProvisional = false,
   });
 
   factory UnreadDotState.of(Room room) {
@@ -47,37 +48,47 @@ class UnreadDotState {
     final count = room.markedUnread && !hasNew && room.visibleInChatList
         ? 0
         : room.badgeRowCount;
+    final resolved = hasNew ? _exactState(room) : null;
     return UnreadDotState(
       unread: count != null,
       hasNotifications: (count ?? 0) > 0,
       hasNewMessages: hasNew,
       branch: hasNew ? room.unseenBranch : 'none',
       count: count,
-      exact: hasNew ? _exactCount(room) : null,
+      exact: resolved?.count,
+      exactProvisional: resolved?.provisional ?? false,
     );
   }
 
-  /// Точное число по ленте: локальная база, иначе дочёт с сервера (просьбу о
-  /// дочёте шлёт [requestExactCount] из построенной строки).
-  static int? _exactCount(Room room) {
-    final local = UnseenOrderCache.countFor(room);
-    if (local.count != null) return local.count;
-    final anchor = room.unreadCountAnchor;
+  /// Точное число по ленте: локальная база (актуальный или временный до 5 с
+  /// снимок), иначе дочёт с сервера (просьбу о дочёте шлёт [requestExactCount]
+  /// из построенной строки).
+  static ({int? count, bool provisional}) _exactState(Room room) {
+    final local = UnseenOrderCache.countStateFor(room);
+    if (local.count != null) {
+      return (count: local.count, provisional: local.provisional);
+    }
+    final anchors = room.unreadCountAnchors;
     final last = room.lastEvent?.eventId;
-    if (anchor == null || last == null) return null;
-    return UnreadCountFetch.lookup(room, anchor, last);
+    if (anchors.isEmpty || last == null) {
+      return (count: null, provisional: false);
+    }
+    return (
+      count: UnreadCountFetch.lookupAnchors(room, anchors, last),
+      provisional: false,
+    );
   }
 
-  /// Строка построена, числа нет, а локальная лента ответила «квитанции нет» —
-  /// просим сервер. Скан всех комнат не делаем.
+  /// Строка построена, числа нет, а локальная лента ответила «квитанции нет»
+  /// (или порядок нескольких якорей неизвестен) — просим сервер.
   static void requestExactCount(Room room) {
     if (room.isHiddenChat || room.badgeRowCount == null) return;
-    final local = UnseenOrderCache.countFor(room);
+    final local = UnseenOrderCache.countStateFor(room);
     if (!local.known || local.count != null) return;
-    final anchor = room.unreadCountAnchor;
+    final anchors = room.unreadCountAnchors;
     final last = room.lastEvent?.eventId;
-    if (anchor == null || last == null) return;
-    UnreadCountFetch.want(room, anchor, last);
+    if (anchors.isEmpty || last == null) return;
+    UnreadCountFetch.wantAnchors(room, anchors, last);
   }
 
   /// Яркий индикатор: комната в числе на иконке.
@@ -99,6 +110,21 @@ class UnreadDotState {
   /// `null` — ещё не посчитано. Только для подписи: иконка и пуш-контракт
   /// живут на [count].
   final int? exact;
+
+  /// `true`, если [exact] — временное значение в пределах 5 с пересчёта после
+  /// смены хвоста. Датчик `unread_count` не засчитывает его как точный снимок.
+  final bool exactProvisional;
+
+  /// Диагностическая причина показа точки без цифры (`null`, если есть цифра
+  /// или индикатора нет): отделяет приглушённые чаты и ручную пометку от
+  /// ожидания точного расчёта (LABA-3366).
+  String? get dotReason {
+    if (!shown || displayCount != null) return null;
+    if (!unread && hasNewMessages) return 'muted';
+    if (unread && !hasNewMessages && (count ?? 0) == 0) return 'manual_mark';
+    if (unread && !hasNotifications) return 'no_notif';
+    return 'pending_exact';
+  }
 
   bool get shown => unread || hasNewMessages;
 

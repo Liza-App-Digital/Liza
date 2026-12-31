@@ -6,6 +6,22 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/utils/invite_target.dart';
 
+/// Только для начала личного диалога. Поиск участников группы и подсказки
+/// не получают исключения из правил справочника.
+String? externalPersonalAddress(String? requester, String input) {
+  final query = input.trim();
+  final address = query.startsWith('@') ? query : '@$query';
+  if (requester == null ||
+      requester.sigil != '@' ||
+      !address.endsWith(':user.liza.ru') ||
+      !isFullUserAddress(address) ||
+      sameUserDirectory(requester, address) ||
+      isAgentAddress(requester)) {
+    return null;
+  }
+  return address;
+}
+
 /// Запись поиска пользователя на произвольном инстансе федерации.
 class FederatedUserEntry {
   final String userId;
@@ -51,6 +67,24 @@ class FederatedUserSearchService {
   final Client client;
 
   FederatedUserSearchService(this.client);
+
+  Future<List<Profile>> directTarget(String address) async {
+    final requester = client.userID;
+    if (externalPersonalAddress(requester, address) != address) return const [];
+    final body = await _scope('direct_target', {
+      'user_id': address,
+    }, transport: client.httpClient);
+    final profile = body['profile'];
+    if (client.userID != requester ||
+        body['requester'] != requester ||
+        profile is! Map<String, dynamic> ||
+        profile['user_id'] != address ||
+        profile['account_type'] != 'personal' ||
+        profile['homeserver'] != address.domain) {
+      return const [];
+    }
+    return [FederatedUserEntry.fromJson(profile).toProfile()];
+  }
 
   Future<InviteTarget> inviteTarget(String roomId, {String? userId}) async =>
       InviteTarget.fromJson(

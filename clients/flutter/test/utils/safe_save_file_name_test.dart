@@ -184,9 +184,9 @@ void main() {
   group('safeSaveFileName: имя пригодно на любой платформе (заявка №51)', () {
     // На Web package:path работает в url-контексте: «:» читается как схема URL,
     // и p.url.extension('… 09:33 … .txt') == '' — file_picker бросал
-    // «The file name should include a valid file extension». Тест на VM идёт в
-    // posix-контексте, поэтому web-условие проверяем ЯВНО через p.url.
-    const cases = {
+    // «The file name should include a valid file extension». Контекст VM
+    // зависит от ОС, поэтому web-условие проверяем явно через p.url.
+    final cases = {
       '2026-10-10 09:33 (MSK) 6250126185.txt':
           '2026-10-10 09_33 (MSK) 6250126185.txt',
       'a:b.txt': 'a_b.txt',
@@ -194,7 +194,9 @@ void main() {
       'archive.tar.gz': 'archive.tar.gz',
       '../../x:y.txt': 'x_y.txt',
       'con|tent?.docx': 'con_tent_.docx',
-      'a*b"c<d>e\\f.png': 'a_b_c_d_e_f.png',
+      'a*b"c<d>e.png': 'a_b_c_d_e.png',
+      // На Windows обратная косая черта отделяет имя файла от каталога.
+      'a*b"c<d>e\\f.png': p.style == p.Style.windows ? 'f.png' : 'a_b_c_d_e_f.png',
       'tab\tname.txt': 'tab_name.txt',
     };
     for (final MapEntry(key: name, value: expected) in cases.entries) {

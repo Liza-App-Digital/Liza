@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:ui';
@@ -19,6 +20,8 @@ import 'package:liza/utils/matrix_sdk_extensions/matrix_locals.dart';
 import 'package:liza/utils/platform_infos.dart';
 import 'package:liza/utils/push_client_resolver.dart';
 import 'package:liza/utils/push_helper.dart';
+import 'package:liza/utils/push_journal.dart';
+import 'package:liza/utils/push_probe_api.dart';
 import 'package:liza/utils/push_tap_navigation.dart';
 import 'package:liza/utils/read_receipt_outbox.dart';
 import 'package:liza/utils/reply_draft_store.dart';
@@ -130,6 +133,8 @@ Future<void> notificationTap(
   required List<Client> clients,
   L10n? l10n,
   void Function(Client client)? onClientResolved,
+  @visibleForTesting PushJournal? journal,
+  @visibleForTesting bool? isAndroidOverride,
 }) async {
   Logs().d(
     'Notification action handler started',
@@ -138,38 +143,96 @@ Future<void> notificationTap(
   final payload = LizaPushPayload.fromString(
     notificationResponse.payload ?? '',
   );
-  final client = clientForPush(
-    clients: clients,
-    clientName: payload.clientName,
-    roomId: payload.roomId,
-  );
-  onClientResolved?.call(client);
+  final isAndroid = isAndroidOverride ?? PlatformInfos.isAndroid;
+  final jr = journal ?? PushJournal.instance;
   switch (effectiveNotificationResponseType(notificationResponse)) {
     case NotificationResponseType.selectedNotification:
       final roomId = payload.roomId;
-      if (roomId == null) return;
+      void noteLocalTap(PushReason reason) {
+        if (!isAndroid) return;
+        try {
+          jr.record(
+            PushStage.tap,
+            reason: reason,
+            eventId: payload.eventId,
+            roomId: roomId,
+            accountName: payload.clientName,
+          );
+        } catch (_) {}
+      }
+
+      // Считаем нажатие на локальное Android-уведомление ДО выбора аккаунта и
+      // комнаты (LABA-3363 AC #5 / P1-7).
+      noteLocalTap(PushReason.tapLocal);
+      if (roomId == null || roomId.isEmpty) {
+        noteLocalTap(PushReason.tapMissingRoom);
+        return;
+      }
+      if (isTestPushEvent(payload.eventId)) {
+        noteLocalTap(PushReason.tapTestPush);
+        return;
+      }
+      final logged = clients.where((c) => c.isLogged()).toList();
+      Client? resolved;
+      if (payload.clientName != null && payload.clientName!.isNotEmpty) {
+        resolved = logged.firstWhereOrNull(
+          (c) => c.clientName == payload.clientName,
+        );
+      } else if (logged.length == 1) {
+        resolved = logged.single;
+      } else {
+        final withRoom = logged
+            .where((c) => c.getRoomById(roomId) != null)
+            .toList();
+        if (withRoom.length == 1) resolved = withRoom.single;
+      }
+      if (resolved == null) {
+        noteLocalTap(PushReason.tapNoClient);
+        return;
+      }
+      final client = resolved;
+      onClientResolved?.call(client);
 
       if (router == null) {
         Logs().v('Ignore select notification action in background mode');
+        noteLocalTap(PushReason.tapError);
         return;
       }
-      Logs().v('Open room from notification tap', roomId);
-      await client.roomsLoading;
-      await client.accountDataLoading;
-      if (client.getRoomById(roomId) == null) {
-        await client
-            .waitForRoomInSync(roomId)
-            .timeout(const Duration(seconds: 30));
-      }
-      // Сторис-комната → просмотрщик сторис, обычная → чат. Общая навигация с
-      // iOS cold-start NSE-тапом (background_push).
-      navigatePushTap(
-        client: client,
-        router: router,
-        roomId: roomId,
-        eventId: payload.eventId,
+      Logs().v(
+        'Open room from notification tap room#${PushJournal.hash8(roomId)}',
       );
+      try {
+        await client.roomsLoading;
+        await client.accountDataLoading;
+        if (client.getRoomById(roomId) == null) {
+          await client
+              .waitForRoomInSync(roomId)
+              .timeout(const Duration(seconds: 30));
+        }
+        // Сторис-комната → просмотрщик сторис, обычная → чат. Общая навигация с
+        // iOS cold-start NSE-тапом (background_push). Итог фиксируется через
+        // `onResult` (для сторис — только после фактического `Navigator.push`).
+        navigatePushTap(
+          client: client,
+          router: router,
+          roomId: roomId,
+          eventId: payload.eventId,
+          onResult: (opened) =>
+              noteLocalTap(opened ? PushReason.tapOpened : PushReason.tapError),
+        );
+      } on TimeoutException {
+        noteLocalTap(PushReason.tapRoomTimeout);
+      } catch (e, s) {
+        Logs().w('[Push] Local notification tap open failed', e, s);
+        noteLocalTap(PushReason.tapError);
+      }
     case NotificationResponseType.selectedNotificationAction:
+      final client = clientForPush(
+        clients: clients,
+        clientName: payload.clientName,
+        roomId: payload.roomId,
+      );
+      onClientResolved?.call(client);
       final actionType = LizaNotificationActions.values.singleWhereOrNull(
         (action) => action.name == notificationResponse.actionId,
       );

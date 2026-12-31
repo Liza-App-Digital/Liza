@@ -235,6 +235,7 @@ class _VideoAttempt {
   Future<void>? playingCommand;
   Future<void>? cleanup;
   http.Client? downloadClient;
+  ForegroundWitness? downloadWitness;
   String? proxySessionId;
   String? streamCacheSessionId;
   E2eeFallbackCancelToken? e2eeFallbackCancel;
@@ -699,6 +700,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     a.monitor?.cancel();
     a.recoveryProbe?.cancel();
     a.downloadClient?.close();
+    a.downloadWitness?.dispose();
+    a.downloadWitness = null;
     a.e2eeFallbackCancel?.cancel();
     final fallbackFile = a.e2eeFallbackFile;
     a.e2eeFallbackFile = null;
@@ -1724,12 +1727,45 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
   Future<void> _start(_VideoAttempt a) async {
     if (!_current(a)) return;
     final event = widget.event;
-    if (event.isPendingMediaWithoutBytes) {
-      setState(() {
-        _awaitingUpload = true;
-        _uploadFailed = event.status.isError;
-      });
+    if (event.redacted) {
+      _enterErrorState('Video unavailable', false);
       return;
+    }
+    if (event.isPendingMediaWithoutBytes) {
+      // Проверяем также durable PendingOutboxStore и SDK-кэш (P1-7): после
+      // перезапуска приложения байты могут быть там, даже если pendingSendFiles
+      // в RAM пуст.
+      final durablePending = await pendingSendFile(event);
+      if (!_current(a)) return;
+      if (durablePending == null) {
+        // Останавливаем startup-таймер при ожидании загрузки (P1-7 / AC-13):
+        // иначе через 9 с сработает fallback, а через 20 с — ложный [video-fail].
+        _startupBudgetTimer?.cancel();
+        _startupBudgetTimer = null;
+        setState(() {
+          _awaitingUpload = true;
+          _uploadFailed = event.status.isError;
+        });
+        return;
+      }
+    }
+    // Повреждённое sent-событие без MXC URL и без локальных байтов (включая
+    // non-E2EE и E2EE с `file` без `file.url`) не должно запускать
+    // E2eeMediaProxy / _swapToLocal / _swapE2eeToFallback (GT-2501/2502, P1-7).
+    if (event.status.isSent && event.attachmentMxcUrl == null) {
+      final localPending = await pendingSendFile(event);
+      if (!_current(a)) return;
+      if (localPending == null) {
+        _startupBudgetTimer?.cancel();
+        _startupBudgetTimer = null;
+        Logs().w(
+          '[video-missing-attachment] event has no MXC URL or local bytes '
+          '(msgtype=${event.content.tryGet<String>('msgtype')}, '
+          'encrypted=${event.isAttachmentEncrypted})',
+        );
+        _enterErrorState('Video attachment unavailable', false);
+        return;
+      }
     }
     try {
       await _tuneMpvCommon(a);
@@ -1858,10 +1894,13 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
           return;
         } catch (e) {
           if (!_current(a)) return;
-          // Собственное только что отправленное локальное видео ещё без mxc-url на сервере:
-          // его байты уже лежат в room.pendingSendFiles и не требуют сетевого скачивания.
+          // Собственное только что отправленное локальное видео ещё без mxc-url
+          // на сервере: проверяем все 3 локальных источника (RAM pendingSendFiles,
+          // durable PendingOutboxStore, SDK-кэш — P1-7).
           final hasLocalPending =
-              event.room.pendingSendFiles.containsKey(event.eventId);
+              event.room.pendingSendFiles.containsKey(event.eventId) ||
+              (await pendingSendFile(event)) != null;
+          if (!_current(a)) return;
           if (hasLocalPending) {
             Logs().w('E2EE proxy unavailable for pending local send; playing local pending file');
             final next = await _freshAfter(a);
@@ -1880,6 +1919,13 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
               _reportVideoFailure('initial-fallback-failed', cause: err, stack: st);
               _enterErrorState(err.toString());
             }
+            return;
+          }
+          if (event.attachmentMxcUrl == null) {
+            Logs().w(
+              '[video-missing-attachment] E2EE event has no file.url or local bytes',
+            );
+            _enterErrorState('Video attachment unavailable', false);
             return;
           }
           Logs().w('E2EE proxy initial open failed; starting streaming SHA-256 fallback');
@@ -1926,7 +1972,9 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
     final client = widget.downloadClientFactory?.call() ?? http.Client();
     a.downloadClient = client;
     final token = event.room.client.accessToken;
-    final witness = PlatformInfos.isMobile ? ForegroundWitness.attach() : null;
+    final witness =
+        (PlatformInfos.isMobile || kIsWeb) ? ForegroundWitness.attach() : null;
+    a.downloadWitness = witness;
     try {
       Future<MatrixFile> download() {
         if (!_current(a)) throw StateError('Video attempt retired');
@@ -2537,13 +2585,36 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
 
     if (!mounted) return;
 
+    // Отсутствующее/удалённое вложение или потерянные локальные байты:
+    // повторная попытка _swapToLocal / E2EE fallback бессмысленна и порождала
+    // ложный `[video-fail] swap-failed` (GT-2501/2502).
+    if (e is MediaAttachmentUnavailableException) {
+      if (!e.redacted) {
+        Logs().w(
+          '[video-missing-attachment] event has no MXC URL or local bytes '
+          '(msgtype=${widget.event.content.tryGet<String>('msgtype')})',
+        );
+      }
+      _enterErrorState(
+        e.redacted ? 'Video unavailable' : 'Video attachment unavailable',
+        false,
+      );
+      return;
+    }
+    if (e is PendingMediaBytesMissingException) {
+      _enterErrorState('Pending video bytes unavailable', false);
+      return;
+    }
+
     final event = widget.event;
     // Уже на локальном файле → повторный свап невозможен (иначе цикл) → терминал.
     final canSwap =
         !event.isAttachmentEncrypted &&
         !kIsWeb &&
         !_useLocalFile &&
-        !_swappingToLocal;
+        !_swappingToLocal &&
+        !event.redacted &&
+        event.attachmentMxcUrl != null;
 
     final canE2eeFallback =
         event.isAttachmentEncrypted &&
@@ -2551,6 +2622,8 @@ class EventVideoPlayerState extends State<EventVideoPlayer> {
         !_useLocalFile &&
         !_swappingToLocal &&
         !_e2eeFallbackAttempted &&
+        !event.redacted &&
+        event.attachmentMxcUrl != null &&
         (reason == 'open-failed' ||
             reason == 'http-5xx' ||
             reason == 'http-4xx');

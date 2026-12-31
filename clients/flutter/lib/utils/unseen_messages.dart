@@ -61,11 +61,47 @@ extension UnseenMessages on Room {
     if (sdkOwn.contains(last.eventId) || fullyRead == last.eventId) {
       return 'none';
     }
+    if (localRead.acknowledgedCoversCurrentTail(this)) {
+      return 'none';
+    }
+    final acked = localRead.acknowledgedCursorFor(this);
+    if (acked == last.eventId &&
+        notificationCount == 0 &&
+        highlightCount == 0 &&
+        !localRead.hasUnknownCoverage(this)) {
+      return 'none';
+    }
     return UnseenOrderCache.lookup(this) == null ? 'sdk_fallback' : 'ordinal';
   }
 
   bool get hasUnseenMessages =>
       unseenWithOverlay(ConfirmedReadState.forClient(client));
+
+  /// Все уникальные собственные якоря-квитанции комнаты для серверного дочёта
+  /// (LABA-3366): единый набор доказанных курсоров (`ownPrivate`, `ownPublic`,
+  /// локальный HTTP 200 ACK и `fullyRead`) для локального расчёта, серверного
+  /// дочёта и ключа кэша.
+  List<String> get unreadCountAnchors {
+    final receipts = receiptState.global;
+    final acked = ConfirmedReadState.existing(client)?.acknowledgedCursorFor(
+      this,
+    );
+    final ids = <String>{
+      if (receipts.ownPrivate != null && receipts.ownPrivate!.eventId.isNotEmpty)
+        receipts.ownPrivate!.eventId,
+      if (receipts.ownPublic != null && receipts.ownPublic!.eventId.isNotEmpty)
+        receipts.ownPublic!.eventId,
+      if (receipts.ownPrivate == null &&
+          receipts.ownPublic == null &&
+          receipts.latestOwnReceipt != null &&
+          receipts.latestOwnReceipt!.eventId.isNotEmpty)
+        receipts.latestOwnReceipt!.eventId,
+      if (acked != null && acked.isNotEmpty) acked,
+      if (fullyRead.isNotEmpty) fullyRead,
+    };
+    final list = ids.toList()..sort();
+    return list;
+  }
 
   /// Своя квитанция, от которой сервер досчитывает число в строке списка.
   ///
@@ -105,11 +141,23 @@ extension UnseenMessages on Room {
     if (sdkOwn.contains(last.eventId) || fullyRead == last.eventId) {
       return false;
     }
+    if (localRead?.acknowledgedCoversCurrentTail(this) == true) {
+      return false;
+    }
+    final acked = localRead?.acknowledgedCursorFor(this);
+    if (acked == last.eventId &&
+        notificationCount == 0 &&
+        highlightCount == 0 &&
+        localRead?.hasUnknownCoverage(this) != true) {
+      return false;
+    }
     return UnseenOrderCache.lookup(this) ?? hasNewMessages;
   }
 
   _OrderInput? get _orderInput {
-    if (ConfirmedReadState.existing(client)?.covers(this) == true) {
+    final localRead = ConfirmedReadState.existing(client);
+    if (localRead?.covers(this) == true ||
+        localRead?.acknowledgedCoversCurrentTail(this) == true) {
       return null;
     }
     final last = lastEvent;
@@ -120,13 +168,16 @@ extension UnseenMessages on Room {
       return null;
     }
     final sdkOwn = _sdkOwnReadEventIds;
-    final acked = ConfirmedReadState.existing(client)?.acknowledgedCursorFor(
-      this,
-    );
+    final acked = localRead?.acknowledgedCursorFor(this);
+    final ackedCoversZeroCount =
+        acked == last.eventId &&
+        notificationCount == 0 &&
+        highlightCount == 0 &&
+        localRead?.hasUnknownCoverage(this) != true;
     if ((sdkOwn.isEmpty && (acked == null || acked.isEmpty)) ||
         sdkOwn.contains(last.eventId) ||
         fullyRead == last.eventId ||
-        acked == last.eventId) {
+        ackedCoversZeroCount) {
       return null;
     }
     final receipts = receiptState.global;
@@ -167,6 +218,14 @@ typedef _OrderInput = ({
 /// Кэш не разделяется между Client/user/Room. UNKNOWN тоже кэшируется до
 /// изменения tuple или завершённого изменения данных именно этой комнаты.
 abstract final class UnseenOrderCache {
+  /// Максимальный срок показа временного (provisional) подтверждённого числа
+  /// при пересчёте после смены хвоста с неизменными якорями (LABA-3366).
+  /// Отсчитывается от ПЕРВОЙ потери актуальности и не продлевается.
+  static const provisionalTtl = Duration(seconds: 5);
+
+  @visibleForTesting
+  static DateTime Function() clock = DateTime.now;
+
   static var _clients = Expando<_ClientOrder>();
   static final _queue = <_OrderRequest>[];
   static final _busyClients = <Client>{};
@@ -210,43 +269,76 @@ abstract final class UnseenOrderCache {
       a.fully == b.fully &&
       a.acked == b.acked;
 
-  /// Число непрочитанных по локальной ленте. `known` — чтение для текущей
-  /// квитанции и последнего события завершилось; `count == null` при `known` —
-  /// квитанции в локальной ленте нет, нужен дочёт с сервера. До завершения
-  /// отдаётся прошлое число только если якоря квитанции не сдвинулись (новое
-  /// сообщение не мигает точкой, а после прочтения старое завышенное число не
-  /// всплывает).
+  /// Совместимая обёртка над [countStateFor] без поля `provisional`.
   static ({bool known, int? count}) countFor(Room room) {
+    final s = countStateFor(room);
+    return (known: s.known, count: s.count);
+  }
+
+  /// Число непрочитанных по локальной ленте (5-состоятельный контракт LABA-3366):
+  /// 1. Актуальный снимок (`known: true`) → точное число.
+  /// 2. Первый расчёт → `count: null` (показывается `badgeRowCount`).
+  /// 3. Те же якоря, пересчёт в полёте до [provisionalTtl] от первой потери
+  ///    актуальности → прошлое подтверждённое число (`provisional: true`).
+  /// 4. Истёк [provisionalTtl] или ошибка/таймаут расчёта → `count: null`.
+  /// 5. Сменились аккаунт, комната или якоря квитанций → немедленная
+  ///    инвалидация старого `exact`.
+  static ({bool known, int? count, bool provisional}) countStateFor(Room room) {
     final scope = _clients[room.client];
     if (scope == null || !scope.active || scope.user != room.client.userID) {
-      return (known: false, count: null);
+      return (known: false, count: null, provisional: false);
     }
     final state = scope.rooms[room.id];
     if (state == null || !identical(state.room, room)) {
-      return (known: false, count: null);
+      return (known: false, count: null, provisional: false);
     }
     final entry = state.request;
     final known =
-        entry != null && entry.current && entry.settled && !entry.expired;
-    if (known) return (known: true, count: state.count);
+        entry != null &&
+        entry.current &&
+        entry.settled &&
+        !entry.expired &&
+        !entry.failed;
+    if (known) {
+      return (known: true, count: state.count, provisional: false);
+    }
     final currentInput = room._orderInput;
     if (currentInput == null ||
-        entry == null ||
-        !_sameReceiptAnchors(entry.input, currentInput)) {
-      return (known: false, count: null);
+        state.confirmedInput == null ||
+        !_sameReceiptAnchors(state.confirmedInput!, currentInput)) {
+      state.clearConfirmed();
+      return (known: false, count: null, provisional: false);
     }
-    return (known: false, count: state.count);
+    if (state.lastFailed) {
+      state.clearConfirmed();
+      return (known: false, count: null, provisional: false);
+    }
+    final now = clock();
+    final staleSince = state.staleSince ??= now;
+    final elapsed = now.difference(staleSince);
+    if (elapsed > provisionalTtl) {
+      state.clearConfirmed();
+      return (known: false, count: null, provisional: false);
+    }
+    state.armProvisionalExpiry(provisionalTtl - elapsed);
+    final confirmed = state.confirmedCount;
+    if (confirmed == null) {
+      return (known: false, count: null, provisional: false);
+    }
+    return (known: false, count: confirmed, provisional: true);
   }
 
-  /// Самая новая своя квитанция, лежащая в локальной ленте.
+  /// Самая новая своя квитанция, лежащая в локальной ленте (единый набор
+  /// доказанных курсоров с `resolveReadPositionEventId`: private/public/legacy/
+  /// acked/fullyRead — P0.4).
   static String? _anchor(List<String> ids, _OrderInput input) {
     final receipts = <String>{
       ?input.private,
       ?input.public,
       ?input.legacy,
       ?input.acked,
+      if (input.fully.isNotEmpty) input.fully,
     };
-    if (receipts.isEmpty && input.fully.isNotEmpty) receipts.add(input.fully);
     String? best;
     var bestIdx = -1;
     for (final receipt in receipts) {
@@ -305,8 +397,8 @@ abstract final class UnseenOrderCache {
       ?input.public,
       ?input.legacy,
       ?input.acked,
+      if (input.fully.isNotEmpty) input.fully,
     };
-    if (receipts.isEmpty && input.fully.isNotEmpty) receipts.add(input.fully);
     var unknown = false;
     for (final receipt in receipts) {
       final unseen = decide(
@@ -327,6 +419,8 @@ abstract final class UnseenOrderCache {
     if (input == null) {
       // Прочитано: прошлое число не должно всплыть при следующем сообщении.
       state.count = null;
+      state.lastFailed = false;
+      state.clearConfirmed();
       _publish(state);
       return Future.value();
     }
@@ -334,6 +428,20 @@ abstract final class UnseenOrderCache {
     if (previous != null && !_sameReceiptAnchors(previous.input, input)) {
       // Сдвинулась собственная квитанция — старое завышенное число больше невалидно.
       state.count = null;
+      state.lastFailed = false;
+      state.clearConfirmed();
+    } else if (state.confirmedInput != null &&
+        state.confirmedInput != input &&
+        _sameReceiptAnchors(state.confirmedInput!, input)) {
+      // Сменился хвост при прежних якорях: фиксируем первую потерю актуальности
+      // (повторные сообщения не продлевают TTL).
+      state.staleSince ??= clock();
+      final remaining = provisionalTtl - clock().difference(state.staleSince!);
+      if (remaining <= Duration.zero) {
+        state.clearConfirmed();
+      } else {
+        state.armProvisionalExpiry(remaining);
+      }
     }
     if (previous != null && previous.current) {
       if (room.notificationCount > 0 &&
@@ -447,8 +555,13 @@ abstract final class UnseenOrderCache {
     // timeout завершает ожидание вызывающего, но НЕ этот physical Future.
     final timer = Timer(const Duration(seconds: 2), () {
       request.expired = true;
+      request.failed = true;
       request.settled = true;
-      if (request.current) _publish(request.state);
+      if (request.current) {
+        request.state.lastFailed = true;
+        request.state.clearConfirmed();
+        _publish(request.state);
+      }
       request.finish();
     });
     try {
@@ -481,14 +594,25 @@ abstract final class UnseenOrderCache {
       if (loaded == null) return;
       if (request.current && !request.expired) {
         request.unseen = _coverage(loaded!.ids, request.input);
-        request.state.count = loaded!.count;
+        // Разрыв/рваное чтение даже после транзакции нельзя объявлять точным.
+        final exactCount = loaded!.torn ? null : loaded!.count;
+        request.state.count = exactCount;
+        request.state.lastFailed = false;
+        if (exactCount != null) {
+          request.state.setConfirmed(exactCount, request.input);
+        } else {
+          request.state.clearConfirmed();
+        }
         request.settled = true;
         _publish(request.state);
       }
     } catch (error) {
       // Ошибка — negative cache, без самоповторения и без доказательства read.
       if (request.current) {
+        request.failed = true;
         request.settled = true;
+        request.state.lastFailed = true;
+        request.state.clearConfirmed();
         _publish(request.state);
       }
       Logs().w('UnseenOrderCache: ошибка чтения порядка', error);
@@ -539,6 +663,7 @@ abstract final class UnseenOrderCache {
       return true;
     });
     for (final state in scope.rooms.values) {
+      state.clearConfirmed();
       state.request?.finish();
     }
     scope.rooms.clear();
@@ -552,6 +677,7 @@ abstract final class UnseenOrderCache {
 
   @visibleForTesting
   static void reset() {
+    clock = DateTime.now;
     _nextTurn?.cancel();
     _nextTurn = null;
     _startsThisTurn = 0;
@@ -587,6 +713,46 @@ class _RoomOrder {
   /// Последнее посчитанное по локальной ленте число непрочитанных.
   int? count;
   int? publishedCount;
+
+  /// Подтверждённый локальный снимок для временного (provisional) показа при
+  /// смене хвоста с неизменными якорями (LABA-3366).
+  int? confirmedCount;
+  _OrderInput? confirmedInput;
+  DateTime? staleSince;
+  Timer? _provisionalTimer;
+  bool lastFailed = false;
+
+  void setConfirmed(int value, _OrderInput input) {
+    confirmedCount = value;
+    confirmedInput = input;
+    staleSince = null;
+    _provisionalTimer?.cancel();
+    _provisionalTimer = null;
+  }
+
+  void clearConfirmed() {
+    confirmedCount = null;
+    confirmedInput = null;
+    staleSince = null;
+    _provisionalTimer?.cancel();
+    _provisionalTimer = null;
+  }
+
+  void armProvisionalExpiry(Duration delay) {
+    if (_provisionalTimer != null) return;
+    final safeDelay = delay <= Duration.zero ? Duration.zero : delay;
+    _provisionalTimer = Timer(safeDelay, () {
+      _provisionalTimer = null;
+      final since = staleSince;
+      if (since == null) return;
+      if (UnseenOrderCache.clock().difference(since) >=
+          UnseenOrderCache.provisionalTtl) {
+        clearConfirmed();
+        ConfirmedReadState.forClient(room.client).invalidateProjection();
+      }
+    });
+  }
+
   _RoomOrder(this.room)
     : published = room.hasUnseenMessages,
       notifications = room.notificationCount,
@@ -604,6 +770,7 @@ class _OrderRequest {
   late final Future<void> waiting;
   bool settled = false;
   bool expired = false;
+  bool failed = false;
   bool? unseen;
   _OrderRequest(this.scope, this.state, this.input)
     : generation = state.generation,

@@ -16,6 +16,7 @@ void main() {
       try {
         final binary = '${output.path}/sweep';
         final compiled = await Process.run('swiftc', [
+          'ios/Notification Service Extension/PrimaryBadgeSnapshot.swift',
           'ios/Notification Service Extension/ReadBannerSweep.swift',
           'ios/Notification Service Extension/DeliveredBanner.swift',
           'ios/Notification Service Extension/NativePushJournal.swift',

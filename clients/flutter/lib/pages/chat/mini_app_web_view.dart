@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart' as url_launcher;
 
 import 'package:liza/config/app_config.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/pages/chat/mini_app_host_api.dart';
 import 'package:liza/pages/chat/mini_app_interactive.dart';
 import 'package:liza/pages/chat/mini_app_contact.dart';
@@ -588,8 +589,8 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
     final startPath = await currentStartPath();
     try {
       final url = await widget.host.createInviteLink(startPath);
-      await Clipboard.setData(ClipboardData(text: url));
-      return l10n.miniAppLinkCopied;
+      final copied = await copyTextToClipboard(url);
+      return copied ? l10n.miniAppLinkCopied : l10n.miniAppLinkFailed;
     } catch (e) {
       Logs().e('[MiniAppWebView] copyInviteLink: $e');
       return l10n.miniAppLinkFailed;
@@ -680,6 +681,7 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
 
     final extraParams = {
       'platform': _detectPlatform(),
+      if (_supportsCapsuleQuestion) 'ask_liza': '1',
       'theme_params': jsonEncode(_buildThemeParams()),
     };
     final extraFragment = extraParams.entries
@@ -846,6 +848,8 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
       final eventData = msg['eventData'] as Map<String, dynamic>? ?? {};
 
       switch (eventType) {
+        case 'web_app_ask_liza':
+          unawaited(_askLiza(msg, eventData));
         case 'web_app_request_contact':
         case 'web_app_share_message':
         case 'web_app_choose_prepared_keyboard_button':
@@ -1443,7 +1447,83 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
     }
   }
 
+  bool get _supportsCapsuleQuestion =>
+      widget.appType == 'first_party' &&
+      widget.appId == capsulesMiniAppId &&
+      _interactiveHost != null;
+
+  bool _openingAssistant = false;
+
+  Future<void> _askLiza(
+    Map<String, dynamic> msg,
+    Map<String, dynamic> data,
+  ) async {
+    final host = _interactiveHost;
+    if (!_supportsCapsuleQuestion ||
+        host == null ||
+        _openingAssistant ||
+        _signedInitData == null ||
+        _isLoading) {
+      return;
+    }
+    final generation = _documentGeneration;
+    final epoch = _requestEpoch;
+    final nonce = _documentNonce;
+    bool current() =>
+        mounted &&
+        generation == _documentGeneration &&
+        epoch == _requestEpoch &&
+        nonce == _documentNonce;
+    _openingAssistant = true;
+    try {
+      if (!kIsWeb) {
+        if (nonce == null || msg['capability'] != nonce) return;
+        final url = (await _controller?.getUrl())?.toString();
+        if (!miniAppSensitiveOriginAllowed(
+          allowedOrigin: _sensitiveOrigin,
+          currentUrl: url,
+          loadedUrl: _loadedUrl,
+        )) {
+          return;
+        }
+      }
+      if (!current() || !await _confirmClose() || !current()) return;
+      final result = await host.interactiveRequest('askLiza', {
+        'document_id': nonce,
+        'capsule_id': data['capsule_id'],
+        'title': data['title'],
+      });
+      if (!current()) return;
+      if (result['status'] == 'opened') {
+        widget.onClose();
+        return;
+      }
+    } catch (error) {
+      Logs().w('[MiniApp] Capsule question failed: ${error.runtimeType}');
+    } finally {
+      _openingAssistant = false;
+    }
+    if (!current()) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(L10n.of(ctx).capsuleQuestionFailed),
+        content: Text(L10n.of(ctx).capsuleQuestionRetry),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(L10n.of(ctx).close),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _closeMiniApp() async {
+    if (await _confirmClose() && mounted) widget.onClose();
+  }
+
+  Future<bool> _confirmClose() async {
     if (_needClosingConfirmation) {
       final l10n = L10n.of(context);
       final confirmed = await showDialog<bool>(
@@ -1463,9 +1543,9 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
           ],
         ),
       );
-      if (confirmed != true) return;
+      return confirmed == true;
     }
-    widget.onClose();
+    return true;
   }
 
   void _retry() {
@@ -1714,9 +1794,15 @@ class MiniAppWebViewContentState extends State<MiniAppWebViewContent> {
           // UnimplementedError): события страницы идут через postMessage.
           final origin = Uri.parse(_resolvedUrl!).origin;
           _stopFrameMessages?.call();
-          _stopFrameMessages = listenMiniAppFrameMessages(origin, (raw) {
-            if (mounted) _handleJsEvent(raw);
-          });
+          _stopFrameMessages = listenMiniAppFrameMessages(
+            origin,
+            (raw) {
+              if (mounted) _handleJsEvent(raw);
+            },
+            viewId: _supportsCapsuleQuestion
+                ? controller.getViewId().toString()
+                : null,
+          );
           return;
         }
         controller.addJavaScriptHandler(

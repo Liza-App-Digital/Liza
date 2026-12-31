@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -47,9 +48,11 @@ import 'package:liza/utils/channel_peek.dart';
 import 'package:liza/pages/chat/events/gallery.dart';
 import 'package:liza/utils/chat_topology.dart';
 import 'package:liza/utils/fluid_page.dart';
+import 'package:liza/pages/chat/capsule_question.dart';
 import 'package:liza/utils/composer_prefill.dart';
 import 'package:liza/utils/miniapp_room.dart';
 import 'package:liza/utils/copy_media_eligibility.dart';
+import 'package:liza/utils/accepted_direct_chat.dart';
 import 'package:liza/utils/direct_chat_draft.dart';
 import 'package:liza/utils/edit_prefill.dart';
 import 'package:liza/utils/formatting_text_controller.dart';
@@ -83,6 +86,7 @@ import 'package:liza/utils/read_marker_sender.dart';
 import 'package:liza/utils/read_marker_target.dart';
 import 'package:liza/utils/room_preview_fallback.dart';
 import 'package:liza/widgets/app_toast.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import 'package:liza/widgets/copy_toast.dart';
 import 'package:liza/widgets/read_version_witness.dart';
 import 'package:liza/utils/reply_draft_store.dart';
@@ -261,7 +265,8 @@ class ChatController extends State<ChatPageWithRoom>
 
   late final AutoScrollController scrollController =
       _CancellableAutoScrollController(
-        shouldCancelAutoScroll: () => _activeOpeningScrollGuard?.call() == false,
+        shouldCancelAutoScroll: () =>
+            _activeOpeningScrollGuard?.call() == false,
       );
 
   late final FocusNode inputFocus;
@@ -477,22 +482,66 @@ class ChatController extends State<ChatPageWithRoom>
   /// `_tryLoadTimeline` досылает квитанцию сам.
   bool _openPositioningPending = false;
 
+  /// Лента скрыта (`Opacity(0)`) до завершения первичного позиционирования на
+  /// последнем прочитанном сообщении (LABA-3364): пользователь сразу видит
+  /// целевую позицию без мелькания конца чата и автоскролла. Пока лента скрыта,
+  /// любые квитанции заблокированы (P0-2).
+  bool _hideListDuringOpenPositioning = false;
+  bool get hideListDuringOpenPositioning => _hideListDuringOpenPositioning;
+
+  /// Максимальное время удержания скрытой ленты на спиннере при открытии (B4):
+  /// если асинхронная сверка/догрузка зависла, показываем доступную ленту и
+  /// оставляем `_openPositioningFailed = true`, сохраняя запрет авто-ACK.
+  @visibleForTesting
+  static Duration openPositioningDeadline = const Duration(seconds: 35);
+  Timer? _openPositioningWatchdog;
+
+  /// Провал выравнивания отсечки (`alignment == null`) при найденном маркере:
+  /// блокирует автоматическое продвижение курсора всеми путями до осознанного
+  /// действия пользователя (ручной скролл / `scrollDown` / закрытие баннера),
+  /// чтобы случайно показанный низ ленты не уничтожил непрочитанные (P0-1).
+  bool _openPositioningFailed = false;
+
+  /// Временная блокировка реактивных квитанций на время стабилизации
+  /// `scrollDown()` (ожидание layout после `jumpTo(0)`).
+  bool _scrollDownPending = false;
+
   /// Отдельный флаг удержания позиции во время `requestFuture`, чтобы догрузка
   /// будущего не конфликтовала с поколением автопозиционирования открытия.
   bool _futureAnchorPending = false;
+  int _futureRequestSeq = 0;
+  int? _activeFutureRequestId;
+  int? _activeFutureEpoch;
 
   /// Поколение операции автопозиционирования при открытии. Явное действие
   /// пользователя (`scrollDown`, ручной скролл, отправка) инкрементирует
   /// поколение, отменяя незавершённый авто-скролл и снимая гейт `positioning`.
   int _openingEpoch = 0;
 
+  /// Единое поколение всех конкурирующих операций позиционирования (открытие,
+  /// `restoreRowAnchor`, `scrollDown`). Устаревший callback или `finally` не
+  /// может ни сдвинуть ленту, ни снять блокировку более новой операции (P0-3).
+  int _positioningEpoch = 0;
+
   bool get _positioningPending =>
-      _openPositioningPending || _futureAnchorPending;
+      _openPositioningPending ||
+      _hideListDuringOpenPositioning ||
+      _futureAnchorPending ||
+      _scrollDownPending ||
+      _openPositioningFailed;
 
   /// Пользователь сам начал прокручивать ленту — отдаём управление ему и
-  /// отменяем незавершённое автопозиционирование открытия и отложенный jump.
+  /// отменяем незавершённое автопозиционирование открытия, `scrollDown` и
+  /// восстановление якоря.
   void onUserScrollStart() {
-    if (_openPositioningPending) {
+    _positioningEpoch++;
+    _scrollDownPending = false;
+    _futureAnchorPending = false;
+    _futureInsertAnchor = null;
+    if (_openPositioningFailed) {
+      _openPositioningFailed = false;
+    }
+    if (_openPositioningPending || _hideListDuringOpenPositioning) {
       _leaveOpeningToUser();
       return;
     }
@@ -560,17 +609,37 @@ class ChatController extends State<ChatPageWithRoom>
     );
   }
 
-  /// Позиция сепаратора «Непрочитанное» при открытии: `m.fully_read` (или
-  /// корень треда, если последнее событие — из треда), когда есть чужие
-  /// сообщения новее моей квитанции. Порядковый `hasUnseenMessages`, а не
-  /// SDK-`hasNewMessages`: после частичной квитанции тот врёт «всё прочитано».
-  String _initialReadMarkerEventId() {
+  /// Актуальный доказанный курсор чтения основной ленты: согласован со
+  /// счётчиком непрочитанных (`Room.unreadCountAnchor` / `UnseenOrderCache`) и
+  /// учитывает подтверждённый HTTP 200 ACK, собственные квитанции SDK и
+  /// `room.fullyRead` (LABA-3364, P0-6).
+  String _resolvedMainReadMarkerId([List<Event>? timelineEvents]) {
+    final local = ConfirmedReadState.existing(room.client);
+    final acked = local?.acknowledgedCursorFor(room);
+    final receipts = room.receiptState.global;
+    return resolveReadPositionEventId(
+      fullyRead: room.fullyRead,
+      ownPrivateReceiptId: receipts.ownPrivate?.eventId,
+      ownPublicReceiptId: receipts.ownPublic?.eventId,
+      latestOwnReceiptId: receipts.latestOwnReceipt?.eventId,
+      acknowledgedCursorId: acked,
+      acknowledgedIsNewerThanSdk: local?.isAcknowledgedNewerThanSdk(room) ?? false,
+      timelineEvents: timelineEvents,
+    );
+  }
+
+  /// Позиция сепаратора «Непрочитанное» при открытии: самый новый доказанный
+  /// курсор чтения (или корень треда, если последнее событие — из треда),
+  /// когда есть чужие сообщения новее моей квитанции. Порядковый
+  /// `hasUnseenMessages`, а не SDK-`hasNewMessages`: после частичной квитанции
+  /// тот врёт «всё прочитано».
+  String _initialReadMarkerEventId([List<Event>? timelineEvents]) {
     if (!room.hasUnseenMessages) return '';
     final lastEventThreadId =
         room.lastEvent?.relationshipType == RelationshipTypes.thread
         ? room.lastEvent?.relationshipEventId
         : null;
-    return lastEventThreadId ?? room.fullyRead;
+    return lastEventThreadId ?? _resolvedMainReadMarkerId(timelineEvents);
   }
 
   bool get selectMode => selectedEvents.isNotEmpty;
@@ -673,6 +742,10 @@ class ChatController extends State<ChatPageWithRoom>
         _positioningPending) {
       return;
     }
+    final futureEpoch = _positioningEpoch;
+    final reqId = ++_futureRequestSeq;
+    _activeFutureRequestId = reqId;
+    _activeFutureEpoch = futureEpoch;
     Logs().v('Requesting future...');
     try {
       await timeline.requestFutureUpToLive(historyCount: _loadHistoryCount);
@@ -684,15 +757,35 @@ class ChatController extends State<ChatPageWithRoom>
         if (mounted) setState(() {});
       });
     }
-    final anchor = _futureInsertAnchor;
-    _futureInsertAnchor = null;
     if (!mounted) {
-      _futureAnchorPending = false;
+      if (_activeFutureRequestId == reqId) {
+        _activeFutureRequestId = null;
+        _activeFutureEpoch = null;
+        _futureAnchorPending = false;
+        _futureInsertAnchor = null;
+      }
       return;
     }
     setState(() {});
+    // P1.2: забираем и чистим общий `_futureInsertAnchor` только после
+    // подтверждения уникального владения этим запросом (`reqId`).
+    if (_activeFutureRequestId != reqId || _positioningEpoch != futureEpoch) {
+      if (_activeFutureRequestId == reqId) {
+        _activeFutureRequestId = null;
+        _activeFutureEpoch = null;
+        _futureAnchorPending = false;
+        _futureInsertAnchor = null;
+      }
+      return;
+    }
+    final anchor = _futureInsertAnchor;
+    _futureInsertAnchor = null;
     if (anchor == null) {
-      _futureAnchorPending = false;
+      if (_activeFutureRequestId == reqId) {
+        _activeFutureRequestId = null;
+        _activeFutureEpoch = null;
+        _futureAnchorPending = false;
+      }
       return;
     }
     try {
@@ -704,13 +797,21 @@ class ChatController extends State<ChatPageWithRoom>
           anchor.rowId,
           threadId: activeThreadId,
         ),
-        isAlive: () => mounted && identical(this.timeline, timeline),
+        isAlive: () =>
+            mounted &&
+            identical(this.timeline, timeline) &&
+            _activeFutureRequestId == reqId &&
+            _positioningEpoch == futureEpoch,
       );
     } finally {
-      _futureAnchorPending = false;
-      if (mounted) {
-        _updateScrollController();
-        setState(() {});
+      if (_activeFutureRequestId == reqId) {
+        _activeFutureRequestId = null;
+        _activeFutureEpoch = null;
+        _futureAnchorPending = false;
+        if (mounted) {
+          _updateScrollController();
+          setState(() {});
+        }
       }
     }
   }
@@ -718,7 +819,13 @@ class ChatController extends State<ChatPageWithRoom>
   /// До перестройки ленты: на экране ещё прежний кадр. Пока экран не вернулся
   /// на место, квитанции молчат — под ним промелькнёт непрочитанное.
   void _holdAnchorOnFutureInsert(Timeline observed) {
-    if (!observed.isRequestingFuture || _futureInsertAnchor != null) return;
+    if (!observed.isRequestingFuture ||
+        _futureInsertAnchor != null ||
+        _activeFutureRequestId == null ||
+        _activeFutureEpoch == null ||
+        _activeFutureEpoch != _positioningEpoch) {
+      return;
+    }
     _futureInsertAnchor = newestRowAnchor(scrollController);
     if (_futureInsertAnchor != null) _futureAnchorPending = true;
   }
@@ -1021,6 +1128,12 @@ class ChatController extends State<ChatPageWithRoom>
     // второго аккаунта при мультиаккаунте отправлял и читал от правильного
     // клиента, а не активного.
     sendingClient = widget.room.client;
+    final openedRoom = room;
+    unawaited(
+      restoreAcceptedDirectChat(openedRoom).then((restored) {
+        if (restored && mounted && identical(room, openedRoom)) setState(() {});
+      }),
+    );
     _startRoomOpenJourney();
     _dotVisit = JourneyUnreadDot.enter(room);
     initializeReadMarkerTracking();
@@ -1219,9 +1332,53 @@ class ChatController extends State<ChatPageWithRoom>
   void _tryLoadTimeline() async {
     final initialEventId = widget.eventId;
     final openingEpoch = ++_openingEpoch;
-    bool openingActive() => mounted && openingEpoch == _openingEpoch;
+    final posEpoch = ++_positioningEpoch;
+    bool openingActive() =>
+        mounted &&
+        openingEpoch == _openingEpoch &&
+        posEpoch == _positioningEpoch;
     // До _getTimeline: onUpdate возможен уже при загрузке ленты.
     _openPositioningPending = true;
+    _openPositioningFailed = false;
+    // Если уже на входе есть непрочитанные ИЛИ порядок прочтения ещё не
+    // пересчитан в UnseenOrderCache (при частичной квитанции SDK может врать
+    // hasNewMessages == false по timestamp до reconcileRoom, P0.3), скрываем
+    // ленту до определения окончательного плана — конец чата не мелькает.
+    final lastRoomEvent = room.lastEvent;
+    final unreadOrderUnknown =
+        lastRoomEvent != null &&
+        lastRoomEvent.senderId != room.client.userID &&
+        !_confirmedReads.covers(room) &&
+        !_confirmedReads.acknowledgedCoversCurrentTail(room) &&
+        UnseenOrderCache.lookup(room) == null;
+    void armWatchdog() {
+      _openPositioningWatchdog?.cancel();
+      _openPositioningWatchdog = Timer(openPositioningDeadline, () {
+        if (!mounted ||
+            openingEpoch != _openingEpoch ||
+            posEpoch != _positioningEpoch ||
+            !_hideListDuringOpenPositioning) {
+          return;
+        }
+        _positioningEpoch++;
+        _openPositioningFailed = true;
+        _hideListDuringOpenPositioning = false;
+        _openPositioningPending = false;
+        Logs().w(
+          '[read-marker] open positioning watchdog timeout — showing timeline '
+          'without auto-ACK room=${room.id}',
+        );
+        setState(() {});
+      });
+    }
+
+    if (initialEventId == null &&
+        (readMarkerEventId.isNotEmpty ||
+            room.hasUnseenMessages ||
+            unreadOrderUnknown)) {
+      _hideListDuringOpenPositioning = true;
+      armWatchdog();
+    }
     loadTimelineFuture = _getTimeline();
     try {
       await loadTimelineFuture;
@@ -1235,6 +1392,7 @@ class ChatController extends State<ChatPageWithRoom>
       if (initialEventId != null) {
         // Открытие по ссылке — прежнее поведение: финального вызова, который
         // дослал бы квитанцию, в этой ветке нет.
+        _hideListDuringOpenPositioning = false;
         _openPositioningPending = false;
         _scheduleRoomOpenShown(jumpToUnread: false);
         scrollToEventId(initialEventId);
@@ -1260,9 +1418,7 @@ class ChatController extends State<ChatPageWithRoom>
       _roomOpenJourney?.stage('reconcile');
       await UnseenOrderCache.reconcileRoom(room);
       if (!openingActive()) return;
-      if (readMarkerEventId.isEmpty) {
-        readMarkerEventId = _initialReadMarkerEventId();
-      }
+      readMarkerEventId = _initialReadMarkerEventId(timeline?.events);
       _preferReadPositionOverThread();
 
       // Продвигаем сепаратор «Непрочитанное» за свои сообщения: иначе он висит
@@ -1279,33 +1435,111 @@ class ChatController extends State<ChatPageWithRoom>
                 )
                 .indexWhere((e) => e.eventId == readMarkerEventId);
 
-      // Read marker is existing but not found in first events. Try a single
-      // requestHistory call before opening timeline on event context.
+      // Read marker is existing but not found in first events. Try loading from
+      // local DB first (if already cached locally — no network /context needed,
+      // R22), otherwise a single requestHistory call before opening fragment.
       // Скрытый маркер (правка/реакция) старше всех загруженных видимых строк
       // тоже требует догрузки: строки под отсечку ещё нет.
+      final initialTimeline = timeline;
       final hiddenWithoutRow =
           readMarkerEventId.isNotEmpty &&
+          initialTimeline != null &&
           dividerRowId(
-                timeline!.events,
-                timeline!.events.filterByVisibleInGui(threadId: activeThreadId),
+                initialTimeline.events,
+                initialTimeline.events.filterByVisibleInGui(
+                  threadId: activeThreadId,
+                ),
                 readMarkerEventId,
               ) ==
               null;
+      // P1.4 (сохранение AC-27): если текущая лента уже упёрлась в блок импорта
+      // истории (граница импорта), не догружаем глубоко за импорт.
+      final alreadyAtImportBoundary =
+          readMarkerEventId.isNotEmpty &&
+          initialTimeline != null &&
+          openReadPosition(
+                events: initialTimeline.events,
+                markerId: readMarkerEventId,
+                myUserId: Matrix.of(context).client.userID,
+                threadId: activeThreadId,
+              )
+              is ReadPositionImportBoundary;
       if (readMarkerEventId.isNotEmpty &&
+          !alreadyAtImportBoundary &&
           (readMarkerEventIndex == -1 || hiddenWithoutRow)) {
-        await timeline?.requestHistory(historyCount: _loadHistoryCount);
+        var localDbIdx = -1;
+        var localDbLen = 0;
+        try {
+          final dbIds = await room.client.database.getEventIdList(room);
+          localDbLen = dbIds.length;
+          localDbIdx = dbIds.indexOf(readMarkerEventId);
+        } catch (_) {}
         if (!openingActive()) return;
+        if (localDbIdx >= 0) {
+          // Событие уже в локальной БД: догружаем локальное окно без сети,
+          // не выходя за пределы сохранённых в БД событий (R22).
+          final needed = math.min(localDbLen, localDbIdx + 10);
+          var prevLen = -1;
+          for (var step = 0; step < 6 && openingActive(); step++) {
+            final tl = timeline;
+            if (tl == null ||
+                tl.events.length >= needed ||
+                tl.events.length == prevLen) {
+              break;
+            }
+            prevLen = tl.events.length;
+            final batch = (needed - prevLen).clamp(1, 500);
+            await tl.requestHistory(historyCount: batch);
+            if (!openingActive()) return;
+            final updatedTl = timeline;
+            if (updatedTl == null) break;
+            // P1.4 (AC-27): если после очередного батча лента упёрлась в блок
+            // импорта истории, останавливаем локальную догрузку, чтобы не
+            // уйти за сотни импортированных сообщений.
+            if (openReadPosition(
+                  events: updatedTl.events,
+                  markerId: readMarkerEventId,
+                  myUserId: Matrix.of(context).client.userID,
+                  threadId: activeThreadId,
+                )
+                is ReadPositionImportBoundary) {
+              break;
+            }
+            if (updatedTl.events.any((e) => e.eventId == readMarkerEventId) &&
+                dividerRowId(
+                      updatedTl.events,
+                      updatedTl.events.filterByVisibleInGui(
+                        threadId: activeThreadId,
+                      ),
+                      readMarkerEventId,
+                    ) !=
+                    null) {
+              break;
+            }
+          }
+        } else {
+          await timeline?.requestHistory(historyCount: _loadHistoryCount);
+          if (!openingActive()) return;
+        }
+        // После догрузки пересчитываем актуальный курсор (в окне мог появиться
+        // более свежий ACK / собственная квитанция).
+        final afterLoadMarker = _initialReadMarkerEventId(timeline?.events);
+        if (afterLoadMarker.isNotEmpty) readMarkerEventId = afterLoadMarker;
+        _preferReadPositionOverThread();
         _advanceReadMarkerPastMine();
-        readMarkerEventIndex = timeline!.events
-            .filterByVisibleInGui(
-              exceptionEventId: readMarkerEventId,
-              threadId: activeThreadId,
-            )
-            .indexWhere((e) => e.eventId == readMarkerEventId);
+        readMarkerEventIndex = readMarkerEventId.isEmpty
+            ? -1
+            : timeline!.events
+                  .filterByVisibleInGui(
+                    exceptionEventId: readMarkerEventId,
+                    threadId: activeThreadId,
+                  )
+                  .indexWhere((e) => e.eventId == readMarkerEventId);
       }
 
       final openedEvents = timeline?.events;
       if (openedEvents == null) return;
+      final resolvedMainMarker = _resolvedMainReadMarkerId(openedEvents);
       var jumpMode = UnreadJumpMode.window;
       switch (openReadPosition(
         events: openedEvents,
@@ -1325,8 +1559,11 @@ class ChatController extends State<ChatPageWithRoom>
               : '';
           readMarkerEventIndex = readMarkerEventId.isEmpty ? -1 : above;
         // Маркер бывает и корнем треда — он не место чтения.
-        case ReadPositionFragment() when readMarkerEventId == room.fullyRead:
-          _scheduleRoomOpenShown(jumpToUnread: true);
+        // P1-3: проверяем совпадение с актуальным курсором чтения (ACK /
+        // latestOwnReceipt / fullyRead), а не только с устаревшим fullyRead.
+        case ReadPositionFragment()
+            when readMarkerEventId == resolvedMainMarker ||
+                readMarkerEventId == room.fullyRead:
           switch (await _openReadFragment(readMarkerEventId)) {
             case _FragmentOpening.opened:
               if (!openingActive()) return;
@@ -1366,17 +1603,23 @@ class ChatController extends State<ChatPageWithRoom>
             timeline?.allowNewEvent == true && lastEventId != null,
         inReadFragment: timeline != null && identical(timeline, _readFragment),
       );
-      _scheduleRoomOpenShown(jumpToUnread: plan.scrollToDivider);
 
       if (plan.scrollToDivider) {
-        // Маркер уехал вверх: позиционируемся на сепараторе «Непрочитанное» и
-        // после позиционирования шлём квитанцию на новейшее ВИДИМОЕ событие
-        // (модель популярных мессенджеров «прочитано = увидено», запрос Саши Н. 2026-09-17).
-        // До этого здесь была квитанция на ПОСЛЕДНЕЕ событие (LABA-1894): бейдж
-        // гас сразу, но сервер считал всё прочитанным, и при возврате чат
-        // открывался снизу без сепаратора. Квитанция ОБЯЗАНА уйти (корень
-        // LABA-1894 — ранний return без квитанции вовсе), но только за то, что
-        // на экране: остаток честно остаётся непрочитанным и в бейдже.
+        if (!_hideListDuringOpenPositioning) {
+          _hideListDuringOpenPositioning = true;
+          armWatchdog();
+        }
+        // Гарантируем, что ChatEventList уже перестроен с актуальными
+        // `timeline.events` и `readMarkerEventId` (после локальной догрузки
+        // или открытия фрагмента) до безанимационного позиционирования.
+        setState(() {});
+        await WidgetsBinding.instance.endOfFrame;
+        if (!openingActive()) return;
+        // Маркер выше низа (вкл. 1 длинное непрочитанное): скрыто и
+        // безанимационно позиционируемся на отсечке «Непрочитанное», затем
+        // показываем пользователю сразу готовый кадр и только после фактического
+        // показа шлём частичную квитанцию на новейшее ВИДИМОЕ событие
+        // (LABA-3364, P0-1/P0-2).
         Logs().v('Scroll up to visible event', readMarkerEventId);
         _activeOpeningScrollGuard = openingActive;
         try {
@@ -1388,19 +1631,18 @@ class ChatController extends State<ChatPageWithRoom>
         }
         if (!openingActive()) return;
         final positioned = timeline;
-        // Доводка — ДО снятия гейта: jumpTo не поднимает isAutoScrolling, и
-        // дебаунс ScrollEnd иначе послал бы квитанцию по промежуточной
-        // геометрии.
+        // Доводка — ДО показа и ДО снятия гейта: пользователь не видит
+        // промежуточных прыжков, а квитанция не уходит по скрытой геометрии.
         var alignment = await alignRowBottomToDivider(
           scrollController,
           _rowIdOf(readMarkerEventId),
           isAlive: () => openingActive() && identical(timeline, positioned),
         );
         // P-09 (UNREAD-DIVIDER row_absent): в длинной ленте (Web, тысячи
-        // непрочитанных) первый scrollToIndex мог промахнуться до завершения
+        // непрочитанных) первый прыжок мог промахнуться до завершения
         // ленивой раскладки. Один ограниченный пересчёт индекса + повторная
         // доводка; прерываем при смене timeline, размонтировании или любом
-        // пользовательском скролле (чтобы не дёрнуть экран обратно к отсечке).
+        // пользовательском скролле.
         if (alignment == null && positioned != null && openingActive()) {
           alignment = await retryAlignRowBottomToDivider(
             scrollController,
@@ -1425,35 +1667,50 @@ class ChatController extends State<ChatPageWithRoom>
         );
         _recordUnreadCount(positioned.events);
         recordUnreadJump(
-          markerFound: true,
+          markerFound: alignment != null,
           alignment: alignment,
           unread: unreadBelow < 0 ? _unreadOnOpen : unreadBelow,
           unreadNc: _unreadOnOpen,
           mode: jumpMode,
         );
-        if (plan.markVisibleAfterPosition) {
-          // scrollToIndex завершился, но геометрия последнего кадра могла ещё
-          // не устояться — ждём кадр; гейт в _sendReadMarkerNow при
-          // isAutoScrolling молчит сам (ScrollEnd-дебаунс догонит).
-          await WidgetsBinding.instance.endOfFrame;
-          if (!openingActive()) return;
+        // P0-1 (R12): если обе попытки выравнивания провалились (alignment ==
+        // null), запрещаем автоматическое продвижение курсора до осознанного
+        // действия пользователя — случайно показанный низ ленты не должен
+        // уничтожить непрочитанные.
+        if (alignment == null) {
+          _hideListDuringOpenPositioning = false;
+          _openPositioningFailed = true;
           _openPositioningPending = false;
+          _scheduleRoomOpenShown(jumpToUnread: false);
+          setState(() {});
+          return;
+        }
+        // P0-2 (R20): сначала делаем ленту ВИДИМОЙ, ждём кадр фактического
+        // показа пользователю, перепроверяем контекст, и только затем снимаем
+        // _openPositioningPending и отправляем частичную квитанцию.
+        _hideListDuringOpenPositioning = false;
+        _scheduleRoomOpenShown(jumpToUnread: true);
+        setState(() {});
+        await WidgetsBinding.instance.endOfFrame;
+        if (!openingActive() || !identical(timeline, positioned)) return;
+        _openPositioningPending = false;
+        if (plan.markVisibleAfterPosition) {
           // Только ЯВНАЯ частичная: голый setReadMarker() при неудавшемся
-          // позиционировании (лента осталась внизу, _scrolledUp == false) дал
-          // бы полную. null — геометрии нет, догонит дебаунс ScrollEnd.
+          // позиционировании дал бы полную. Если геометрия не собралась на
+          // первом видимом кадре (P1-1, R13) — до 3 bounded post-frame повторов
+          // независимо от того, внизу лента или выше.
           final visibleEventId = _newestVisibleEventId();
           if (visibleEventId != null) {
             setReadMarker(eventId: visibleEventId);
-          } else if (_newestMessagesVisible) {
-            // Долгая прокрутка/геометрия не успела собрать теги, но лента
-            // точно внизу — запланируем пересчёт на ближайший кадр.
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || _positioningPending) return;
-              final retryVisible = _newestVisibleEventId();
-              if (retryVisible != null) setReadMarker(eventId: retryVisible);
-            });
+          } else {
+            _schedulePartialReadRetry(
+              openingActive: openingActive,
+              expectedTimeline: positioned,
+              remainingFrames: 3,
+            );
           }
         }
+        _updateScrollController();
         // Короткий кусок уже виден до края: футер ждал конца позиционирования.
         setState(() {});
         return;
@@ -1467,16 +1724,26 @@ class ChatController extends State<ChatPageWithRoom>
           unreadNc: _unreadOnOpen,
           mode: jumpMode,
         );
+        // AC-28 сохранён: полоса с `fromLink: false` разрешает чтение у низа,
+        // но сама отправка квитанции ниже (P0.2) идёт только ПОСЛЕ снятия
+        // `_hideListDuringOpenPositioning` и `await endOfFrame`.
         showScrollUpBanner(readMarkerEventId, fromLink: false);
-        // Квитанция ниже идёт до кадра: ленты на экране может ещё не быть.
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) setReadMarker();
-        });
       }
 
       // Сбрасываем _scrolledUp: layout-фреймы между mount и загрузкой
       // timeline могли выставить его в true и заблокировать setReadMarker.
+      // P0.2: если лента была скрыта (`Opacity(0)`), сначала показываем её и
+      // ждём кадр фактического показа пользователю до отправки квитанции.
       _scrolledUp = false;
+      if (_hideListDuringOpenPositioning) {
+        _hideListDuringOpenPositioning = false;
+        _scheduleRoomOpenShown(jumpToUnread: false);
+        setState(() {});
+        await WidgetsBinding.instance.endOfFrame;
+        if (!openingActive()) return;
+      } else {
+        _scheduleRoomOpenShown(jumpToUnread: false);
+      }
       _openPositioningPending = false;
 
       // Гибрид «по открытию»: если мы внизу таймлайна и есть последнее
@@ -1530,9 +1797,17 @@ class ChatController extends State<ChatPageWithRoom>
       rethrow;
     } finally {
       // Backstop для исключения и ранних return: залипший флаг глушил бы
-      // квитанции навсегда (рецидив LABA-1894 — бейдж не гаснет).
-      if (openingEpoch == _openingEpoch) {
+      // квитанции навсегда (рецидив LABA-1894 — бейдж не гаснет). Проверяем
+      // поколение, чтобы устаревший finally не снял блокировку новой операции
+      // (R24).
+      if (openingEpoch == _openingEpoch && posEpoch == _positioningEpoch) {
+        _openPositioningWatchdog?.cancel();
+        _openPositioningWatchdog = null;
         _openPositioningPending = false;
+        if (_hideListDuringOpenPositioning) {
+          _hideListDuringOpenPositioning = false;
+          if (mounted) setState(() {});
+        }
         // P-09 (UNREAD-DOT positioning): после снятия гейта позиционирования
         // обновляем защёлку точки, если новейшие сообщения уже на экране.
         if (mounted) _latchDotNewest();
@@ -1540,13 +1815,48 @@ class ChatController extends State<ChatPageWithRoom>
     }
   }
 
+  /// Ограниченный post-frame повтор частичной квитанции после успешного
+  /// позиционирования, если теги ещё не успели разложиться в первом кадре
+  /// показа (P1-1, R13).
+  void _schedulePartialReadRetry({
+    required bool Function() openingActive,
+    required Timeline expectedTimeline,
+    required int remainingFrames,
+  }) {
+    if (remainingFrames <= 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!openingActive() ||
+          _positioningPending ||
+          !identical(timeline, expectedTimeline)) {
+        return;
+      }
+      final retryVisible = _newestVisibleEventId();
+      if (retryVisible != null) {
+        setReadMarker(eventId: retryVisible);
+        return;
+      }
+      _schedulePartialReadRetry(
+        openingActive: openingActive,
+        expectedTimeline: expectedTimeline,
+        remainingFrames: remainingFrames - 1,
+      );
+    });
+  }
+
   /// Пока чат открывался, человек сам ушёл в другое место ленты.
   void _leaveOpeningToUser() {
     if (!mounted) return;
+    final wasHidden = _hideListDuringOpenPositioning;
     _openingEpoch++;
+    _positioningEpoch++;
     _cancelReadFragmentLoad();
+    _hideListDuringOpenPositioning = false;
     _openPositioningPending = false;
-    if (_newestMessagesVisible) setReadMarker();
+    // P0-1/P0-2: не шлём авто-квитанцию, если лента была скрыта или
+    // выравнивание не удалось — пользователь ещё не видел содержимое.
+    if (!wasHidden && !_openPositioningFailed && _newestMessagesVisible) {
+      setReadMarker();
+    }
     _latchDotNewest();
     setState(() {});
   }
@@ -1648,18 +1958,18 @@ class ChatController extends State<ChatPageWithRoom>
   /// нечего. Иначе чат открылся бы мимо непрочитанного в самой ленте.
   void _preferReadPositionOverThread() {
     final loaded = timeline;
-    final fullyRead = room.fullyRead;
+    final mainCursor = _resolvedMainReadMarkerId(loaded?.events);
     if (loaded == null ||
-        fullyRead.isEmpty ||
+        mainCursor.isEmpty ||
         readMarkerEventId.isEmpty ||
-        readMarkerEventId == fullyRead) {
+        readMarkerEventId == mainCursor) {
       return;
     }
     bool has(String id) => loaded.events.any((e) => e.eventId == id);
     if (!has(readMarkerEventId) ||
-        !has(fullyRead) ||
-        _hasUnreadAfter(loaded, fullyRead)) {
-      readMarkerEventId = fullyRead;
+        !has(mainCursor) ||
+        _hasUnreadAfter(loaded, mainCursor)) {
+      readMarkerEventId = mainCursor;
     }
   }
 
@@ -1723,11 +2033,20 @@ class ChatController extends State<ChatPageWithRoom>
   void _recordUnreadCount(List<Event> events) {
     if (activeThreadId != null) return;
     final anchor = _countAnchorOnOpen;
+    // Временный снимок (provisional) во время пересчёта не засчитывается как
+    // подтверждённый замер; верхняя граница [_countLastEventOnOpen] исключает
+    // ложное -1 от сообщений, пришедших ПОСЛЕ нажатия на строку (LABA-3366).
+    final actual = (_countProvisionalOnOpen || anchor == null)
+        ? -1
+        : countUnreadAfter(
+            events,
+            anchor,
+            sendingClient.userID,
+            untilEventId: _countLastEventOnOpen,
+          );
     recordUnreadCount(
       shown: _countShownOnOpen,
-      actual: anchor == null
-          ? -1
-          : countUnreadAfter(events, anchor, sendingClient.userID),
+      actual: actual,
       reachesNewest: timeline?.allowNewEvent != false,
     );
   }
@@ -1735,16 +2054,22 @@ class ChatController extends State<ChatPageWithRoom>
   /// Непрочитанное на входе — до того, как открытие отправит квитанцию.
   int _unreadOnOpen = 0;
 
-  /// Что строка списка показывала на входе и от какой квитанции считать
-  /// (датчик `unread_count`): после открытия квитанция уйдёт вперёд.
+  /// Что строка списка показывала на входе, от какой квитанции и до какого
+  /// верхнего события считать (датчик `unread_count`): после открытия
+  /// квитанция уйдёт вперёд, а по sync могут прийти новые сообщения.
   int _countShownOnOpen = 0;
   String? _countAnchorOnOpen;
+  String? _countLastEventOnOpen;
+  bool _countProvisionalOnOpen = false;
 
   void _startRoomOpenJourney() {
     try {
       _unreadOnOpen = room.notificationCount;
-      _countShownOnOpen = UnreadDotState.of(room).shownForSensor;
+      final dot = UnreadDotState.of(room);
+      _countShownOnOpen = dot.shownForSensor;
+      _countProvisionalOnOpen = dot.exactProvisional;
       _countAnchorOnOpen = room.unreadCountAnchor;
+      _countLastEventOnOpen = room.lastEvent?.eventId;
       _roomOpenJourney = RoomOpenJourney(
         fromPush: RoomOpenPushMark.take(roomId),
         roomId: roomId,
@@ -2109,7 +2434,10 @@ class ChatController extends State<ChatPageWithRoom>
     try {
       await targetRoom.markUnread(false).timeout(const Duration(seconds: 10));
     } catch (e) {
-      Logs().w('[read-marker] markUnread(false) failed room=${targetRoom.id}', e);
+      Logs().w(
+        '[read-marker] markUnread(false) failed room=${targetRoom.id}',
+        e,
+      );
       if (!isTransientReadMarkerError(e)) return;
       if (uid == null || targetRoom.membership != Membership.join) return;
       await Future<void>.delayed(const Duration(seconds: 2));
@@ -2493,7 +2821,10 @@ class ChatController extends State<ChatPageWithRoom>
       _logSuppressedAfterInput('positioning');
       return null;
     }
-    if (_futureAnchorPending) {
+    if (_hideListDuringOpenPositioning ||
+        _futureAnchorPending ||
+        _scrollDownPending ||
+        _openPositioningFailed) {
       _logSuppressedAfterInput('positioning');
       return null;
     }
@@ -2754,6 +3085,7 @@ class ChatController extends State<ChatPageWithRoom>
       attempt.acknowledged = false;
     }
     attempt.sends++;
+    final ackSequence = _confirmedReads.nextAckSequence(capturedRoom);
     var snapshot = _confirmedReads.capture(
       capturedRoom,
       targetEventId: targetId,
@@ -2894,6 +3226,11 @@ class ChatController extends State<ChatPageWithRoom>
             capturedRoom,
             targetId,
             notify: true,
+            ackSequence: ackSequence,
+            provenSnapshot:
+                !mounted && isFull && !readTarget.isEdit && !readTarget.tail
+                ? snapshot
+                : null,
           );
         }
         if (!_readContextCurrent(
@@ -3020,6 +3357,8 @@ class ChatController extends State<ChatPageWithRoom>
       _storeInputTimeoutTimer!.cancel();
       _saveInputDraft();
     }
+    _openPositioningWatchdog?.cancel();
+    _openPositioningWatchdog = null;
     _viewportReadDebounce?.cancel();
     _futureRetryPause?.cancel();
     _cancelReadFragmentLoad();
@@ -3491,12 +3830,21 @@ class ChatController extends State<ChatPageWithRoom>
           ? spansToFormattedHtml(text, outgoing.spans)
           : null;
 
-      if (formattedHtml != null) {
+      final question = activeThreadId == null && !isCommand && editEvent == null
+          ? CapsuleQuestion.forRoom(room)
+          : null;
+      if (formattedHtml != null || question != null) {
         final content = <String, dynamic>{
           'msgtype': MessageTypes.Text,
           'body': resolvedText,
-          'format': 'org.matrix.custom.html',
-          'formatted_body': formattedHtml,
+          if (question != null) ...{
+            CapsuleQuestion.eventKey: question.id,
+            CapsuleQuestion.titleKey: question.title,
+          },
+          if (formattedHtml != null) ...{
+            'format': 'org.matrix.custom.html',
+            'formatted_body': formattedHtml,
+          },
         };
         final mentions = editEvent != null
             // Правка не пингует (см. ветку правки подписи выше).
@@ -3977,7 +4325,8 @@ class ChatController extends State<ChatPageWithRoom>
           },
         )
         .then((eventId) {
-          if (eventId == null && !PendingMediaLedger.instance.isCanceled(txid)) {
+          if (eventId == null &&
+              !PendingMediaLedger.instance.isCanceled(txid)) {
             room.pendingSendFiles[txid] = file;
           }
         })
@@ -4078,14 +4427,20 @@ class ChatController extends State<ChatPageWithRoom>
   bool get selectionHasProtectedWidget =>
       selectedEvents.any(isProtectedTgWidget);
 
-  void copyEventsAction() {
+  Future<void> copyEventsAction() async {
     // Гейт в самом методе, а не только на кнопке: новая точка вызова
     // (горячая клавиша, меню, другой экран) иначе снова обошла бы запрет.
     if (selectionHasProtectedWidget) return;
     if (room.isContentProtected) return;
-    unawaited(
-      Clipboard.setData(ClipboardData(text: _getSelectedEventString())),
-    );
+    final ok = await copyTextToClipboard(_getSelectedEventString());
+    if (!mounted) return;
+    if (!ok) {
+      AppToastMessenger.of(context).show(
+        L10n.of(context).oopsSomethingWentWrong,
+        tone: AppToastTone.error,
+      );
+      return;
+    }
     setState(() {
       showEmojiPicker = false;
       selectedEvents.clear();
@@ -4100,10 +4455,14 @@ class ChatController extends State<ChatPageWithRoom>
 
   void copyMessageLink(Event event) {
     final link = MessageLink(roomId: room.id, eventId: event.eventId);
-    Clipboard.setData(
-      ClipboardData(text: link.url(via: room.client.userID?.domain)),
+    final url = link.url(via: room.client.userID?.domain);
+    final toastText = L10n.of(context).messageLinkCopied;
+    unawaited(
+      copyTextToClipboard(url).then((copied) {
+        if (!mounted || !copied) return;
+        showCopyToast(context, toastText);
+      }),
     );
-    showCopyToast(context, L10n.of(context).messageLinkCopied);
   }
 
   void copyMessageLinkAction() {
@@ -4623,7 +4982,8 @@ class ChatController extends State<ChatPageWithRoom>
             highlightEvent: highlightEvent,
             retryDepth: retryDepth + 1,
           ).whenComplete(() {
-            if (isAlive != null && identical(_activeOpeningScrollGuard, isAlive)) {
+            if (isAlive != null &&
+                identical(_activeOpeningScrollGuard, isAlive)) {
               _activeOpeningScrollGuard = prevGuard;
             }
           }),
@@ -4637,21 +4997,115 @@ class ChatController extends State<ChatPageWithRoom>
         scrollToEventIdMarker = _rowIdOf(eventId);
       });
     }
-    await scrollController.scrollToIndex(
-      eventIndex,
-      duration: LizaThemes.animationDuration,
-      preferPosition: AutoScrollPosition.middle,
-    );
+    // При первичном открытии на отсечке (`isAlive != null && !highlightEvent`)
+    // позиционируемся безанимационно (instantJumpToEventRow) вместо долгого
+    // анимированного scrollToIndex — пользователь сразу получает целевую
+    // позицию без скролла от конца чата (LABA-3364). Reply/pin навигация
+    // (`highlightEvent == true`) сохраняет плавный scrollToIndex.
+    if (isAlive != null && !highlightEvent) {
+      final jumped = await instantJumpToEventRow(
+        scrollController,
+        rowId: _rowIdOf(eventId),
+        targetIndex: eventIndex,
+        isAlive: () => mounted && isAlive(),
+      );
+      if (!mounted || !isAlive()) return;
+      if (!jumped) {
+        await scrollController.scrollToIndex(
+          eventIndex,
+          duration: const Duration(milliseconds: 1),
+          preferPosition: AutoScrollPosition.middle,
+        );
+      }
+    } else {
+      await scrollController.scrollToIndex(
+        eventIndex,
+        duration: LizaThemes.animationDuration,
+        preferPosition: AutoScrollPosition.middle,
+      );
+    }
     if (!mounted || (isAlive != null && !isAlive())) return;
     _updateScrollController();
   }
 
+  /// Стабилизирует положение ленты в живом конце (`pixels == 0`) после
+  /// `scrollDown()`, дожидаясь перекладки layout (до 3 кадров при переменной
+  /// высоте пузырей), и только затем отправляет квитанцию по актуальной
+  /// геометрии (P0-2/P0-3/R05/R06/R23).
+  Future<void> _settleScrollDownToBottom({
+    required int posEpoch,
+    required bool Function() stillActive,
+    required Timeline? expectedTimeline,
+  }) async {
+    _scrollDownPending = true;
+    var settledAtBottom = false;
+    try {
+      if (scrollController.hasClients) {
+        scrollController.jumpTo(0);
+      }
+      for (var attempt = 0; attempt < 3; attempt++) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!stillActive() ||
+            !identical(timeline, expectedTimeline) ||
+            !scrollController.hasClients) {
+          return;
+        }
+        final position = scrollController.position;
+        if (!position.hasContentDimensions) continue;
+        if (position.pixels > 0.5) {
+          scrollController.jumpTo(0);
+          continue;
+        }
+        settledAtBottom = true;
+        break;
+      }
+      // P1.3: после последнего корректирующего jumpTo(0) обязательно ждём кадр
+      // перекладки layout, и только при подтверждённом pixels <= 1.0 разрешаем
+      // отправку квитанции по свежей геометрии.
+      if (!settledAtBottom) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!stillActive() ||
+            !identical(timeline, expectedTimeline) ||
+            !scrollController.hasClients) {
+          return;
+        }
+        final position = scrollController.position;
+        settledAtBottom =
+            position.hasContentDimensions && position.pixels <= 1.0;
+      }
+    } finally {
+      if (_positioningEpoch == posEpoch) {
+        _scrollDownPending = false;
+      }
+    }
+    if (!stillActive() || !identical(timeline, expectedTimeline)) return;
+    if (!settledAtBottom) {
+      _updateScrollController();
+      return;
+    }
+    if (_scrolledUp && _newestMessagesVisible) {
+      setState(() => _scrolledUp = false);
+    }
+    setReadMarker();
+    _latchDotNewest();
+  }
+
   void scrollDown() async {
     final epoch = ++_openingEpoch;
+    final posEpoch = ++_positioningEpoch;
     final capturedClient = room.client;
     final capturedUserId = capturedClient.userID;
     _openPositioningPending = false;
+    _openPositioningFailed = false;
+    _hideListDuringOpenPositioning = false;
+    _futureAnchorPending = false;
+    _futureInsertAnchor = null;
     _cancelReadFragmentLoad();
+    bool stillActive() =>
+        mounted &&
+        _openingEpoch == epoch &&
+        _positioningEpoch == posEpoch &&
+        capturedClient.userID == capturedUserId;
     // `timeline == null` — лента грузится/перезагружается (сюда доходит
     // post-frame прыжок из updateView, если между microtask и кадром
     // scrollToEventId обнулил таймлайн). Перезагружать нечего — только прыжок.
@@ -4662,45 +5116,34 @@ class ChatController extends State<ChatPageWithRoom>
         _scrolledUp = false;
         loadTimelineFuture =
             _getTimeline(
-              isAlive: () =>
-                  mounted &&
-                  _openingEpoch == epoch &&
-                  capturedClient.userID == capturedUserId,
+              isAlive: stillActive,
             ).onError(
-          ErrorReporter(
-            context,
-            'Unable to load timeline after scroll down',
-          ).onErrorCallback,
-        );
+              ErrorReporter(
+                context,
+                'Unable to load timeline after scroll down',
+              ).onErrorCallback,
+            );
       });
       await loadTimelineFuture;
-      if (!mounted ||
-          _openingEpoch != epoch ||
-          capturedClient.userID != capturedUserId) {
+      if (!stillActive()) {
         return;
       }
       final reloadedTimeline = timeline;
-      // Новая лента встаёт сразу внизу: прокрутки, которая отправила бы
-      // квитанцию, не будет.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            _openingEpoch != epoch ||
-            capturedClient.userID != capturedUserId ||
-            !identical(timeline, reloadedTimeline)) {
-          return;
-        }
-        if (scrollController.hasClients) scrollController.jumpTo(0);
-        setReadMarker();
-        _latchDotNewest();
-      });
+      await _settleScrollDownToBottom(
+        posEpoch: posEpoch,
+        stillActive: stillActive,
+        expectedTimeline: reloadedTimeline,
+      );
       return;
     }
     // Лента живёт в FutureBuilder: echo/шаринг могут прилететь до её монтирования.
     if (!scrollController.hasClients) return;
-    scrollController.jumpTo(0);
     if (_scrolledUp) setState(() => _scrolledUp = false);
-    setReadMarker();
-    _latchDotNewest();
+    await _settleScrollDownToBottom(
+      posEpoch: posEpoch,
+      stillActive: stillActive,
+      expectedTimeline: timeline,
+    );
   }
 
   void onEmojiSelected(dynamic _, Emoji? emoji) {
@@ -4935,12 +5378,10 @@ class ChatController extends State<ChatPageWithRoom>
     final timeline = this.timeline;
     if (timeline == null) return;
     unawaited(
-      Clipboard.setData(
-        ClipboardData(
-          text: copyTextForEvent(
-            event.getDisplayEvent(timeline),
-            MatrixLocals(L10n.of(context)),
-          ),
+      copyTextToClipboard(
+        copyTextForEvent(
+          event.getDisplayEvent(timeline),
+          MatrixLocals(L10n.of(context)),
         ),
       ),
     );
@@ -4954,7 +5395,7 @@ class ChatController extends State<ChatPageWithRoom>
     // это новая точка выноса контента наружу.
     if (room.isContentProtected) return;
     if (text.isEmpty) return;
-    unawaited(Clipboard.setData(ClipboardData(text: text)));
+    unawaited(copyTextToClipboard(text));
   }
 
   void saveEvent(Event event) {
@@ -5905,10 +6346,7 @@ class _ChannelPeekPageState extends State<ChannelPeekPage>
 /// Бюджет привязан к точной цели и переживает обычные updateView.
 class _CancellableAutoScrollController extends SimpleAutoScrollController {
   _CancellableAutoScrollController({required this.shouldCancelAutoScroll})
-    : super(
-        beginGetter: (r) => r.top,
-        endGetter: (r) => r.bottom,
-      );
+    : super(beginGetter: (r) => r.top, endGetter: (r) => r.bottom);
 
   final bool Function() shouldCancelAutoScroll;
 

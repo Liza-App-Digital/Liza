@@ -105,18 +105,53 @@ void main() {
   }
 
   RoomMiniAppHostApi host({
+    String id = 'shop',
     MiniAppInteractiveState? state,
     String start = '',
     String? join,
   }) => RoomMiniAppHostApi(
     room: room,
-    appId: 'shop',
+    appId: id,
     appUrl: appUrl,
     botMxid: botMxid,
     startParam: start,
     joinRequestQueryId: join,
     interactiveSessionId: doc,
     interactiveState: state,
+  );
+
+  testWidgets(
+    'a different app, a stale document and a hidden meeting cannot open a question',
+    (tester) async {
+      await setup(tester);
+      final state = MiniAppInteractiveState();
+      final mini = host(state: state);
+      await mini.fetchInitData();
+      final auth = {'document_id': doc};
+      await mini.interactiveRequest('activateDocument', auth);
+      final payload = {
+        ...auth,
+        'capsule_id': '5f0c2a1e-0000-4000-8000-000000000001',
+        'title': 'Планёрка',
+      };
+      expect(
+        (await mini.interactiveRequest('askLiza', payload))['status'],
+        'unavailable',
+      );
+      final trusted = host(state: state, id: 'capsules');
+      await expectLater(
+        trusted.interactiveRequest('askLiza', {
+          ...payload,
+          'document_id': 'old',
+        }),
+        throwsStateError,
+      );
+      state.setVisible(false);
+      await expectLater(
+        trusted.interactiveRequest('askLiza', payload),
+        throwsStateError,
+      );
+    },
   );
 
   testWidgets(

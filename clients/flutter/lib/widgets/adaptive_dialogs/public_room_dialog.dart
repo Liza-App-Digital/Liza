@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:flutter_linkify/flutter_linkify.dart';
 import 'package:go_router/go_router.dart';
@@ -7,6 +6,7 @@ import 'package:matrix/matrix.dart';
 
 import 'package:liza/pages/opening/invitation_gate.dart';
 import 'package:liza/l10n/l10n.dart';
+import 'package:liza/utils/clipboard_safe.dart';
 import '../../config/themes.dart';
 import '../../utils/message_link.dart';
 import '../../utils/url_launcher.dart';
@@ -109,8 +109,9 @@ class PublicRoomDialog extends StatelessWidget {
                         builder: (context, setState) => MouseRegion(
                           cursor: SystemMouseCursors.click,
                           child: GestureDetector(
-                            onTap: () {
-                              Clipboard.setData(ClipboardData(text: roomLink));
+                            onTap: () async {
+                              final ok = await copyTextToClipboard(roomLink);
+                              if (!context.mounted || !ok) return;
                               setState(() {
                                 copied = true;
                               });

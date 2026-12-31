@@ -27,12 +27,14 @@ import 'package:liza/utils/app_badge.dart';
 import 'package:liza/utils/monitoring.dart';
 import 'package:liza/utils/news_audience.dart';
 import 'package:liza/utils/notification_background_handler.dart';
+import 'package:liza/utils/notification_health.dart';
 import 'package:liza/utils/push_client_resolver.dart';
 import 'package:liza/utils/push_event_metadata.dart';
 import 'package:liza/utils/push_helper.dart';
 import 'package:liza/utils/push_acks.dart';
 import 'package:liza/utils/push_journal.dart';
 import 'package:liza/utils/push_probe_api.dart';
+import 'package:liza/utils/push_subscription_manager.dart';
 import 'package:liza/utils/push_tap_navigation.dart';
 import 'package:liza/utils/unseen_messages.dart';
 import 'package:liza/widgets/liza_app.dart';
@@ -117,12 +119,59 @@ class BackgroundPush {
   final pendingTests = <String, Completer<void>>{};
   bool firebaseEnabled = false;
 
+  /// Сериализованный менеджер подписок per-client (LABA-3363): поколения,
+  /// ротация токенов, изоляция logout/os_denied и учёт эпизодов восстановления.
+  final PushSubscriptionManager subscriptionManager = PushSubscriptionManager();
+
+  /// Монотонное поколение источника токена устройства (P0-2): синхронно
+  /// увеличивается в `onApnsTokenRefresh`/`onFcmTokenRefresh`, чтобы поздний
+  /// ответ `getToken()` не перетёр более новый токен.
+  int _tokenEpoch = 0;
+
+  /// Отменяемые таймеры отложенного восстановления (cooldown, P1-1) и
+  /// отложенной серверной сверки после неоднозначного POST (P1-3).
+  final Map<String, Timer> _recoveryTimers = {};
+  final Map<String, Timer> _reconcileTimers = {};
+  int _upEpoch = 0;
+
+  /// Задержки повторных серверных сверок после неоднозначного таймаута POST
+  /// (P1-3): 2 шага покрывают поздний commit сервера > 5 с.
+  @visibleForTesting
+  List<Duration> delayedReconcileDelays = const [
+    Duration(seconds: 5),
+    Duration(seconds: 30),
+  ];
+
+  /// Подмена проверки запрета уведомлений ОС (для host-тестов).
+  @visibleForTesting
+  Future<bool> Function()? osDeniedCheckOverride;
+
+  /// Подмена получения токена устройства (для host-тестов восстановления).
+  @visibleForTesting
+  Future<String?> Function()? tokenFetcherOverride;
+
+  /// Подмена репортера `[push-fail]` (для host-тестов).
+  @visibleForTesting
+  void Function(String reason)? pushIssueReporterOverride;
+
+  /// Признак того, что слушатель Android `liza/push_tap` уже установлен
+  /// (только в UI-процессе, НЕ в background-only изоляте).
+  bool _androidPushTapListening = false;
+
+  /// Дедуп `tap_id` из очереди `MainActivity` (защита от двойной навигации).
+  final List<String> _handledAndroidTapIds = [];
+  static const int _maxHandledTapIds = 64;
+
   /// Признак того, что пушер успешно зарегистрирован на homeserver-е (либо был
   /// уже корректно настроен ранее) — per-client (ключ `clientName`), т.к. при
   /// мультиаккаунте pusher у каждого аккаунта свой. Используется hook-ом на
   /// resume в `MatrixState.didChangeAppLifecycleState`, чтобы не дёргать
   /// `setupPush()` после холодного старта, где регистрация уже прошла.
   final Map<String, bool> pusherRegisteredByClient = {};
+
+  /// Снимок состояния подписок для суточного отчёта `push-report` (AC #4).
+  Map<String, Map<String, Object?>> subscriptionReportSnapshots() =>
+      subscriptionManager.reportSnapshots();
 
   /// Последний pushkey, с которым шла регистрация pusher'а. Нужен только
   /// для `pushkey_hash` в подтверждениях Ф1.1 — сырым никуда не уходит.
@@ -284,6 +333,7 @@ class BackgroundPush {
                   clientName: clientName,
                 )
               : null,
+          onToken: (token) => unawaited(onApnsTokenRefresh(token)),
         );
       } else if (Platform.isAndroid) {
         firebase?.setListeners(
@@ -340,6 +390,11 @@ class BackgroundPush {
     instance.matrix = matrix;
     // ignore: prefer_initializing_formals
     instance.onFcmError = onFcmError;
+    // Android tap-канал слушаем сразу при появлении UI (не в background-only
+    // изоляте и не откладывая до setupPush), чтобы не терять холодный/тёплый тап.
+    if (!kIsWeb && Platform.isAndroid) {
+      unawaited(instance._listenAndroidPushTap());
+    }
     return instance;
   }
 
@@ -445,11 +500,13 @@ class BackgroundPush {
         }
         return;
       }
-      // Самопочинка (LABA-3009): ОС держит чужое число — чаще всего его
-      // поставил запоздалый пуш уже после нашей записи. Одна перезапись тем же
-      // клиентским числом; повтора по кругу нет — следующая сверка только на
-      // следующем sync/resume.
+      // Самопочинка (LABA-3009, диагностика длительности и стойкости LABA-3365):
+      // ОС держит чужое число — чаще всего его поставил запоздалый пуш. Одна
+      // перезапись тем же клиентским числом; замеряем время коррекции и
+      // фактический итог после неё (отделяя мгновенную гонку от стойкого сбоя).
       var healed = false;
+      int? postHealShown;
+      final healWatch = Stopwatch()..start();
       if (AppBadge.writeSeq == seqBefore &&
           identical(clients.firstOrNull, owner)) {
         await AppBadge.trySetPrimary(
@@ -458,8 +515,10 @@ class BackgroundPush {
           primary: () => clients.firstOrNull,
         );
         if (Platform.isMacOS) await Future.delayed(Duration.zero);
-        healed = await FlutterNewBadger.getBadge() == expected;
+        postHealShown = await FlutterNewBadger.getBadge();
+        healed = postHealShown == expected;
       }
+      healWatch.stop();
       if (measure) {
         _recordUnreadBadge(
           owner,
@@ -467,6 +526,8 @@ class BackgroundPush {
           expected,
           shown: shown,
           healed: healed,
+          healMs: healWatch.elapsedMilliseconds,
+          postHealShown: postHealShown,
         );
       }
     } on PlatformException {
@@ -486,12 +547,29 @@ class BackgroundPush {
     int expected, {
     int? shown,
     bool? healed,
+    int? healMs,
+    int? postHealShown,
   }) {
     unawaited(() async {
       try {
         final native = outcome == 'platform_limit'
             ? null
             : await AppBadge.nativeDiagnostics();
+        if (outcome == 'icon_mismatch') {
+          final preAt = native?['pre_at'];
+          final nowS = DateTime.now().millisecondsSinceEpoch / 1000;
+          final observedSincePreMs = preAt is num && nowS >= preAt
+              ? ((nowS - preAt) * 1000).round()
+              : null;
+          Logs().i(
+            '[Badge] icon_mismatch expected=$expected shown=$shown '
+            'healed=$healed postHealShown=$postHealShown '
+            'healMs=$healMs observedSincePreMs=$observedSincePreMs '
+            'lastWriter=${native?['last_writer']} '
+            'nseReason=${native?['nse_reason']} '
+            'eventReadStatus=${native?['event_read_status']}',
+          );
+        }
         Journey.record('unread_badge', outcome, {
           'expected': expected.clamp(0, 999),
           if (shown != null) 'shown': shown.clamp(0, 999),
@@ -1560,6 +1638,11 @@ class BackgroundPush {
   static const androidPushTapChannel = MethodChannel('liza/push_tap');
 
   /// Тап по системному FCM-баннеру: extras его intent отдаёт `MainActivity`.
+  ///
+  /// Считает КАЖДОЕ нажатие ДО выбора комнаты (LABA-3363 / LABA-3233),
+  /// различает холодный (`cold`) и тёплый (`warm`) старт, дедуплицирует по
+  /// `tap_id` и фиксирует потерянные нажатия (`missing_room`, `no_client`,
+  /// `room_timeout`, `error`).
   @visibleForTesting
   Future<void> openAndroidPushTap(
     Object? tap, {
@@ -1569,26 +1652,145 @@ class BackgroundPush {
       String? clientName,
     })?
     open,
+    PushJournal? journal,
+    Future<void> Function(String tapId)? ack,
   }) async {
     if (tap is! Map) return;
-    final roomId = tap['room_id'];
-    if (roomId is! String || roomId.isEmpty) return;
+    final tapId = tap['tap_id'] is String ? tap['tap_id'] as String : null;
+    if (tapId != null && tapId.isNotEmpty) {
+      if (_handledAndroidTapIds.contains(tapId)) {
+        await _ackAndroidTap(tapId, ack: ack);
+        return;
+      }
+      _handledAndroidTapIds.add(tapId);
+      if (_handledAndroidTapIds.length > _maxHandledTapIds) {
+        _handledAndroidTapIds.removeAt(0);
+      }
+    }
+    final jr = journal ?? PushJournal.instance;
+    final launchMode = tap['launch_mode'] as String?;
+    final eventId = tap['event_id'] as String?;
+    final clientName = tap[pushClientNameKey] as String?;
+    final rawRoomId = tap['room_id'];
+    final roomId = rawRoomId is String ? rawRoomId : '';
+    void noteTap(PushReason reason) {
+      try {
+        jr.record(
+          PushStage.tap,
+          reason: reason,
+          eventId: eventId,
+          roomId: roomId.isEmpty ? null : roomId,
+          accountName: clientName,
+        );
+      } catch (_) {}
+    }
+
+    // Фиксируем нажатие ДО проверки и выбора комнаты.
+    noteTap(launchMode == 'warm' ? PushReason.tapWarm : PushReason.tapCold);
+    if (tapId != null && tapId.isNotEmpty) {
+      await _ackAndroidTap(tapId, ack: ack);
+    }
+    if (roomId.isEmpty) {
+      noteTap(PushReason.tapMissingRoom);
+      return;
+    }
+    if (isTestPushEvent(eventId)) {
+      noteTap(PushReason.tapTestPush);
+      return;
+    }
+    Client? exactTargetClient;
+    if (open == null) {
+      exactTargetClient = _resolveExactPushTapClient(
+        clientName: clientName,
+        roomId: roomId,
+      );
+      if (exactTargetClient == null) {
+        noteTap(PushReason.tapNoClient);
+        return;
+      }
+    }
     _wentToRoomOnStartup = true;
-    await (open ?? nativeNotificationTap)(
-      roomId: roomId,
-      eventId: tap['event_id'] as String?,
-      clientName: tap[pushClientNameKey] as String?,
-    );
+    try {
+      if (open != null) {
+        await open(
+          roomId: roomId,
+          eventId: eventId,
+          clientName: clientName,
+        );
+        noteTap(PushReason.tapOpened);
+      } else {
+        await nativeNotificationTap(
+          roomId: roomId,
+          eventId: eventId,
+          clientName: clientName,
+          resolvedClient: exactTargetClient,
+          onOutcome: (ok) =>
+              noteTap(ok ? PushReason.tapOpened : PushReason.tapError),
+        );
+      }
+    } on TimeoutException {
+      noteTap(PushReason.tapRoomTimeout);
+    } catch (e, s) {
+      Logs().w('[Push] android push tap open failed', e, s);
+      noteTap(PushReason.tapError);
+    }
+  }
+
+  /// Явная проверка целевого клиента ДО `clientForPush` (который иначе молча
+  /// отдаст `clients.first` при вышедшем или отсутствующем аккаунте).
+  Client? _resolveExactPushTapClient({
+    required String? clientName,
+    required String roomId,
+  }) {
+    final logged = clients.where((c) => c.isLogged()).toList();
+    if (logged.isEmpty) return null;
+    if (clientName != null && clientName.isNotEmpty) {
+      return logged.firstWhereOrNull((c) => c.clientName == clientName);
+    }
+    if (logged.length == 1) return logged.single;
+    final withRoom = logged.where((c) => c.getRoomById(roomId) != null).toList();
+    return withRoom.length == 1 ? withRoom.single : null;
+  }
+
+  Future<void> _ackAndroidTap(
+    String tapId, {
+    Future<void> Function(String tapId)? ack,
+  }) async {
+    try {
+      if (ack != null) {
+        await ack(tapId);
+      } else if (!kIsWeb && Platform.isAndroid) {
+        await androidPushTapChannel.invokeMethod<void>('ackNotificationTap', {
+          'tap_id': tapId,
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _listenAndroidPushTap() async {
-    androidPushTapChannel.setMethodCallHandler((call) async {
-      if (call.method == 'notificationTap') {
-        await openAndroidPushTap(call.arguments);
-      }
-    });
+    // В Android background-only изоляте (`matrix == null`) НЕ забираем initial
+    // tap из MainActivity — иначе нажатие потеряется до появления UI.
+    if (matrix == null) return;
+    if (!_androidPushTapListening) {
+      _androidPushTapListening = true;
+      androidPushTapChannel.setMethodCallHandler((call) async {
+        if (call.method == 'notificationTap') {
+          await openAndroidPushTap(call.arguments);
+        }
+      });
+    }
     try {
-      // Холодный старт: intent пришёл раньше Dart.
+      // Забираем всю накопленную очередь (холодный старт и быстрые тёплые тапы).
+      final batch = await androidPushTapChannel.invokeMethod<Object?>(
+        'takeNotificationTaps',
+      );
+      if (batch is List) {
+        for (final item in batch) {
+          await openAndroidPushTap(item);
+        }
+        return;
+      }
+      // Fallback для старого/тестового канала.
       await openAndroidPushTap(
         await androidPushTapChannel.invokeMethod<Object?>(
           'takeNotificationTap',
@@ -1603,15 +1805,24 @@ class BackgroundPush {
     required String roomId,
     String? eventId,
     String? clientName,
+    Client? resolvedClient,
+    void Function(bool opened)? onOutcome,
   }) async {
-    Logs().v('[Push] Native notification tap for room: $roomId');
-    // Тестовый пуш (Р8): комната синтетическая, открывать нечего.
-    if (isTestPushEvent(eventId)) return;
-    final client = clientForPush(
-      clients: clients,
-      clientName: clientName,
-      roomId: roomId,
+    Logs().v(
+      '[Push] Native notification tap for room#${PushJournal.hash8(roomId)}',
     );
+    // Тестовый пуш (Р8): комната синтетическая, открывать нечего.
+    if (isTestPushEvent(eventId)) {
+      onOutcome?.call(false);
+      return;
+    }
+    final client =
+        resolvedClient ??
+        clientForPush(
+          clients: clients,
+          clientName: clientName,
+          roomId: roomId,
+        );
     _activateClient(client);
     await client.roomsLoading;
     await client.accountDataLoading;
@@ -1625,6 +1836,7 @@ class BackgroundPush {
       router: LizaApp.router,
       roomId: roomId,
       eventId: eventId,
+      onResult: onOutcome,
     );
   }
 
@@ -1644,54 +1856,193 @@ class BackgroundPush {
     Duration(seconds: 30),
   ];
 
+  /// Явное открытие новой залогиненной сессии (вызывается на подтверждённом
+  /// `LoginState.loggedIn`, P0-1): только так снимается `loggedOut`.
+  void onClientLoggedIn(Client client) {
+    subscriptionManager.beginSession(client);
+  }
+
+  /// Синхронная инвалидация подписки при выходе или soft-logout аккаунта
+  /// (LABA-3363): вызывается ДО первого `await`, мгновенно останавливая любые
+  /// in-flight ретраи и отменяя отложенные таймеры восстановления/сверки.
+  void invalidateClientForLogout(Client client) {
+    _recoveryTimers.remove(client.clientName)?.cancel();
+    _reconcileTimers.remove(client.clientName)?.cancel();
+    subscriptionManager.invalidateForLogout(client);
+    pusherRegisteredByClient.remove(client.clientName);
+  }
+
+  Future<bool> _isOsNotificationsDenied() async {
+    if (osDeniedCheckOverride != null) {
+      return osDeniedCheckOverride!();
+    }
+    if (kIsWeb ||
+        (!Platform.isIOS && !Platform.isMacOS && !Platform.isAndroid)) {
+      return false;
+    }
+    final wasDenied = NotificationHealth.instance.snapshot.isDenied;
+    try {
+      final snap = await NotificationHealth.instance.refresh(
+        hasSession: clients.any((c) => c.isLogged()),
+      );
+      if (snap.isDenied) return true;
+      // P0-3: если настройки ОС ранее уже были `denied`, а текущее чтение
+      // упало/таймаутнулось (`observedAt == null` / `unknown`), НЕ открываем
+      // fail-open ретрай до явного подтверждения от ОС.
+      if (wasDenied && snap.observedAt == null) return true;
+      return false;
+    } catch (_) {
+      return wasDenied || NotificationHealth.instance.snapshot.isDenied;
+    }
+  }
+
   Future<void> setupPusher({
     required Client client,
     String? gatewayUrl,
     String? token,
     Set<String?>? oldTokens,
+    Set<String>? retiredTokens,
     bool useDeviceSpecificAppId = false,
+    bool allowPermissionPrompt = true,
   }) async {
-    if ((PlatformInfos.isIOS || PlatformInfos.isMacOS) && !AppConfig.isLocal) {
+    await subscriptionManager.loadPersistedEpisode(client);
+    // Захватываем поколение ДО постановки в очередь, чтобы смена токена/выход
+    // во время ожидания очереди или HTTP-ретрая отсекала устаревшую операцию.
+    int? capturedGen;
+    if (token != null && token.isNotEmpty) {
+      if (subscriptionManager.isLoggedOutSession(client)) {
+        return;
+      }
+      capturedGen = subscriptionManager.setDesiredToken(
+        client,
+        token,
+        extraRetiredTokens: retiredTokens ?? const {},
+        gatewayUrl: gatewayUrl,
+        useDeviceSpecificAppId: useDeviceSpecificAppId,
+      );
+      if (capturedGen == -1) return;
+    }
+    final state = subscriptionManager.stateFor(client);
+    await subscriptionManager.runSerialized(client.clientName, () async {
+      state.inFlight = true;
+      try {
+        await _setupPusherSerialized(
+          client: client,
+          gatewayUrl: gatewayUrl,
+          token: token,
+          oldTokens: oldTokens,
+          retiredTokens: retiredTokens,
+          useDeviceSpecificAppId: useDeviceSpecificAppId,
+          allowPermissionPrompt: allowPermissionPrompt,
+          expectedGeneration: capturedGen,
+        );
+      } finally {
+        state.inFlight = false;
+      }
+    });
+    // Если сигнал сети пришёл во время активного POST/backoff (даже ДО
+    // `markExhausted`), выполняем или планируем отложенное восстановление (P1-1).
+    final st = subscriptionManager.existingState(client.clientName);
+    if (st != null &&
+        st.pendingRecovery &&
+        st.needsRecovery &&
+        !subscriptionManager.isLoggedOutSession(client)) {
+      unawaited(recoverFailedSubscriptions(onlyClient: client));
+    }
+  }
+
+  Future<void> _setupPusherSerialized({
+    required Client client,
+    String? gatewayUrl,
+    String? token,
+    Set<String?>? oldTokens,
+    Set<String>? retiredTokens,
+    required bool useDeviceSpecificAppId,
+    required bool allowPermissionPrompt,
+    required int? expectedGeneration,
+  }) async {
+    final state = subscriptionManager.stateFor(client);
+    bool isStale() =>
+        subscriptionManager.isLoggedOutSession(client) ||
+        (expectedGeneration != null && state.generation != expectedGeneration);
+
+    if (isStale()) return;
+
+    if (allowPermissionPrompt &&
+        (PlatformInfos.isIOS || PlatformInfos.isMacOS) &&
+        !AppConfig.isLocal &&
+        apns != null) {
       // В E2E/local не дёргаем APNs-диалог (см. DarwinInitializationSettings) —
       // иначе device-flow виснет на нативном окне разрешения. Прод — isLocal
       // compile-time false → путь неизменен.
       await apns!.requestPermission(source: AuthRequestSource.setupPusher);
       AppBadge.markPermissionRequested();
     }
-    if (PlatformInfos.isAndroid) {
-      // Fire-and-forget: не блокируем регистрацию pusher на системном диалоге.
-      // НО с обработкой ошибки — иначе reject этого floating future становится
-      // unhandled async error (шумит в проде, роняет integration-прогон). Результат
-      // в v1 не читаем (детекция perm_denied — follow-up, см.
-      // RL-push-health-signal-client).
+    if (allowPermissionPrompt && PlatformInfos.isAndroid) {
       final permFuture = _flutterLocalNotificationsPlugin
           .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin
           >()
           ?.requestNotificationsPermission();
       if (permFuture != null) {
-        unawaited(
-          permFuture.catchError((Object e, StackTrace s) {
-            Logs().w('[Push] requestNotificationsPermission failed', e, s);
-            return null;
-          }),
-        );
+        try {
+          await permFuture.timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => null,
+          );
+        } catch (e, s) {
+          Logs().w('[Push] requestNotificationsPermission failed', e, s);
+        }
       }
     }
+    if (isStale()) return;
+
+    // Если уведомления явно запрещены на уровне ОС — прекращаем самовольную
+    // повторную подписку ВСЕГДА, включая обычный `setupPusher` (AC #3 / P0-3).
+    if (token != null && gatewayUrl != null) {
+      if (await _isOsNotificationsDenied()) {
+        if (isStale()) return;
+        subscriptionManager.markOsDenied(client);
+        pusherRegisteredByClient[client.clientName] = false;
+        Logs().i(
+          '[Push] OS notifications denied — skipping pusher registration '
+          'client=${client.clientName}',
+        );
+        return;
+      }
+      if (isStale()) return;
+      subscriptionManager.clearOsDenied(client);
+    }
+    if (isStale()) return;
+
     final clientName = PlatformInfos.clientName;
-    oldTokens ??= <String>{};
-    final pushers =
-        await (client.getPushers().catchError((e) {
-          Logs().w('[Push] Unable to request pushers', e);
-          return <Pusher>[];
-        })) ??
-        [];
+    final legacyDeleteTokens = <String>{
+      for (final t in oldTokens ?? const <String?>{})
+        if (t != null && t.isNotEmpty) t,
+    };
+    final postConfirmDeleteTokens = <String>{
+      ...?retiredTokens,
+      ...state.pendingDeleteTokens,
+    }..remove(token);
+
+    // Отличаем сетевой сбой getPushers() (null) от реально пустого списка ([]):
+    // при ошибке GET нельзя сносить текущую подписку и нельзя лгать о списке.
+    List<Pusher>? fetchedPushers;
+    try {
+      fetchedPushers = await client.getPushers();
+    } catch (e) {
+      Logs().w('[Push] Unable to request pushers', e);
+      fetchedPushers = null;
+    }
+    if (isStale()) return;
+
+    final pushers = fetchedPushers ?? const <Pusher>[];
     var setNewPusher = false;
+    var deleteCurrentBeforePost = false;
     // Just the plain app id, we add the .data_message suffix later
     var appId = AppConfig.pushNotificationsAppId;
     // we need the deviceAppId to remove potential legacy UP pusher
     var deviceAppId = '$appId.${client.deviceID}';
-    // appId may only be up to 64 chars as per spec
     if (deviceAppId.length > 64) {
       deviceAppId = deviceAppId.substring(0, 64);
     }
@@ -1699,79 +2050,95 @@ class BackgroundPush {
       appId = androidDataMessageAppId(appId);
     }
     final thisAppId = useDeviceSpecificAppId ? deviceAppId : appId;
+
     if (gatewayUrl != null && token != null) {
       lastPushkey = token;
-      final currentPushers = pushers.where((pusher) => pusher.pushkey == token);
-      // Ровно один существующий pusher с этим токеном — сверяем поля; иначе
-      // (0 или >1) регистрируем заново. mismatchReason == null ⇔ pusher уже
-      // идентичен ожидаемому, ничего не трогаем.
-      final mismatchReason = currentPushers.length == 1
-          ? pusherMismatchReason(
-              pusher: currentPushers.single,
-              expectedAppId: thisAppId,
-              expectedAppDisplayName: clientName,
-              expectedDeviceDisplayName: client.deviceName,
-              expectedGatewayUrl: gatewayUrl,
-              expectedFormat:
-                  AppSettings.pushNotificationsPusherFormat.value.isEmpty
-                  ? null
-                  : AppSettings.pushNotificationsPusherFormat.value,
-              expectedAdditionalProperties: pusherAdditionalPropertiesFor(
-                client,
-              ),
-            )
-          : 'pusherCount=${currentPushers.length}';
-      if (mismatchReason == null) {
-        Logs().i(
-          '[Push] Pusher already set (kind=http appId=$thisAppId '
-          'client=${client.clientName})',
-        );
-        pusherRegisteredByClient[client.clientName] = true;
-      } else {
-        // Логируем ИМЯ разошедшегося поля: без него ложное расхождение
-        // (поверхностное сравнение вложенного default_payload) превращалось в
-        // невидимую петлю delete+post на каждый resume — ловили её на проде по
-        // тысячам удалений. См. RL-pusher-dedup-nested-payload.
-        Logs().i(
-          '[Push] Need to set new pusher (mismatch: $mismatchReason '
-          'client=${client.clientName})',
-        );
-        // Серверный пушер отсутствует/расходится (удалён после reject, ротация
-        // токена) — флаг перестаёт лгать до успешного повторного постинга.
-        pusherRegisteredByClient[client.clientName] = false;
-        _systemBannerAccounts[client.clientName]?.resetMisses();
-        // Synapse `add_pusher` = upsert по (app_id, pushkey, user_name): при
-        // расхождении только по данным (data.*, имена) достаточно POST — без
-        // предварительного DELETE нет окна «удалён → ещё не создан», а разовая
-        // перерегистрация флота при смене default_payload = 1 POST, 0 DELETE.
-        // Delete остаётся для смены app_id/kind и дублей по токену.
-        if (pusherUpsertNeedsDelete(mismatchReason)) {
-          oldTokens.add(token);
+      if (fetchedPushers == null) {
+        // Ошибка GET: если подписка уже подтверждена на этот токен и не
+        // требуется принудительная сверка — не устраиваем лишний POST/DELETE.
+        if (state.status == PushSubscriptionStatus.registered &&
+            state.confirmedToken == token &&
+            !state.needsServerReconcile &&
+            postConfirmDeleteTokens.isEmpty) {
+          state.needsServerReconcile = true;
+          return;
         }
-        if (client.isLogged()) {
-          setNewPusher = true;
+        state.needsServerReconcile = true;
+        if (client.isLogged()) setNewPusher = true;
+      } else {
+        final currentPushers = pushers.where((p) => p.pushkey == token);
+        final mismatchReason = currentPushers.length == 1
+            ? pusherMismatchReason(
+                pusher: currentPushers.single,
+                expectedAppId: thisAppId,
+                expectedAppDisplayName: clientName,
+                expectedDeviceDisplayName: client.deviceName,
+                expectedGatewayUrl: gatewayUrl,
+                expectedFormat:
+                    AppSettings.pushNotificationsPusherFormat.value.isEmpty
+                    ? null
+                    : AppSettings.pushNotificationsPusherFormat.value,
+                expectedAdditionalProperties: pusherAdditionalPropertiesFor(
+                  client,
+                ),
+              )
+            : 'pusherCount=${currentPushers.length}';
+        if (mismatchReason == null) {
+          Logs().i(
+            '[Push] Pusher already set (kind=http appId=$thisAppId '
+            'client=${client.clientName})',
+          );
+          pusherRegisteredByClient[client.clientName] = true;
+          state.needsServerReconcile = false;
+          subscriptionManager.markRegistered(
+            client,
+            token,
+            generation: expectedGeneration ?? state.generation,
+          );
+        } else {
+          Logs().i(
+            '[Push] Need to set new pusher (mismatch: $mismatchReason '
+            'client=${client.clientName})',
+          );
+          pusherRegisteredByClient[client.clientName] = false;
+          _systemBannerAccounts[client.clientName]?.resetMisses();
+          if (pusherUpsertNeedsDelete(mismatchReason)) {
+            deleteCurrentBeforePost = true;
+          }
+          if (client.isLogged()) {
+            setNewPusher = true;
+          }
         }
       }
     } else {
       Logs().w('[Push] Missing required push credentials');
     }
-    for (final pusher in pushers) {
-      if ((token != null &&
-              pusher.pushkey != token &&
-              deviceAppId == pusher.appId) ||
-          oldTokens.contains(pusher.pushkey)) {
-        try {
-          await client.deletePusher(pusher);
-          Logs().i('[Push] Removed legacy pusher for this device');
-        } catch (err) {
-          Logs().w('[Push] Failed to remove old pusher', err);
+
+    // 1. Удаление ДО POST: только несовместимые строки текущего токена (смена
+    //    app_id/kind/дубль) или явное снятие legacy/UnifiedPush (`token == null`).
+    //    При ротации `T1 -> T2` и при ротации UnifiedPush старый пушер здесь
+    //    НЕ удаляем (P1-4), чтобы при сбое POST устройство не осталось без пушей.
+    if (fetchedPushers != null) {
+      for (final pusher in pushers) {
+        final removeIncompatibleCurrent =
+            deleteCurrentBeforePost && token != null && pusher.pushkey == token;
+        final removeExplicitOldWithoutNew =
+            token == null && legacyDeleteTokens.contains(pusher.pushkey);
+        if (removeIncompatibleCurrent || removeExplicitOldWithoutNew) {
+          try {
+            await client.deletePusher(pusher);
+            Logs().i('[Push] Removed incompatible/explicit old pusher');
+          } catch (err) {
+            Logs().w('[Push] Failed to remove old pusher', err);
+          }
         }
       }
     }
+
+    var postSucceeded = !setNewPusher;
     if (setNewPusher) {
-      final pushkeyPreview = token!.length >= 12
-          ? '${token.substring(0, 12)}...'
-          : '$token...';
+      if (isStale()) return;
+      final tokenHash = PushJournal.hash8(token!);
       final pusher = Pusher(
         pushkey: token,
         appId: thisAppId,
@@ -1787,58 +2154,277 @@ class BackgroundPush {
         ),
         kind: 'http',
       );
-      // append: см. pusherAppendFor — true ТОЛЬКО при ≥2 своих аккаунтов на одном
-      // хоумсервере (иначе Synapse снёс бы pusher соседа с тем же pushkey).
-      final append = pusherAppendFor(client, clients);
-      // Сбой регистрации = пользователь молча остаётся без пушей до
-      // следующего setupPush (resume/рестарт). Поэтому: ретрай на сетевых
-      // ошибках + репорт финального провала в мониторинг.
       final maxAttempts = postPusherRetryDelays.length + 1;
       for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (isStale()) return;
+        // Проверяем реальный запрет ОС перед КАЖДОЙ попыткой (в т.ч. в проде, P0-3).
+        if (await _isOsNotificationsDenied()) {
+          if (isStale()) return;
+          subscriptionManager.markOsDenied(client);
+          pusherRegisteredByClient[client.clientName] = false;
+          return;
+        }
+        if (isStale()) return;
+        // Пересчитываем append перед каждым POST: список аккаунтов мог
+        // измениться во время backoff.
+        final append = pusherAppendFor(client, clients);
         try {
           Logs().i(
-            '[Push] Posting new pusher pushkey=$pushkeyPreview '
+            '[Push] Posting new pusher tokenHash=$tokenHash '
             'appId=$thisAppId client=${client.clientName} append=$append '
             '(attempt $attempt)',
           );
           await client.postPusher(pusher, append: append);
-          pusherRegisteredByClient[client.clientName] = true;
-          break;
-        } on MatrixException catch (e, s) {
-          // Ответ сервера (4xx и пр.) — повтор с теми же данными бессмыслен.
-          if (e.error == MatrixError.M_UNKNOWN_TOKEN) {
-            // Сессию отозвали на сервере: это не сбой пушей, а выход из
-            // аккаунта. Его штатно доводит sync-цикл SDK (`_innerSync`:
-            // soft_logout → onSoftLogout, иначе clear() → loggedOut), а
-            // capture здесь давал error-issue на каждый такой выход (#2100).
-            Logs().w('[Push] Pusher not set: access token revoked', e);
-            break;
+          if (isStale()) {
+            // Запрос ушёл на сервер уже после смены токена или выхода:
+            // требуем обязательную сверку сервера, чтобы не оставить дубль.
+            subscriptionManager.markAmbiguousPost(client, token);
+            return;
           }
-          Logs().e('[Push] Server rejected pusher registration', e, s);
-          Monitoring.capture(e, s);
+          pusherRegisteredByClient[client.clientName] = true;
+          state.needsServerReconcile = false;
+          subscriptionManager.markRegistered(
+            client,
+            token,
+            generation: expectedGeneration ?? state.generation,
+          );
+          postSucceeded = true;
           break;
         } catch (e, s) {
-          // Промежуточные попытки — warning: до моста в мониторинг доходят
-          // только error/wtf, а сетевой сбой до исчерпания ретраев — не ошибка.
+          if (isStale()) {
+            subscriptionManager.markAmbiguousPost(client, token);
+            return;
+          }
+          final kind = PushSubscriptionManager.classifyError(
+            e,
+            clientLoggedIn: client.isLogged(),
+            isTransientNetworkOrServer: isTransientServerOrNetworkError,
+          );
+          if (kind == PusherErrorKind.sessionRevoked) {
+            Logs().w('[Push] Pusher not set: access token revoked', e);
+            invalidateClientForLogout(client);
+            break;
+          }
+          if (kind == PusherErrorKind.permanent) {
+            Logs().e('[Push] Server rejected pusher registration', e, s);
+            subscriptionManager.markPermanentFailure(
+              client,
+              generation: expectedGeneration ?? state.generation,
+            );
+            pusherRegisteredByClient[client.clientName] = false;
+            Monitoring.capture(e, s);
+            break;
+          }
+          if (kind == PusherErrorKind.unknown) {
+            // Непредвиденная программная ошибка: не маскируем под сетевой
+            // `post_pusher_exhausted` (P2-3).
+            Logs().e('[Push] Unexpected error while setting pusher', e, s);
+            pusherRegisteredByClient[client.clientName] = false;
+            Monitoring.capture(e, s);
+            break;
+          }
+          // Временный сбой (сеть / таймаут / 5xx / 429): сервер мог успеть
+          // записать пушер, помечаем токен неоднозначным для последующей сверки (P1-3).
+          subscriptionManager.markAmbiguousPost(client, token);
           if (attempt == maxAttempts) {
-            // Сеть/5xx после всех ретраев — сигнал ТОЛЬКО маркером [push-fail]
-            // ниже: Logs().e ещё и слал сырой HTML 502 отдельным error-issue
-            // (#2040). Неизвестный тип ошибки — дефект кода, его репортим.
-            if (isTransientServerOrNetworkError(e)) {
-              Logs().w('[Push] Unable to set pusher (attempt $attempt)', e, s);
+            Logs().w('[Push] Unable to set pusher (attempt $attempt)', e, s);
+            pusherRegisteredByClient[client.clientName] = false;
+            subscriptionManager.markExhausted(
+              client,
+              generation: expectedGeneration ?? state.generation,
+            );
+            if (pushIssueReporterOverride != null) {
+              pushIssueReporterOverride!('post_pusher_exhausted');
             } else {
-              Logs().e('[Push] Unable to set pusher (attempt $attempt)', e, s);
+              Monitoring.reportPushIssue('post_pusher_exhausted');
             }
-            // Стабильный маркер [push-fail] (роутинг notifier + дедуп), вместо
-            // прежнего свободного captureMessage — чтобы этот класс сбоя пушей
-            // попадал в мониторинг-комнату наравне с серверным детектором.
-            Monitoring.reportPushIssue('post_pusher_exhausted');
           } else {
             Logs().w('[Push] Unable to set pusher (attempt $attempt)', e, s);
-            await Future.delayed(postPusherRetryDelays[attempt - 1]);
+            final baseDelay = postPusherRetryDelays[attempt - 1];
+            final serverRetryAfter = PushSubscriptionManager.retryAfter(e);
+            final delay =
+                serverRetryAfter != null && serverRetryAfter > baseDelay
+                ? serverRetryAfter
+                : baseDelay;
+            await Future.delayed(delay);
           }
         }
       }
+    }
+
+    // 2. Удаление ПОСЛЕ подтверждённой регистрации нового токена (AC #2 / P1-3 / P1-4):
+    //    - снимаем устаревшие токены этой установки (`retiredTokens` /
+    //      `pendingDeleteTokens` / `oldTokens` != token);
+    //    - снимаем сохранённые с прошлого запуска `pendingDeleteHashes`;
+    //    - снимаем legacy UnifiedPush пушеры (`deviceAppId` с другим pushkey).
+    //    При этом ВСЕГДА делаем свежий `GET /pushers` после POST (не опираемся
+    //    на до-POST снимок), а для неоднозначных токенов (таймаут POST T1)
+    //    планируем отложенную повторную сверку, чтобы убрать поздний commit T1.
+    final cleanupTargets = <String>{
+      ...postConfirmDeleteTokens,
+      for (final old in legacyDeleteTokens)
+        if (old != token) old,
+      for (final amb in state.ambiguousTokens)
+        if (amb != token) amb,
+    };
+    final hasDeviceAppLegacy =
+        fetchedPushers != null &&
+        token != null &&
+        fetchedPushers.any((p) => p.pushkey != token && p.appId == deviceAppId);
+    if (postSucceeded &&
+        token != null &&
+        (cleanupTargets.isNotEmpty ||
+            state.pendingDeleteHashes.isNotEmpty ||
+            hasDeviceAppLegacy) &&
+        !isStale()) {
+      await _reconcileStalePushers(
+        client: client,
+        currentToken: token,
+        thisAppId: thisAppId,
+        baseAppId: appId,
+        deviceAppId: deviceAppId,
+        cleanupTargets: cleanupTargets,
+        isStale: isStale,
+        remainingDelays: List<Duration>.of(delayedReconcileDelays),
+        expectedGeneration: expectedGeneration ?? state.generation,
+      );
+    }
+  }
+
+  Future<void> _reconcileStalePushers({
+    required Client client,
+    required String currentToken,
+    required String thisAppId,
+    required String baseAppId,
+    required String deviceAppId,
+    required Set<String> cleanupTargets,
+    required bool Function() isStale,
+    required List<Duration> remainingDelays,
+    required int expectedGeneration,
+  }) async {
+    final state = subscriptionManager.stateFor(client);
+    List<Pusher>? latestPushers;
+    try {
+      latestPushers = await client.getPushers();
+    } catch (e) {
+      Logs().w('[Push] Post-confirm reconcile getPushers failed', e);
+      state.needsServerReconcile = true;
+      return;
+    }
+    if (latestPushers == null || isStale()) return;
+
+    final currentHash128 = PushJournal.hash128(currentToken);
+    final pendingHashes = Set<String>.of(state.pendingDeleteHashes)
+      ..remove(currentHash128);
+    final seenTargetKeys = <String>{};
+    var anyDeleteFailed = false;
+
+    // B1: на Android FCM-пушер зарегистрирован с суффиксом `.data_message`,
+    // тогда как при переходе на UnifiedPush `baseAppId` остаётся без суффикса.
+    // Включаем `.data_message` независимо от целевого транспорта.
+    final androidDataAppId = androidDataMessageAppId(
+      AppConfig.pushNotificationsAppId,
+    );
+    for (final p in latestPushers) {
+      if (p.pushkey == currentToken) continue;
+      // P1-4: включаем `baseAppId` и Android `.data_message`, чтобы при
+      // переходе FCM ↔ UnifiedPush удалялся старый пушер другого транспорта.
+      final sameApp =
+          p.appId == thisAppId ||
+          p.appId == baseAppId ||
+          p.appId == deviceAppId ||
+          p.appId == androidDataAppId;
+      if (!sameApp) continue;
+      final pkHash = PushJournal.hash128(p.pushkey);
+      final isExplicitTarget = cleanupTargets.contains(p.pushkey);
+      final isPersistedHashTarget = pendingHashes.contains(pkHash);
+      final isLegacyDeviceApp = p.appId == deviceAppId;
+      if (!isExplicitTarget && !isPersistedHashTarget && !isLegacyDeviceApp) {
+        continue;
+      }
+      seenTargetKeys.add(p.pushkey);
+      try {
+        await client.deletePusher(p);
+        Logs().i('[Push] Removed retired pusher after confirmation');
+        state.pendingDeleteTokens.remove(p.pushkey);
+        state.pendingDeleteHashes.remove(pkHash);
+        state.ambiguousTokens.remove(p.pushkey);
+      } catch (err) {
+        anyDeleteFailed = true;
+        state.pendingDeleteTokens.add(p.pushkey);
+        state.pendingDeleteHashes.add(pkHash);
+        Logs().w('[Push] Failed to remove retired pusher', err);
+      }
+    }
+
+    // Токены, которые НЕ были неоднозначными и отсутствуют в свежем GET,
+    // считаем уже очищенными. Неоднозначные токены (чей POST упал по таймауту
+    // и мог ещё обрабатываться сервером) держим на протяжении всех шагов
+    // отложенной сверки (P1-3).
+    var needsDeferredAmbiguousCheck = false;
+    final hasMoreSteps = remainingDelays.isNotEmpty;
+    for (final targetKey in List<String>.of(cleanupTargets)) {
+      if (targetKey == currentToken || seenTargetKeys.contains(targetKey)) {
+        continue;
+      }
+      final hash128 = PushJournal.hash128(targetKey);
+      if (state.ambiguousTokens.contains(targetKey) && hasMoreSteps) {
+        needsDeferredAmbiguousCheck = true;
+        state.pendingDeleteTokens.add(targetKey);
+        state.pendingDeleteHashes.add(hash128);
+      } else {
+        state.pendingDeleteTokens.remove(targetKey);
+        state.pendingDeleteHashes.remove(hash128);
+        state.ambiguousTokens.remove(targetKey);
+      }
+    }
+
+    if (!hasMoreSteps && !anyDeleteFailed) {
+      // Все шаги отложенной сверки завершены — оставшиеся хэши, которых нет на
+      // сервере, можно безопасно очистить.
+      state.pendingDeleteHashes.removeWhere((h) {
+        return !latestPushers!.any(
+          (p) => p.pushkey != currentToken && PushJournal.hash128(p.pushkey) == h,
+        );
+      });
+    }
+
+    state.needsServerReconcile =
+        anyDeleteFailed || needsDeferredAmbiguousCheck;
+    unawaited(subscriptionManager.persistEpisode(client, state));
+
+    if (needsDeferredAmbiguousCheck && hasMoreSteps && !isStale()) {
+      final nextDelay = remainingDelays.first;
+      final tailDelays = remainingDelays.sublist(1);
+      _reconcileTimers.remove(client.clientName)?.cancel();
+      _reconcileTimers[client.clientName] = Timer(nextDelay, () {
+        _reconcileTimers.remove(client.clientName);
+        if (subscriptionManager.isLoggedOutSession(client)) return;
+        unawaited(
+          subscriptionManager.runSerialized(client.clientName, () async {
+            final cur = subscriptionManager.stateFor(client);
+            bool staleNow() =>
+                subscriptionManager.isLoggedOutSession(client) ||
+                cur.generation != expectedGeneration ||
+                cur.confirmedToken != currentToken;
+            if (staleNow()) return;
+            await _reconcileStalePushers(
+              client: client,
+              currentToken: currentToken,
+              thisAppId: thisAppId,
+              baseAppId: baseAppId,
+              deviceAppId: deviceAppId,
+              cleanupTargets: {
+                ...cur.pendingDeleteTokens,
+                ...cur.ambiguousTokens,
+              }..remove(currentToken),
+              isStale: staleNow,
+              remainingDelays: tailDelays,
+              expectedGeneration: expectedGeneration,
+            );
+          }),
+        );
+      });
     }
   }
 
@@ -2069,7 +2655,9 @@ class BackgroundPush {
         final roomId = tap['room_id'] ?? '';
         if (roomId.isEmpty) return;
         _wentToRoomOnStartup = true;
-        Logs().v('[Push] Cold-start notification tap for room: $roomId');
+        Logs().v(
+          '[Push] Cold-start notification tap for room#${PushJournal.hash8(roomId)}',
+        );
         await nativeNotificationTap(
           roomId: roomId,
           eventId: tap['event_id'],
@@ -2095,19 +2683,33 @@ class BackgroundPush {
   /// только на серверную цепочку «отзыв токена → удаление pusher'ов». Ошибка не
   /// блокирует выход — токен всё равно отзывается сервером.
   Future<void> removeOwnPusher(Client client) async {
-    final key = lastPushkey;
-    if (key == null || !client.isLogged()) return;
-    try {
-      final pushers = await client.getPushers().timeout(
-        const Duration(seconds: 5),
-      );
-      for (final pusher in pushersWithPushkey(pushers, key)) {
-        await client.deletePusher(pusher).timeout(const Duration(seconds: 5));
-        Logs().i('[Push] Pusher removed on logout');
+    // Снимаем ключи ДО invalidateClientForLogout (он переносит confirmedToken
+    // в pendingDeleteTokens и обнуляет desiredToken/confirmedToken).
+    final prevState = subscriptionManager.existingState(client.clientName);
+    final keysToDelete = <String>{
+      if (lastPushkey != null && lastPushkey!.isNotEmpty) lastPushkey!,
+      if (prevState?.confirmedToken != null) prevState!.confirmedToken!,
+      if (prevState?.desiredToken != null) prevState!.desiredToken!,
+      ...?prevState?.pendingDeleteTokens,
+    };
+    // Инвалидируем поколение синхронно ДО первого await, даже если ключей нет.
+    invalidateClientForLogout(client);
+    if (keysToDelete.isEmpty || !client.isLogged()) return;
+    await subscriptionManager.runSerialized(client.clientName, () async {
+      try {
+        final pushers = await client.getPushers().timeout(
+          const Duration(seconds: 5),
+        );
+        for (final pusher in (pushers ?? const <Pusher>[]).where(
+          (p) => keysToDelete.contains(p.pushkey),
+        )) {
+          await client.deletePusher(pusher).timeout(const Duration(seconds: 5));
+          Logs().i('[Push] Pusher removed on logout');
+        }
+      } catch (e) {
+        Logs().w('[Push] Failed to remove pusher on logout', e);
       }
-    } catch (e) {
-      Logs().w('[Push] Failed to remove pusher on logout', e);
-    }
+    });
   }
 
   @visibleForTesting
@@ -2219,9 +2821,15 @@ class BackgroundPush {
     return null;
   }
 
-  Future<void> setupFirebase(Client client) async {
+  Future<void> setupFirebase(
+    Client client, {
+    bool allowPermissionPrompt = true,
+  }) async {
     Logs().v('Setup push notifications for ${client.clientName}');
-    if ((PlatformInfos.isIOS || PlatformInfos.isMacOS) && !AppConfig.isLocal) {
+    if (allowPermissionPrompt &&
+        (PlatformInfos.isIOS || PlatformInfos.isMacOS) &&
+        !AppConfig.isLocal &&
+        apns != null) {
       // В E2E/local не дёргаем APNs-диалог (см. DarwinInitializationSettings) —
       // иначе device-flow виснет на нативном окне разрешения. Прод — isLocal
       // compile-time false → путь неизменен.
@@ -2242,7 +2850,26 @@ class BackgroundPush {
       );
       return;
     }
-    if (_fcmToken?.isEmpty ?? true) {
+    final epochBefore = _tokenEpoch;
+    final previousToken = _fcmToken;
+    Set<String>? retired;
+    if (tokenFetcherOverride != null) {
+      final fresh = await getTokenWithRetry(tokenFetcherOverride!);
+      if (fresh == null || fresh.isEmpty) return;
+      // P0-2: если пока мы ждали getToken(), уже пришёл свежий callback
+      // ротации токена — отбрасываем устаревший результат!
+      if (_tokenEpoch != epochBefore) {
+        Logs().i('[Push] Discarding stale getToken() result after rotation');
+        return;
+      }
+      if (previousToken != null && previousToken != fresh) {
+        retired = {previousToken};
+      }
+      if (_fcmToken != fresh) {
+        _tokenEpoch++;
+        _fcmToken = fresh;
+      }
+    } else if (_fcmToken?.isEmpty ?? true) {
       final token = await getTokenWithRetry(() async {
         if (Platform.isIOS || Platform.isMacOS) {
           return apns!.getToken();
@@ -2250,49 +2877,262 @@ class BackgroundPush {
         return firebase?.getToken();
       });
       if (token == null || token.isEmpty) {
+        if (_tokenEpoch != epochBefore) return;
         Logs().w('[Push] cannot get token after retries');
         // Транспорт пушей мёртв на этом устройстве (FCM/APNs не отдали токен —
         // напр. нет google-services в сборке / нет служб Google). Знает только
         // само устройство; foreground-путь (setupFirebase ← setupPush), Dart жив.
-        Monitoring.reportPushIssue('fcm_token_unavailable');
+        if (pushIssueReporterOverride != null) {
+          pushIssueReporterOverride!('fcm_token_unavailable');
+        } else {
+          Monitoring.reportPushIssue('fcm_token_unavailable');
+        }
         await _noFcmWarning();
         return;
       }
+      if (_tokenEpoch != epochBefore) {
+        Logs().i('[Push] Discarding stale initial token after rotation');
+        return;
+      }
+      _tokenEpoch++;
       _fcmToken = token;
+    } else if ((Platform.isIOS || Platform.isMacOS) && apns != null) {
+      // На Apple проверяем актуальный pendingToken натива: если токен обновился
+      // пока шёл реконнект, не застреваем на устаревшем кэше.
+      try {
+        final latest = await apns!.getToken();
+        if (_tokenEpoch != epochBefore) return;
+        if (latest != null && latest.isNotEmpty && latest != _fcmToken) {
+          retired = {_fcmToken!};
+          _tokenEpoch++;
+          _fcmToken = latest;
+        }
+      } catch (_) {}
     }
     await setupPusher(
       client: client,
       gatewayUrl: AppSettings.pushNotificationsGatewayUrl.value,
       token: _fcmToken,
+      retiredTokens: retired,
+      allowPermissionPrompt: allowPermissionPrompt,
     );
   }
 
-  /// FCM ротирует токен в любой момент: после установки НОВОЙ сборки (для нас —
-  /// sideload'ом, .apk напрямую, не через Play), обновления Google Play
-  /// Services, очистки данных, восстановления из бэкапа. `setupFirebase`
-  /// кэширует `_fcmToken` и на resume НЕ перезапрашивает его — поэтому ротацию
-  /// «на живом приложении» ловим ТОЛЬКО здесь. `onNewToken` приходит из
-  /// `FirebaseMessagingService` и будит isolate даже при убитом приложении
-  /// (тот же механизм, что onMessage), так что перерегистрация проходит без
-  /// ожидания, пока пользователь откроет приложение. Старый токен на сервере
-  /// удаляем (`oldTokens`), новый регистрируем. Работает и в фоновом isolate:
-  /// `setupPusher` требует только `client`, не `matrix`.
+  /// Тихий сигнал возврата сети или восстановления `/sync` (LABA-3363 AC #1):
+  /// не вызывает `setupPush()`, не показывает диалогов разрешений и не трогает
+  /// UnifiedPush/тапы — перепроверяет только клиентов с незавершённым отказом,
+  /// незавершённой очисткой старого токена или флагом сверки.
+  Future<void> onNetworkRecovered({Client? onlyClient}) =>
+      recoverFailedSubscriptions(onlyClient: onlyClient);
+
+  void _scheduleCooldownRecovery(
+    Client client,
+    Duration delay, {
+    bool? releaseModeOverride,
+  }) {
+    if (_recoveryTimers.containsKey(client.clientName)) return;
+    _recoveryTimers[client.clientName] = Timer(delay, () {
+      _recoveryTimers.remove(client.clientName);
+      if (subscriptionManager.isLoggedOutSession(client)) return;
+      unawaited(
+        recoverFailedSubscriptions(
+          onlyClient: client,
+          releaseModeOverride: releaseModeOverride,
+        ),
+      );
+    });
+  }
+
+  /// Ограниченное автоматическое восстановление подписки действующей установки
+  /// после `post_pusher_exhausted` (без повторного входа, iOS/Android/macOS).
+  /// Атомарно резервирует попытку ДО первого `await` (P1-2) и планирует
+  /// отменяемый таймер при попадании в cooldown (P1-1).
+  @visibleForTesting
+  Future<void> recoverFailedSubscriptions({
+    Client? onlyClient,
+    bool ignoreCooldown = false,
+    bool? releaseModeOverride,
+  }) async {
+    final targets = onlyClient != null ? [onlyClient] : List<Client>.of(clients);
+    final reserved = <Client>[];
+    for (final c in targets) {
+      if (subscriptionManager.isLoggedOutSession(c)) continue;
+      final res = subscriptionManager.tryReserveRecovery(
+        c,
+        ignoreCooldown: ignoreCooldown,
+      );
+      if (res.reserved) {
+        _recoveryTimers.remove(c.clientName)?.cancel();
+        reserved.add(c);
+      } else if (res.retryAfter != null) {
+        _scheduleCooldownRecovery(
+          c,
+          res.retryAfter!,
+          releaseModeOverride: releaseModeOverride,
+        );
+      }
+    }
+    if (reserved.isEmpty) return;
+
+    try {
+      if (await _isOsNotificationsDenied()) {
+        for (final c in reserved) {
+          if (subscriptionManager.isLoggedOutSession(c)) continue;
+          subscriptionManager.markOsDenied(c);
+          pusherRegisteredByClient[c.clientName] = false;
+        }
+        return;
+      }
+
+      final isRelease = releaseModeOverride ?? kReleaseMode;
+      for (final c in reserved) {
+        if (subscriptionManager.isLoggedOutSession(c)) continue;
+        final st = subscriptionManager.stateFor(c);
+        final isUnifiedPush = st.useDeviceSpecificAppId;
+        if (!isUnifiedPush &&
+            !shouldRegisterPusher(
+              apple: PlatformInfos.isIOS || PlatformInfos.isMacOS,
+              releaseMode: isRelease,
+              localHomeserver: isLocalHomeserver(c.homeserver),
+            )) {
+          continue;
+        }
+        // P1-4: сохраняем параметры исходного транспорта (UnifiedPush / APNs / FCM).
+        final gateway =
+            st.desiredGatewayUrl ?? AppSettings.pushNotificationsGatewayUrl.value;
+        String? token;
+        Set<String>? retired;
+        if (isUnifiedPush) {
+          token = st.desiredToken;
+          if (token == null || token.isEmpty) {
+            final saved = AppSettings.unifiedPushEndpoint.value;
+            if (AppSettings.unifiedPushRegistered.value && saved.isNotEmpty) {
+              token = saved;
+            }
+          }
+        } else {
+          final epochBefore = _tokenEpoch;
+          final prevToken = _fcmToken ?? st.desiredToken;
+          String? fetched;
+          try {
+            fetched = tokenFetcherOverride != null
+                ? await getTokenWithRetry(tokenFetcherOverride!)
+                : (_fcmToken == null
+                      ? (Platform.isIOS || Platform.isMacOS
+                            ? await apns?.getToken()
+                            : await firebase?.getToken())
+                      : null);
+          } catch (_) {
+            fetched = null;
+          }
+          if (_tokenEpoch != epochBefore) {
+            // За время ожидания getToken() уже пришёл свежий callback ротации.
+            continue;
+          }
+          token = (fetched != null && fetched.isNotEmpty) ? fetched : prevToken;
+          if (token != null &&
+              token.isNotEmpty &&
+              prevToken != null &&
+              prevToken.isNotEmpty &&
+              prevToken != token) {
+            retired = {prevToken};
+          }
+          if (token != null && token.isNotEmpty && _fcmToken != token) {
+            _tokenEpoch++;
+            _fcmToken = token;
+          }
+        }
+        if (token == null || token.isEmpty) continue;
+        await setupPusher(
+          client: c,
+          gatewayUrl: gateway,
+          token: token,
+          retiredTokens: retired,
+          useDeviceSpecificAppId: isUnifiedPush,
+          allowPermissionPrompt: false,
+        );
+      }
+    } finally {
+      for (final c in reserved) {
+        subscriptionManager.releaseRecovery(c);
+        final st = subscriptionManager.existingState(c.clientName);
+        if (st != null &&
+            st.pendingRecovery &&
+            st.needsRecovery &&
+            !subscriptionManager.isLoggedOutSession(c)) {
+          final rem = subscriptionManager.recoveryCooldownRemaining(c);
+          if (rem != null) {
+            _scheduleCooldownRecovery(
+              c,
+              rem,
+              releaseModeOverride: releaseModeOverride,
+            );
+          } else {
+            unawaited(
+              recoverFailedSubscriptions(
+                onlyClient: c,
+                releaseModeOverride: releaseModeOverride,
+              ),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /// Смена APNs device token на iOS/macOS (LABA-3363 AC #2): синхронно
+  /// повышает `_tokenEpoch` ДО первого `await` (P0-2), сохраняет sandbox-гейт
+  /// `shouldRegisterPusher` и перерегистрирует всех залогиненных клиентов с
+  /// удалением старого токена только ПОСЛЕ подтверждения нового.
+  @visibleForTesting
+  Future<void> onApnsTokenRefresh(
+    String newToken, {
+    bool? releaseModeOverride,
+  }) async {
+    if (newToken.isEmpty) return;
+    final oldToken = _fcmToken;
+    if (oldToken == newToken) return;
+    _tokenEpoch++;
+    _fcmToken = newToken;
+    Logs().i('[Push] APNs token refreshed — re-registering pushers');
+    final isRelease = releaseModeOverride ?? kReleaseMode;
+    for (final c in List<Client>.of(clients)) {
+      if (subscriptionManager.isLoggedOutSession(c)) continue;
+      if (!shouldRegisterPusher(
+        apple: true,
+        releaseMode: isRelease,
+        localHomeserver: isLocalHomeserver(c.homeserver),
+      )) {
+        continue;
+      }
+      await setupPusher(
+        client: c,
+        gatewayUrl: AppSettings.pushNotificationsGatewayUrl.value,
+        token: newToken,
+        retiredTokens: oldToken != null ? {oldToken} : null,
+        allowPermissionPrompt: false,
+      );
+    }
+  }
+
+  /// FCM ротирует токен в любой момент: синхронно повышает `_tokenEpoch` ДО
+  /// первого `await` (P0-2), старый токен удаляется ПОСЛЕ подтверждения нового.
   @visibleForTesting
   Future<void> onFcmTokenRefresh(String newToken) async {
     if (newToken.isEmpty) return;
     final oldToken = _fcmToken;
     if (oldToken == newToken) return;
-    Logs().i('[Push] FCM token refreshed — re-registering pushers');
+    _tokenEpoch++;
     _fcmToken = newToken;
-    // Токен один на устройство → перерегистрируем pusher КАЖДОГО аккаунта, иначе
-    // остальные остались бы на мёртвом pushkey. Снимок списка — см. setupPush.
+    Logs().i('[Push] FCM token refreshed — re-registering pushers');
     for (final c in List<Client>.of(clients)) {
-      if (!c.isLogged()) continue;
+      if (subscriptionManager.isLoggedOutSession(c)) continue;
       await setupPusher(
         client: c,
         gatewayUrl: AppSettings.pushNotificationsGatewayUrl.value,
         token: newToken,
-        oldTokens: oldToken != null ? {oldToken} : null,
+        retiredTokens: oldToken != null ? {oldToken} : null,
+        allowPermissionPrompt: false,
       );
     }
   }
@@ -2309,6 +3149,7 @@ class BackgroundPush {
 
   Future<void> _newUpEndpoint(PushEndpoint newPushEndpoint, String i) async {
     final newEndpoint = newPushEndpoint.url;
+    final upEpoch = ++_upEpoch;
     upAction = true;
     if (newEndpoint.isEmpty) {
       await _upUnregistered(i);
@@ -2325,42 +3166,69 @@ class BackgroundPush {
       final res = json.decode(
         utf8.decode((await http.get(Uri.parse(url))).bodyBytes),
       );
+      if (_upEpoch != upEpoch) return;
       if (res['gateway'] == 'matrix' ||
           (res['unifiedpush'] is Map &&
               res['unifiedpush']['gateway'] == 'matrix')) {
         endpoint = url;
       }
     } catch (e) {
+      if (_upEpoch != upEpoch) return;
       Logs().i(
-        '[Push] No self-hosted unified push gateway present: $newEndpoint',
+        '[Push] No self-hosted unified push gateway present '
+        '(endpointHash=${PushJournal.hash8(newEndpoint)})',
       );
     }
-    Logs().i('[Push] UnifiedPush using endpoint $endpoint');
-    final oldTokens = <String?>{};
+    if (_upEpoch != upEpoch) return;
+    Logs().i('[Push] UnifiedPush using gateway $endpoint');
+    final retiredUpTokens = <String>{};
+    final prevUp = AppSettings.unifiedPushEndpoint.value;
+    if (prevUp.isNotEmpty && prevUp != newEndpoint) {
+      retiredUpTokens.add(prevUp);
+    }
     try {
       final fcmToken = (Platform.isIOS || Platform.isMacOS)
           ? await apns?.getToken()
           : await firebase?.getToken();
-      oldTokens.add(fcmToken);
+      if (_upEpoch != upEpoch) return;
+      if (fcmToken != null && fcmToken.isNotEmpty) {
+        retiredUpTokens.add(fcmToken);
+      }
     } catch (_) {}
+    if (_upEpoch != upEpoch) return;
     for (final c in List<Client>.of(clients)) {
-      if (!c.isLogged()) continue;
+      if (_upEpoch != upEpoch) return;
+      if (subscriptionManager.isLoggedOutSession(c)) continue;
       await setupPusher(
         client: c,
         gatewayUrl: endpoint,
         token: newEndpoint,
-        oldTokens: oldTokens,
+        retiredTokens: retiredUpTokens,
         useDeviceSpecificAppId: true,
       );
     }
+    if (_upEpoch != upEpoch) return;
     await AppSettings.unifiedPushEndpoint.setItem(newEndpoint);
+    if (_upEpoch != upEpoch) return;
     await AppSettings.unifiedPushRegistered.setItem(true);
   }
 
   Future<void> _upUnregistered(String i) async {
+    _upEpoch++;
     upAction = true;
     Logs().i('[Push] Removing UnifiedPush endpoint...');
     final oldEndpoint = AppSettings.unifiedPushEndpoint.value;
+    // B2: синхронно ДО первого await инвалидируем поколение, очищаем
+    // desiredToken и отменяем таймеры восстановления, чтобы отозванный
+    // UnifiedPush endpoint никогда не перерегистрировался на смене сети.
+    for (final c in List<Client>.of(clients)) {
+      _recoveryTimers.remove(c.clientName)?.cancel();
+      _reconcileTimers.remove(c.clientName)?.cancel();
+      subscriptionManager.clearUnifiedPushDesired(
+        c,
+        revokedEndpoint: oldEndpoint,
+      );
+    }
     await AppSettings.unifiedPushEndpoint.setItem(
       AppSettings.unifiedPushEndpoint.defaultValue,
     );

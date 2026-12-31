@@ -61,6 +61,10 @@ const _allowed = <String, (int, String)>{
     1,
     'меню команд бота: мелкий JSON, отказ не блокирует чат',
   ),
+  'lib/utils/bot_miniapp_registry.dart': (
+    1,
+    'реестр miniApp ботов: мелкий JSON, отменяемый фон через HttpStackState',
+  ),
   'lib/utils/test_push_probe.dart': (
     1,
     'дефолт инъекции: ручная проверка пуша из настроек',

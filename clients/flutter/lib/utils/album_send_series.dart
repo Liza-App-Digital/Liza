@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:matrix/matrix.dart';
 
+import 'package:liza/utils/staged_media_sender.dart';
 import 'package:liza/utils/upload_error_classifier.dart';
 
 /// Итог одного файла серии.
@@ -89,6 +90,8 @@ class AlbumSendSeries<P> {
     this.breakerStreak = 2,
     this.breakerHeldBytes = 256 * 1024 * 1024,
     this.maxWaitRounds = 5,
+    this.maxHealthySyncWaitRounds = 1,
+    this.isSyncHealthy,
     Future<void> Function(Duration)? delay,
   }) : _delay = delay ?? Future<void>.delayed;
 
@@ -131,6 +134,12 @@ class AlbumSendSeries<P> {
   final int breakerStreak;
   final int breakerHeldBytes;
   final int maxWaitRounds;
+
+  /// Максимум раундов ожидания, когда `/sync` здоров (проблема на стороне
+  /// медиа-загрузки, а не отсутствия связи) — предотвращает шторм до 18 POST
+  /// при здоровом sync (LABA-3440 AC-10 / AC-32).
+  final int maxHealthySyncWaitRounds;
+  final bool Function()? isSyncHealthy;
   final Future<void> Function(Duration) _delay;
 
   int get maxAttempts => retryDelays.length + 1;
@@ -142,6 +151,7 @@ class AlbumSendSeries<P> {
     final lastUploadError = <int, (Object, UploadErrorKind)>{};
     var streak = 0;
     var rounds = 0;
+    var healthySyncRounds = 0;
     var next = 0;
 
     int heldBytes() => pendingRetry.values.fold(0, (s, p) => s + sizeOf(p));
@@ -178,7 +188,8 @@ class AlbumSendSeries<P> {
             '[album-send] заливка ${i + 1}/$count, попытка $attempt/'
             '$maxAttempts: ${e.runtimeType} ($kind)',
           );
-          if (kind == UploadErrorKind.terminal) {
+          if (kind == UploadErrorKind.terminal ||
+              e is UploadPostBudgetExceededException) {
             outcomes[i] = SeriesItemOutcome.failedUpload;
             pendingRetry.remove(i);
             lastUploadError.remove(i);
@@ -239,7 +250,17 @@ class AlbumSendSeries<P> {
       ];
       if (waiting.isEmpty) break;
       if (rounds >= maxWaitRounds) break;
+      final syncHealthyBeforeWait = isSyncHealthy?.call() ?? false;
+      if (syncHealthyBeforeWait &&
+          healthySyncRounds >= maxHealthySyncWaitRounds) {
+        Logs().i(
+          '[album-send] /sync здоров, лимит раундов при здоровом sync '
+          '($maxHealthySyncWaitRounds) исчерпан — завершаю серию',
+        );
+        break;
+      }
       rounds++;
+      if (syncHealthyBeforeWait) healthySyncRounds++;
       onWaiting?.call(waiting);
       Logs().i(
         '[album-send] пауза до возврата связи: упало ${pendingRetry.length}, '

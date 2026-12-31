@@ -268,6 +268,7 @@ abstract final class NativePushDiagnostics {
             'nseSwept',
             'fcmReceived',
             'fcmDuplicate',
+            'pushTap',
             'nseSuppressed',
             'token',
             'diagnosticLoss',
@@ -283,6 +284,11 @@ abstract final class NativePushDiagnostics {
         'registration_failed',
         'storage',
         'dropped',
+        'cold_with_room',
+        'cold_no_room',
+        'warm_with_room',
+        'warm_no_room',
+        'queue_overflow',
       }.contains(reason)) {
         entry['reason'] = reason as String;
       }

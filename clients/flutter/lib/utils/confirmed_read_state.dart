@@ -90,6 +90,7 @@ class ConfirmedReadState {
             (positive && !anticipated)) {
           state.generation++;
           state.confirmed = null;
+          state.provenAck = null;
           // Счётчик без событий не доказывает, что известный хвост полный.
           // Даже успешная повторная отправка прежнего ID этого не исправит.
           if (gap) state.gap = true;
@@ -134,17 +135,33 @@ class ConfirmedReadState {
     });
   }
 
+  /// Монотонный порядковый номер отправки квитанции по комнате — защищает
+  /// `recordAcknowledgedCursor` от отката курсора запоздавшим HTTP 200 от
+  /// предыдущего экрана (P0.3, AC-11).
+  int nextAckSequence(Room room) {
+    _checkAccount(room.client);
+    final state = _rooms.putIfAbsent(room.id, _RoomReadState.new);
+    return ++state.ackSeqCounter;
+  }
+
   /// Зафиксировать подтверждённый HTTP 200 курсор чтения для комнаты.
   ///
   /// Принципиально отделён от [confirmed] (полное покрытие комнаты): при новом
   /// сообщении [confirmed] сбрасывается, а [acknowledgedCursorId] остаётся
   /// валидным якорем для точного счёта непрочитанных и защиты от `own_empty`,
   /// пока `/sync` не принесёт эхо `m.receipt` / `m.fully_read` от сервера.
+  /// Если передан доказанный [provenSnapshot] полного прочтения (например, при
+  /// быстром выходе из чата до прилёта HTTP 200), он фиксируется без мутации
+  /// `room.notificationCount` (сохраняя AC-11), чтобы список чатов погасил
+  /// точку при неизменном поколении хвоста. Монотонный [ackSequence] не даёт
+  /// запоздавшему HTTP 200 A откатить уже подтверждённый более новый курсор B.
   /// Никогда не мутирует `room.receiptState` и `room.fullyRead`.
   void recordAcknowledgedCursor(
     Room room,
     String eventId, {
     bool notify = false,
+    ReadCoverageSnapshot? provenSnapshot,
+    int? ackSequence,
   }) {
     if (eventId.isEmpty ||
         !eventId.startsWith(r'$') ||
@@ -153,12 +170,33 @@ class ConfirmedReadState {
     }
     _checkAccount(room.client);
     final state = _rooms.putIfAbsent(room.id, _RoomReadState.new);
+    if (ackSequence != null && ackSequence < state.lastAppliedAckSeq) {
+      return;
+    }
     final sdkReceipt = room.receiptState.global.latestOwnReceipt?.eventId;
     final sdkFully = room.fullyRead;
+    final validProven =
+        provenSnapshot != null &&
+        provenSnapshot.known &&
+        provenSnapshot.scope == null &&
+        identical(provenSnapshot.room, room) &&
+        provenSnapshot.userId == room.client.userID &&
+        (!state.unknown || state.provenGeneration == state.generation) &&
+        state.generation == provenSnapshot.generation &&
+        state.rawTail == provenSnapshot.rawTailEventId &&
+        provenSnapshot.targetEventId == provenSnapshot.rawTailEventId &&
+        room.lastEvent?.eventId == provenSnapshot.previewEventId &&
+        room.notificationCount == provenSnapshot.notificationCount &&
+        room.highlightCount == provenSnapshot.highlightCount;
+    final nextProven = validProven ? provenSnapshot : state.provenAck;
+    if (ackSequence != null && ackSequence > state.lastAppliedAckSeq) {
+      state.lastAppliedAckSeq = ackSequence;
+    }
     if (state.acknowledgedCursorId == eventId &&
         identical(state.acknowledgedRoom, room) &&
         state.sdkReceiptAtAck == sdkReceipt &&
-        state.sdkFullyReadAtAck == sdkFully) {
+        state.sdkFullyReadAtAck == sdkFully &&
+        identical(state.provenAck, nextProven)) {
       return;
     }
     state.acknowledgedRoom = room;
@@ -166,7 +204,28 @@ class ConfirmedReadState {
     state.acknowledgedAtMs = DateTime.now().millisecondsSinceEpoch;
     state.sdkReceiptAtAck = sdkReceipt;
     state.sdkFullyReadAtAck = sdkFully;
+    if (validProven) state.provenAck = provenSnapshot;
     if (notify) revision.value++;
+  }
+
+  /// Доказывает, что HTTP 200 ACK покрыл текущий неизменный хвост комнаты
+  /// (даже если экран чата закрыли до ответа сервера и `room.notificationCount`
+  /// ещё не обнулён `/sync`). Любое новое событие / `unknown` / смена комнаты
+  /// немедленно инвалидируют это доказательство.
+  bool acknowledgedCoversCurrentTail(Room room) {
+    if (_userId != room.client.userID || room.membership != Membership.join) {
+      return false;
+    }
+    final state = _rooms[room.id];
+    final proven = state?.provenAck;
+    if (state == null || proven == null) return false;
+    return identical(proven.room, room) &&
+        proven.userId == room.client.userID &&
+        (!state.unknown || state.provenGeneration == state.generation) &&
+        state.generation == proven.generation &&
+        state.rawTail == proven.rawTailEventId &&
+        proven.targetEventId == proven.rawTailEventId &&
+        room.lastEvent?.eventId == proven.previewEventId;
   }
 
   /// Подтверждённый сервером (HTTP 200) курсор чтения для этой комнаты и
@@ -239,13 +298,19 @@ class ConfirmedReadState {
     required bool hasGap,
   }) {
     final state = _rooms.putIfAbsent(room.id, _RoomReadState.new);
-    if (state.rawTail != rawTailEventId) {
+    if (!hasGap && state.rawTail != rawTailEventId) {
       // SDK сначала сообщает Timeline.onUpdate и лишь после записи БД шлёт
       // onSync. Уже наблюдаемый новый хвост начинает то же поколение здесь;
       // onSync с этим exact raw завершит его. Count-only/limited всё равно
       // создают новое поколение и не могут воспользоваться этим совпадением.
+      // Важно (LABA-3364): при `hasGap == true` (исторический фрагмент
+      // `!allowNewEvent`) `rawTailEventId` — это край фрагмента, а НЕ живой
+      // хвост комнаты; он не должен перезаписывать `state.rawTail` и выставлять
+      // `state.unknown = true`, иначе последующее `scrollDown()` на живой конец
+      // не сможет подтвердить полное прочтение без сбойного `reconcile`.
       state.generation++;
       state.confirmed = null;
+      state.provenAck = null;
       state.anticipatedTail = state.pendingLiveTail == rawTailEventId
           ? rawTailEventId
           : null;
@@ -374,6 +439,8 @@ class ReadCoverageSnapshot {
 
 class _RoomReadState {
   int generation = 0;
+  int ackSeqCounter = 0;
+  int lastAppliedAckSeq = 0;
   String? rawTail;
   String? anticipatedTail;
   String? pendingLiveTail;
@@ -381,6 +448,7 @@ class _RoomReadState {
   bool gap = false;
   int? provenGeneration;
   ReadCoverageSnapshot? confirmed;
+  ReadCoverageSnapshot? provenAck;
   Room? acknowledgedRoom;
   String? acknowledgedCursorId;
   int? acknowledgedAtMs;

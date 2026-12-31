@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import 'package:badges/badges.dart';
@@ -35,6 +36,7 @@ import 'package:liza/widgets/mxc_image.dart';
 import 'package:liza/widgets/unread_rooms_badge.dart';
 import 'package:liza/widgets/update_read_only_bar.dart';
 import '../../utils/stream_extension.dart';
+import 'capsule_question.dart';
 import 'chat_emoji_picker.dart';
 import 'chat_input_row.dart';
 
@@ -478,7 +480,30 @@ class ChatView extends StatelessWidget {
                             Expanded(
                               child: GestureDetector(
                                 onTap: controller.clearSingleSelectedEvent,
-                                child: ChatEventList(controller: controller),
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    Opacity(
+                                      opacity:
+                                          controller
+                                              .hideListDuringOpenPositioning
+                                          ? 0.0
+                                          : 1.0,
+                                      child: IgnorePointer(
+                                        ignoring: controller
+                                            .hideListDuringOpenPositioning,
+                                        child: ChatEventList(
+                                          controller: controller,
+                                        ),
+                                      ),
+                                    ),
+                                    if (controller
+                                        .hideListDuringOpenPositioning)
+                                      const Center(
+                                        child: CupertinoActivityIndicator(),
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                             if (controller.showScrollDownButton)
@@ -558,6 +583,12 @@ class ChatView extends StatelessWidget {
                                         : Column(
                                             mainAxisSize: .min,
                                             children: [
+                                              if (controller.activeThreadId ==
+                                                      null &&
+                                                  controller.editEvent == null)
+                                                CapsuleQuestionBanner(
+                                                  controller.room,
+                                                ),
                                               ReplyDisplay(controller),
                                               ChatInputRow(controller),
                                               ChatEmojiPicker(controller),

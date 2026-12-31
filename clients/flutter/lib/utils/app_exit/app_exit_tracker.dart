@@ -7,11 +7,78 @@ class CrashEvidence {
     required this.code,
     required this.module,
     required this.offset,
+    this.throwMetadataModule,
+    this.stackCandidates = const [],
   });
 
   final int code;
   final String module;
   final int offset;
+
+  /// Нормализованный модуль-источник C++ `throw` для MSVC `0xe06d7363`
+  /// (из `ExceptionInformation[3]` через закрытый allowlist [normalizeModuleId]).
+  /// Для неизвестных/сторонних DLL всегда `'other'`, без путей и имён.
+  final String? throwMetadataModule;
+
+  /// До 6 уникальных кандидатов со стека x64 (только нормализованные модули
+  /// из закрытого allowlist [normalizeModuleId]; сторонние DLL — `'other'` без
+  /// смещения; системные `KERNELBASE`/`ntdll`/`vcruntime` отфильтрованы).
+  final List<String> stackCandidates;
+
+  /// Единый закрытый allowlist-нормализатор имени модуля для диагностики
+  /// Windows-дампов (LABA-3369): сторонние/неизвестные DLL (антивирусы,
+  /// драйверы, корпоративное ПО) всегда сворачиваются в `'other'`.
+  static String normalizeModuleId(String rawName) {
+    final base = rawName.split(RegExp(r'[\\/]')).last.toLowerCase();
+    if (base.isEmpty) return 'none';
+    if (base == 'liza.exe' || base == 'app.so') return 'app';
+    if (base.startsWith('flutter_windows')) return 'flutter';
+    if (base.contains('mpv') ||
+        base.contains('media_kit') ||
+        base.contains('avcodec') ||
+        base.contains('avformat') ||
+        base.contains('avutil') ||
+        base.contains('swscale') ||
+        base.contains('swresample')) {
+      return 'media_kit';
+    }
+    if (base.contains('webview') || base.contains('inappwebview')) {
+      return 'webview';
+    }
+    if (base.startsWith('sentry')) return 'sentry';
+    if (base.contains('vodozemac') || base.contains('olm')) return 'vodozemac';
+    if (base.contains('sqlite') || base.contains('sqlcipher')) return 'sqlite';
+    if (base.contains('local_notifications')) return 'notifications';
+    if (base.contains('window_manager')) return 'window_manager';
+    if (base.contains('multi_window')) return 'multi_window';
+    if (base.contains('record_windows')) return 'record';
+    if (base.contains('secure_storage')) return 'secure_storage';
+    if (base.contains('pasteboard')) return 'pasteboard';
+    if (base.contains('connectivity')) return 'connectivity';
+    if (base.contains('url_launcher')) return 'url_launcher';
+    if (base.contains('file_selector')) return 'file_selector';
+    if (base.contains('app_links')) return 'app_links';
+    if (base.contains('audio')) return 'audio';
+    if (base.contains('webrtc')) return 'webrtc';
+    if (base == 'ntdll.dll' ||
+        base == 'kernelbase.dll' ||
+        base == 'kernel32.dll' ||
+        base == 'user32.dll' ||
+        base == 'win32u.dll' ||
+        base == 'gdi32.dll' ||
+        base == 'combase.dll' ||
+        base == 'ole32.dll' ||
+        base == 'rpcrt4.dll') {
+      return 'system_kernel';
+    }
+    if (base.startsWith('ucrt') ||
+        base.startsWith('vcruntime') ||
+        base.startsWith('msvcp') ||
+        base == 'msvcrt.dll') {
+      return 'system_crt';
+    }
+    return 'other';
+  }
 
   /// Закрытый enum для журнала «Эталона»: имя модуля туда не уходит.
   String get moduleClass {
@@ -60,12 +127,34 @@ class AppExitTracker {
   /// Дамп, найденный при этом запуске, — для отчёта в мониторинг.
   CrashEvidence? evidence;
 
+  /// Последний экран и стадия ПРОШЛОГО запуска (только закрытые enum-значения,
+  /// без roomId/PII; уходят только в теги GlitchTip `[win-crash]`, не в Эталон).
+  String? lastScreen;
+  String? lastStage;
+
+  /// Свернуть шаблон маршрута в закрытый enum экрана (LABA-3369).
+  static String normalizeScreen(String routePath) {
+    final p = routePath.toLowerCase();
+    if (p.contains('stories') || p.contains('story')) return 'stories';
+    if (p.contains('miniapp') || p.contains('/apps')) return 'miniapp';
+    if (p.contains('settings') || p.contains('device')) return 'settings';
+    if (p.startsWith('/rooms/') && p != '/rooms/' && p != '/rooms/newrequest') {
+      return 'chat';
+    }
+    if (p == '/rooms' || p.startsWith('/rooms')) return 'rooms';
+    if (p == 'closing') return 'closing';
+    return 'other';
+  }
+
   /// Закрыть запись прошлого запуска и открыть новую. [found] — дампы на
   /// диске по имени конверта; уже учтённые не считаются повторно (без сети
-  /// Sentry держит конверт несколько запусков).
+  /// Sentry держит конверт несколько запусков). [cleanExitPid] — PID,
+  /// записанный Windows-раннером ПОСЛЕ разрушения окна и `CoUninitialize()`.
   void begin({
     required int build,
     Map<String, CrashEvidence> found = const {},
+    int? cleanExitPid,
+    int? currentPid,
   }) {
     _read();
     evidence = null;
@@ -78,12 +167,22 @@ class AppExitTracker {
     final previous = _open;
     final crash = evidence;
     _last = null;
+    lastScreen = previous['screen'] as String?;
+    lastStage = previous['stage'] as String?;
+    final cleanByNativeMarker =
+        cleanExitPid != null &&
+        previous['pid'] is int &&
+        previous['pid'] == cleanExitPid;
     // Дамп без записи прошлого запуска (датчика тогда не было) — от какой-то
     // старой сборки: в метрику этой его приписывать нельзя, уходит в GlitchTip.
     if (previous.isNotEmpty) {
       _pending.add(
         _last = {
-          'outcome': _classify(previous, crash),
+          'outcome': _classify(
+            previous,
+            crash,
+            cleanByNativeMarker: cleanByNativeMarker,
+          ),
           'stage': previous['stage'] as String? ?? 'boot',
           'exit_build': previous['build'] as int? ?? build,
           'module': crash?.moduleClass ?? 'none',
@@ -94,7 +193,12 @@ class AppExitTracker {
         _pending.removeRange(0, _pending.length - maxPending);
       }
     }
-    _open = {'build': build, 'stage': 'boot', 'fg': true};
+    _open = {
+      'build': build,
+      'stage': 'boot',
+      'fg': true,
+      if (currentPid != null) 'pid': currentPid,
+    };
     _boot
       ..reset()
       ..start();
@@ -103,13 +207,16 @@ class AppExitTracker {
 
   static String _classify(
     Map<String, Object?> previous,
-    CrashEvidence? evidence,
-  ) {
+    CrashEvidence? evidence, {
+    bool cleanByNativeMarker = false,
+  }) {
     if (evidence != null) return 'crash_confirmed';
     if (previous['failed'] == true) return 'startup_failure';
-    if (previous['clean'] == true) return 'clean';
+    if (previous['clean'] == true || cleanByNativeMarker) return 'clean';
     return previous['fg'] == false ? 'unknown_bg' : 'unknown_fg';
   }
+
+  void screen(String routePath) => _set('screen', normalizeScreen(routePath));
 
   void stage(String value, {bool timed = true}) {
     if (timed && value == 'running' && _boot.isRunning) {

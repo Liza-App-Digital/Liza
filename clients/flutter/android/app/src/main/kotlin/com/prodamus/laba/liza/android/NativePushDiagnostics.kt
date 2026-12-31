@@ -22,8 +22,12 @@ object NativePushDiagnostics {
     private const val MAX_COUNT = 256
     private const val MAX_BYTES = 128 * 1024
     private const val TTL_MS = 7L * 24 * 60 * 60 * 1000
-    private val stages = setOf("fcmReceived", "fcmDuplicate", "token")
-    private val reasons = setOf("first", "unchanged", "rotated", "registration_failed")
+    private val stages = setOf("fcmReceived", "fcmDuplicate", "token", "pushTap")
+    private val reasons = setOf(
+        "first", "unchanged", "rotated", "registration_failed",
+        "cold_with_room", "cold_no_room", "warm_with_room", "warm_no_room",
+        "queue_overflow",
+    )
 
     private fun hash(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8)).take(16)
@@ -104,6 +108,24 @@ object NativePushDiagnostics {
     @Synchronized
     fun duplicate(context: Context, eventId: String?) {
         append(context, "fcmDuplicate", eventId = eventId)
+    }
+
+    /** LABA-3363 / LABA-3233: фиксация нажатия на системный FCM-баннер ДО выбора
+     * комнаты (холодный и тёплый запуск), без сырых room_id и PII. */
+    @Synchronized
+    fun pushTap(context: Context, launchMode: String, hasRoomId: Boolean) {
+        val reason = when {
+            launchMode == "warm" && hasRoomId -> "warm_with_room"
+            launchMode == "warm" -> "warm_no_room"
+            hasRoomId -> "cold_with_room"
+            else -> "cold_no_room"
+        }
+        append(context, "pushTap", reason = reason)
+    }
+
+    @Synchronized
+    fun pushTapOverflow(context: Context) {
+        append(context, "pushTap", reason = "queue_overflow")
     }
 
     @Synchronized

@@ -152,6 +152,11 @@ class ApnsPushService {
   /// такой тап молча терялся: окно открывалось, чат — нет (заявка №18).
   ({String roomId, String eventId, String? clientName})? _pendingTap;
 
+  /// Обновление APNs-токена от ОС (iOS/macOS, LABA-3363): раньше событие
+  /// `onToken` отбрасывалось, и старый токен кэшировался навсегда.
+  void Function(String token)? _onToken;
+  String? _pendingTokenEvent;
+
   /// Нативный слой спрашивает ПЕРЕД показом APNs-баннера, как его показать.
   /// Единственный источник ответа — живой клиент (прочитанность, дубль
   /// локального баннера); натив своей копии состояния не держит.
@@ -248,8 +253,16 @@ class ApnsPushService {
         }
         break;
       case 'onToken':
-        // Token updates are handled via getToken()
-        Logs().v('[APNs] Token updated via native callback');
+        final token = call.arguments is String ? call.arguments as String : '';
+        if (token.isNotEmpty) {
+          Logs().v('[APNs] Token updated via native callback');
+          final handler = _onToken;
+          if (handler == null) {
+            _pendingTokenEvent = token;
+          } else {
+            handler(token);
+          }
+        }
         break;
       case 'onScreenLock':
         final locked = call.arguments == true;
@@ -698,14 +711,21 @@ class ApnsPushService {
     onNotificationTap,
     Future<NativeBannerGate> Function(Map<String, dynamic> userInfo)?
     nativeBannerGate,
+    void Function(String token)? onToken,
   }) {
     _onMessage = onMessage;
     _onNotificationTap = onNotificationTap;
     _nativeBannerGate = nativeBannerGate;
+    _onToken = onToken;
     final pending = _pendingTap;
     if (pending != null && onNotificationTap != null) {
       _pendingTap = null;
       onNotificationTap(pending.roomId, pending.eventId, pending.clientName);
+    }
+    final pendingToken = _pendingTokenEvent;
+    if (pendingToken != null && onToken != null) {
+      _pendingTokenEvent = null;
+      onToken(pendingToken);
     }
   }
 }
