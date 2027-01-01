@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <optional>
 #include <memory>
 #include <map>
@@ -489,17 +490,31 @@ HWND MiniAppMainWindow() {
   return process == ::GetCurrentProcessId() ? window : nullptr;
 }
 
-void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND window,
-                                LONG, LONG, DWORD, DWORD) {
-  const HWND main = MiniAppMainWindow();
-  if (g_previous_foreground == main && window != main) ++g_main_focus_epoch;
-  g_previous_foreground = window;
+// На Windows flutter_inappwebview активирует отдельное служебное окно
+// на время нажатия. Принадлежность проверяем для конкретного окна Капсул.
+bool IsMiniAppWebView(HWND window, HWND target) {
+  if (!window || !target || ::GetWindow(target, GW_OWNER) != window) {
+    return false;
+  }
+  DWORD process = 0;
+  ::GetWindowThreadProcessId(target, &process);
+  if (process != ::GetCurrentProcessId()) return false;
+  wchar_t name[64]{};
+  return ::GetClassNameW(target, name, static_cast<int>(std::size(name))) > 0 &&
+         std::wcscmp(name, L"CustomPlatformView") == 0;
+}
+
+void RecordFocusLoss(VisibilityObserver& observer, HWND destination) {
+  ++observer.focus_epoch;
+  observer.direct_main_focus_epoch =
+      destination && destination == MiniAppMainWindow() ? observer.focus_epoch : -1;
 }
 
 EncodableMap Visibility(HWND window, bool closed = false) {
   const HWND foreground = ::GetForegroundWindow();
   const HWND main = MiniAppMainWindow();
   const auto observer = g_visibility.find(window);
+  const bool focused = foreground == window || IsMiniAppWebView(window, foreground);
   const int64_t epoch = observer == g_visibility.end() ? 0 : observer->second.visibility_epoch;
   const int64_t sequence = observer == g_visibility.end() ? 0 : ++observer->second.snapshot_sequence;
   return {
@@ -512,9 +527,26 @@ EncodableMap Visibility(HWND window, bool closed = false) {
       {EncodableValue("visible"), EncodableValue(::IsWindowVisible(window) != FALSE)},
       {EncodableValue("minimized"), EncodableValue(::IsIconic(window) != FALSE)},
       {EncodableValue("maximized"), EncodableValue(::IsZoomed(window) != FALSE)},
-      {EncodableValue("focused"), EncodableValue(foreground == window)},
+      {EncodableValue("focused"), EncodableValue(focused)},
       {EncodableValue("main_focused"), EncodableValue(g_foreground_hook && main && foreground == main)},
   };
+}
+
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND window,
+                                LONG, LONG, DWORD, DWORD) {
+  const HWND main = MiniAppMainWindow();
+  if (g_previous_foreground == main && window != main) ++g_main_focus_epoch;
+  // Если фокус ушёл из WebView наружу, само окно уже не получит WA_INACTIVE.
+  const HWND owner = g_previous_foreground ? ::GetWindow(g_previous_foreground, GW_OWNER) : nullptr;
+  const auto found = g_visibility.find(owner);
+  if (found != g_visibility.end() && owner != window &&
+      IsMiniAppWebView(owner, g_previous_foreground) &&
+      !IsMiniAppWebView(owner, window)) {
+    RecordFocusLoss(found->second, window);
+    found->second.channel->InvokeMethod("visibilityChanged",
+        std::make_unique<EncodableValue>(Visibility(owner)));
+  }
+  g_previous_foreground = window;
 }
 
 LRESULT CALLBACK MiniAppVisibilityProc(HWND window, UINT message,
@@ -555,13 +587,10 @@ LRESULT CALLBACK MiniAppVisibilityProc(HWND window, UINT message,
     return result;
   }
   if (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) {
-    found->second.focus_epoch++;
-    // При WA_INACTIVE lParam содержит HWND фактического получателя фокуса.
-    // Сохраняем destination до любой очереди callbacks / позднего snapshot.
     const HWND destination = reinterpret_cast<HWND>(lparam);
-    found->second.direct_main_focus_epoch =
-        destination && destination == MiniAppMainWindow()
-          ? found->second.focus_epoch : -1;
+    if (!IsMiniAppWebView(window, destination)) {
+      RecordFocusLoss(found->second, destination);
+    }
   }
   auto& geometry = found->second.geometry;
   const bool normal_visible = ::IsWindowVisible(window) &&
